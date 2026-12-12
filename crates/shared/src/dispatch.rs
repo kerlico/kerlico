@@ -1,6 +1,50 @@
 //! Wakes the server after a producer queues a flow or a management command.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// A single operation may be cancelled only while waiting in a dispatch queue.
+pub struct Reply<T> {
+    deadline: Instant,
+    pending: Arc<AtomicBool>,
+    result: mpsc::Sender<Result<T, mpsc::RecvTimeoutError>>,
+}
+
+impl<T> Reply<T> {
+    pub fn apply(self, action: impl FnOnce() -> T) {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let result = if Instant::now() >= self.deadline {
+            Err(mpsc::RecvTimeoutError::Timeout)
+        } else {
+            Ok(action())
+        };
+        let _ = self.result.send(result);
+    }
+}
+
+/// Enqueue without blocking. A dropped reply signals a closed or full queue.
+/// Once the worker claims the operation, wait for the actual result.
+pub fn request<T>(
+    wait: Duration,
+    enqueue: impl FnOnce(Reply<T>),
+) -> Result<T, mpsc::RecvTimeoutError> {
+    use mpsc::RecvTimeoutError::{Disconnected, Timeout};
+
+    let (result, rx) = mpsc::channel();
+    let pending = Arc::new(AtomicBool::new(true));
+    let deadline = Instant::now() + wait;
+    enqueue(Reply { deadline, pending: pending.clone(), result });
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(outcome) => outcome,
+        Err(Timeout) if !pending.swap(false, Ordering::AcqRel) => {
+            rx.recv().map_err(|_| Disconnected)?
+        }
+        Err(error) => Err(error),
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Wake(Arc<(Mutex<bool>, Condvar)>);
@@ -83,7 +127,36 @@ pub fn sync_channel<T>(capacity: usize, wake: Option<&Wake>) -> (SyncSender<T>, 
 mod tests {
     use super::*;
     use std::thread;
-    use std::time::Duration;
+
+    #[test]
+    fn dropped_or_expired_operations_do_not_run() {
+        use mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        assert_eq!(request::<()>(Duration::from_secs(1), drop), Err(Disconnected));
+        let expired = request::<()>(Duration::ZERO, |reply| {
+            reply.apply(|| panic!("expired operation ran"));
+        });
+        assert_eq!(expired, Err(Timeout));
+        let mut queued = None;
+        assert_eq!(request::<()>(Duration::ZERO, |r| queued = Some(r)), Err(Timeout));
+        queued.unwrap().apply(|| panic!("cancelled operation ran"));
+    }
+
+    #[test]
+    fn claimed_operations_report_their_result_even_after_the_deadline() {
+        let wait = Duration::from_millis(50);
+        let result = request(wait, |reply| {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                reply.apply(|| {
+                    tx.send(()).unwrap();
+                    thread::sleep(wait * 2);
+                    42
+                });
+            });
+            rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        });
+        assert_eq!(result, Ok(42));
+    }
 
     #[test]
     fn an_enqueue_between_scan_and_sleep_is_not_lost() {

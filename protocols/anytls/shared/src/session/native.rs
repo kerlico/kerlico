@@ -5,6 +5,7 @@ use super::*;
 use crate::tx::input::Input;
 use crate::tx::{NativeBatch, TaskWaiter};
 use kerlico_shared::{AsyncWriteInput, WriteInput};
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
@@ -88,6 +89,48 @@ fn wake_tasks(tx: &mut Tx) {
         if ready && !waiter.woken {
             waiter.woken = true;
             waiter.waker.wake_by_ref();
+        }
+    }
+}
+
+fn release_batch(ready: &mut VecDeque<NativeBatch>, ticket: u64) {
+    for batch in ready {
+        if batch.owner == Some(ticket) {
+            batch.owner = None;
+        }
+    }
+}
+
+/// A FIN can arrive while a write is waiting for room, or while its sealed
+/// batch belongs to an application task that won't poll again. Leave the
+/// ciphertext in order and let the session writer drain it.
+pub(super) fn release_writers(inner: &Inner, core: &Core) {
+    let mut tx = inner.lock_tx();
+    let Tx {
+        task_waiters,
+        ready,
+        ..
+    } = &mut *tx;
+    let mut removed = false;
+    task_waiters.retain(|waiter| {
+        if !waiter
+            .stream
+            .as_ref()
+            .is_some_and(|stream| std::ptr::eq(stream.as_ptr(), core))
+        {
+            return true;
+        }
+        if waiter.end.is_some() {
+            release_batch(ready, waiter.ticket);
+        }
+        waiter.waker.wake_by_ref();
+        removed = true;
+        false
+    });
+    if removed {
+        wake_tasks(&mut tx);
+        if tx.flushing {
+            inner.native.as_ref().unwrap().write_notify.notify_one();
         }
     }
 }
@@ -292,7 +335,7 @@ impl SendState {
         self.end = None;
         wake_tasks(tx);
     }
-    fn register(&mut self, tx: &mut Tx, cx: &Context<'_>) {
+    fn register(&mut self, tx: &mut Tx, cx: &Context<'_>, core: Option<&Arc<Core>>) {
         let ticket = *self.ticket.get_or_insert_with(|| tx.ticket());
         if let Some(waiter) = tx.task_waiters.iter_mut().find(|w| w.ticket == ticket) {
             waiter.end = self.end;
@@ -301,6 +344,7 @@ impl SendState {
         } else {
             tx.task_waiters.push_back(TaskWaiter {
                 ticket,
+                stream: core.map(Arc::downgrade),
                 end: self.end,
                 waker: cx.waker().clone(),
                 woken: false,
@@ -324,6 +368,7 @@ fn poll_submit(
     state: &mut SendState,
     cx: &mut Context<'_>,
     item: Out<'_>,
+    core: Option<&Arc<Core>>,
 ) -> Poll<io::Result<()>> {
     let mut tx = inner.lock_tx();
     if state.end.is_some_and(|end| tx.written >= end) {
@@ -335,6 +380,10 @@ fn poll_submit(
         return Poll::Ready(Err(closed_error()));
     }
     if state.end.is_none() {
+        if core.is_some_and(|core| core.is_closed()) {
+            state.remove(&mut tx);
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         let first = tx
             .task_waiters
             .iter()
@@ -342,7 +391,7 @@ fn poll_submit(
             .map(|w| w.ticket);
         let room = tx.pending() == 0 || tx.pending() < tx.rate.limit();
         if !room || (first.is_some() && first != state.ticket) {
-            state.register(&mut tx, cx);
+            state.register(&mut tx, cx, core);
             return Poll::Pending;
         }
         if let Some(ticket) = state.ticket {
@@ -376,17 +425,22 @@ fn poll_submit(
         state.remove(&mut tx);
         Poll::Ready(Ok(()))
     } else {
-        state.register(&mut tx, cx);
+        state.register(&mut tx, cx, core);
         inner.native.as_ref().unwrap().write_notify.notify_one();
         Poll::Pending
     }
 }
 
-pub(super) fn submit(inner: &Arc<Inner>, item: Out<'_>, sync: bool) -> io::Result<()> {
+pub(super) fn submit(
+    inner: &Arc<Inner>,
+    item: Out<'_>,
+    sync: bool,
+    core: Option<&Arc<Core>>,
+) -> io::Result<()> {
     if sync {
         let mut state = SendState::new(inner);
         return runtime()?.block_on(std::future::poll_fn(|cx| {
-            poll_submit(inner, &mut state, cx, item)
+            poll_submit(inner, &mut state, cx, item, core)
         }));
     }
     let mut tx = inner.lock_tx();
@@ -427,11 +481,7 @@ impl Writer {
     fn relinquish(&mut self) {
         if let Some(ticket) = self.state.ticket {
             let mut tx = self.stream.session.lock_tx();
-            for batch in &mut tx.ready {
-                if batch.owner == Some(ticket) {
-                    batch.owner = None;
-                }
-            }
+            release_batch(&mut tx.ready, ticket);
             self.state.remove(&mut tx);
             self.stream
                 .session
@@ -450,7 +500,7 @@ impl Writer {
 
 fn poll_input_send(
     inner: &Arc<Inner>,
-    sid: u32,
+    core: &Arc<Core>,
     state: &mut SendState,
     input: &mut Input,
     cx: &mut Context<'_>,
@@ -470,6 +520,10 @@ fn poll_input_send(
         return Poll::Ready(Err(closed_error()));
     }
     if state.end.is_none() {
+        if core.is_closed() {
+            state.remove(&mut tx);
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         let first = tx
             .task_waiters
             .iter()
@@ -477,11 +531,11 @@ fn poll_input_send(
             .map(|w| w.ticket);
         let room = tx.pending() == 0 || tx.pending() < tx.rate.limit();
         if !room || (first.is_some() && first != state.ticket) {
-            state.register(&mut tx, cx);
+            state.register(&mut tx, cx, Some(core));
             return Poll::Pending;
         }
         compact(&mut tx);
-        match tx.seal_input(sid, input, &inner.kernel) {
+        match tx.seal_input(core.sid, input, &inner.kernel) {
             Ok(encoded) => {
                 // A writable empty session can hand its buffer straight back
                 // to this stream. Only a suffix which actually remains queued
@@ -561,7 +615,7 @@ fn poll_input_send(
         }
         Poll::Ready(Ok(n))
     } else {
-        state.register(&mut tx, cx);
+        state.register(&mut tx, cx, Some(core));
         inner.native.as_ref().unwrap().write_notify.notify_one();
         Poll::Pending
     }
@@ -591,7 +645,7 @@ impl AsyncWrite for Writer {
             }
             return poll_input_send(
                 &this.stream.session,
-                this.stream.core.sid,
+                &this.stream.core,
                 &mut this.state,
                 input,
                 cx,
@@ -623,7 +677,13 @@ impl AsyncWrite for Writer {
             sid: this.stream.core.sid,
             data: &bytes[..this.accepted],
         };
-        std::task::ready!(poll_submit(&this.stream.session, &mut this.state, cx, item))?;
+        std::task::ready!(poll_submit(
+            &this.stream.session,
+            &mut this.state,
+            cx,
+            item,
+            Some(&this.stream.core),
+        ))?;
         Poll::Ready(Ok(this.accepted))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -660,7 +720,7 @@ impl AsyncWriteInput for Writer {
         let input = this.input.as_mut().ok_or(io::ErrorKind::Unsupported)?;
         poll_input_send(
             &this.stream.session,
-            this.stream.core.sid,
+            &this.stream.core,
             &mut this.state,
             input,
             cx,
@@ -749,6 +809,69 @@ mod tests {
         )
         .unwrap();
         (client, accept, closing)
+    }
+
+    #[test]
+    fn fin_releases_only_its_writers_and_preserves_already_sealed_records() {
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let (_peer, local) = crate::tests::pair();
+        let inner = Arc::new(
+            Inner::new(
+                Role::Server,
+                local,
+                SchemeCell::new(crate::Scheme::default_scheme()),
+                Parser::new(Role::Server, None),
+            )
+            .unwrap(),
+        );
+        let old = Arc::new(Core::new(1, Parse::Data, Arc::downgrade(&inner)));
+        let new = Arc::new(Core::new(1, Parse::Data, Arc::downgrade(&inner)));
+        let wakes = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let format = inner.lock_tx().input_format().unwrap();
+        let mut owner = SendState::new(&inner);
+        let mut pending = SendState::new(&inner);
+        let mut other = SendState::new(&inner);
+        let (end, ciphertext) = {
+            let mut tx = inner.lock_tx();
+            let mut input = Input::new(format);
+            input.copy_from(&vec![0x33; 2 * MAX_DATA]);
+            let sealed = tx.seal_input(old.sid, &mut input, &inner.kernel).unwrap();
+            assert!(tx.pending() >= tx.rate.limit());
+            owner.end = Some(tx.appended);
+            owner.register(&mut tx, &cx, Some(&old));
+            tx.ready.push_back(NativeBatch {
+                storage: sealed.storage.clone(),
+                len: sealed.len,
+                owner: owner.ticket,
+                input: true,
+            });
+            tx.flushing = true;
+            (tx.appended, sealed.storage)
+        };
+        let mut input = Input::new(format);
+        input.copy_from(b"late");
+        assert!(poll_input_send(&inner, &old, &mut pending, &mut input, &mut cx).is_pending());
+        other.register(&mut inner.lock_tx(), &cx, Some(&new));
+        old.finish(None);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            poll_input_send(&inner, &old, &mut pending, &mut input, &mut cx),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+        let tx = inner.lock_tx();
+        assert_eq!(tx.task_waiters.len(), 1);
+        assert_eq!(Some(tx.task_waiters[0].ticket), other.ticket);
+        assert_eq!(tx.appended, end);
+        assert_eq!(tx.ready.len(), 1);
+        assert_eq!(tx.ready[0].owner, None);
+        assert_eq!(tx.ready[0].storage, ciphertext);
     }
 
     #[test]

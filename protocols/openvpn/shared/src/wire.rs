@@ -47,6 +47,8 @@ pub trait Carrier: Send {
     fn receive_ready(&mut self) -> io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
+    /// The UDP client acknowledged this server's random reset challenge.
+    fn confirm_reset(&mut self) {}
     fn datagrams(&self) -> bool;
     fn ipv6(&self) -> bool;
 }
@@ -498,7 +500,7 @@ mod tests {
 pub struct TcpCarrier {
     socket: TcpStream,
     pending: Vec<u8>,
-    tx: Vec<u8>,
+    tx: TcpOutput,
     offset: usize,
     #[cfg(unix)]
     wake: Option<SocketWake>,
@@ -512,7 +514,7 @@ impl TcpCarrier {
         Ok(Self {
             socket,
             pending: Vec::new(),
-            tx: Vec::new(),
+            tx: TcpOutput::default(),
             offset: 0,
             #[cfg(unix)]
             wake: None,
@@ -537,6 +539,9 @@ impl TcpCarrier {
     }
 
     fn take_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.tx.failed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let pending = &self.pending[self.offset..];
         let Some(header) = pending.first_chunk::<2>() else {
             return Ok(None);
@@ -554,16 +559,101 @@ impl TcpCarrier {
     }
 
     fn write_frames<'a>(&mut self, frames: impl IntoIterator<Item = &'a [u8]>) -> io::Result<()> {
-        self.tx.clear();
+        let result = self.tx.write_frames(&mut self.socket, frames);
+        if self.tx.failed {
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct TcpOutput {
+    wire: Vec<u8>,
+    failed: bool,
+}
+
+impl TcpOutput {
+    fn write_frames<'a>(
+        &mut self,
+        socket: &mut impl Write,
+        frames: impl IntoIterator<Item = &'a [u8]>,
+    ) -> io::Result<()> {
+        if self.failed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.wire.clear();
         for frame in frames {
             if !(1..=MAX_FRAME).contains(&frame.len()) {
                 return Err(invalid("invalid TCP frame length"));
             }
-            self.tx
-                .extend_from_slice(&(frame.len() as u16).to_be_bytes());
-            self.tx.extend_from_slice(frame);
+            self.wire.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+            self.wire.extend_from_slice(frame);
         }
-        self.socket.write_all(&self.tx)
+        socket.write_all(&self.wire).map_err(|error| {
+            // write_all can leave part of a length prefix or ciphertext on
+            // the wire. Retrying a packet would start a new frame mid-record.
+            self.failed = true;
+            if retry(&error) {
+                io::Error::new(io::ErrorKind::ConnectionAborted, error)
+            } else {
+                error
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tcp_output_tests {
+    use super::*;
+
+    struct ShortWrite {
+        limit: usize,
+        error: io::ErrorKind,
+        sent: Vec<u8>,
+    }
+
+    impl Write for ShortWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.sent.len() == self.limit {
+                return Err(self.error.into());
+            }
+            let n = bytes.len().min(self.limit - self.sent.len());
+            self.sent.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn partial_tcp_frame_timeout_terminates_the_carrier() {
+        let frames = [b"one".as_slice(), b"two".as_slice()];
+        let wire = b"\x00\x03one\x00\x03two";
+        for error in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            for limit in [1, 3, 6, 9] {
+                let mut output = TcpOutput::default();
+                let mut socket = ShortWrite { limit, error, sent: Vec::new() };
+                let failed = output.write_frames(&mut socket, frames).unwrap_err();
+                assert_eq!(failed.kind(), io::ErrorKind::ConnectionAborted);
+                assert_eq!(socket.sent, &wire[..limit]);
+                socket.limit = usize::MAX;
+                let retry = output.write_frames(&mut socket, frames).unwrap_err();
+                assert_eq!(retry.kind(), io::ErrorKind::BrokenPipe);
+                assert_eq!(socket.sent, &wire[..limit]);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_frame_before_io_keeps_the_carrier_usable() -> io::Result<()> {
+        let mut output = TcpOutput::default();
+        let mut socket = Vec::new();
+        assert!(output.write_frames(&mut socket, [b"one".as_slice(), b""]).is_err());
+        assert!(socket.is_empty());
+        output.write_frames(&mut socket, [b"next".as_slice()])?;
+        assert_eq!(socket, b"\x00\x04next");
+        Ok(())
     }
 }
 
@@ -664,9 +754,30 @@ impl Carrier for UdpCarrier {
 }
 
 pub fn is_initial_reset(frame: &[u8]) -> bool {
-    Control::parse(frame).is_some_and(|record| {
-        record.opcode == CLIENT_RESET && record.sequence == Some(0) && record.remote.is_none()
-    })
+    matches!(DatagramHeader::parse(frame), Some(DatagramHeader::Reset(_)))
+}
+
+/// Unauthenticated routing hints for a UDP listener. The selected session
+/// still validates the control channel or authenticates the data packet.
+pub enum DatagramHeader {
+    Reset([u8; 8]),
+    Control([u8; 8]),
+    Data(u32),
+}
+
+impl DatagramHeader {
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        if frame.first() == Some(&(DATA << 3)) {
+            let header = u32::from_be_bytes(*frame.first_chunk()?);
+            return Some(Self::Data(header & 0xff_ffff));
+        }
+        let record = Control::parse(frame)?;
+        if record.opcode == CLIENT_RESET && record.sequence == Some(0) && record.remote.is_none() {
+            Some(Self::Reset(record.session))
+        } else {
+            Some(Self::Control(record.session))
+        }
+    }
 }
 
 pub(crate) struct Control<'a> {

@@ -57,13 +57,13 @@ UDP_LANES = {"kerlico": {"mux": 1, "udp": 2}, "xray": {"mux": 1}}
 
 
 class Recorder(socketserver.BaseRequestHandler):
-    """UDP echo that keeps the source port of every datagram it receives."""
+    """Index source ports by the exact probe bytes before sending the echo."""
 
     def handle(self):
         data, sock = self.request
         self.server.mark()
         with self.server.lock:
-            self.server.sources.append(self.client_address[1])
+            self.server.sources.setdefault(data, set()).add(self.client_address[1])
         sock.sendto(data, self.client_address)
 
 
@@ -90,7 +90,7 @@ class Fixtures(mieru.Fixtures):
                 self.udp53 = self.add(mieru.SequentialUDP, "127.0.0.1", Recorder, "udp53", 53)
                 self.udp443 = self.add(mieru.SequentialUDP, "127.0.0.1", Recorder, "udp443", 443)
             for server in filter(None, (self.recorder, self.udp53, self.udp443)):
-                server.sources = []
+                server.sources = {}
             self.reflector = self.add(mieru.SequentialUDP, "127.0.0.1", Reflector, "reflector")
             self.reflector.answer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.reflector.answer.bind(("127.0.0.1", 0))
@@ -178,7 +178,13 @@ class Tap:
             except OSError:
                 client.close()
                 continue
+            # The five-second deadline only applies to establishing the carrier.
+            server.settimeout(None)
             with self.lock:
+                if self.listener.fileno() < 0:
+                    client.close()
+                    server.close()
+                    return
                 self.heads.append(bytearray())
                 index = len(self.heads) - 1
                 self.live.append((client, server))
@@ -194,19 +200,26 @@ class Tap:
                 if index is not None:
                     with self.lock:
                         head = self.heads[index]
-                        head.extend(data[:max(0, 64 - len(head))])
+                        # Stop at the command even if the addon length and
+                        # command arrive in different TCP reads.
+                        if len(head) < 18 or len(head) < 19 + head[17]:
+                            head.extend(data[:19 + 255 - len(head)])
+                            if len(head) >= 18:
+                                del head[19 + head[17]:]
                 sink.sendall(data)
         with contextlib.suppress(OSError):
             sink.shutdown(socket.SHUT_WR)
 
-    def commands(self, since=0):
+    def commands(self, since=0, until=None):
         """VLESS command of each carrier after `since`: version, UUID, addons length, addons, command."""
         with self.lock:
-            heads = [bytes(head) for head in self.heads[since:]]
+            heads = [bytes(head) for head in self.heads[since:until]]
         found = []
         for head in heads:
-            require(len(head) >= 19 and head[0] == 0, "分路器没有看到明文 VLESS 请求头")
-            found.append(COMMANDS.get(head[18 + head[17]], f"unknown-{head[18 + head[17]]}"))
+            require(len(head) >= 19 and head[0] == 0 and len(head) >= 19 + head[17],
+                    "分路器没有看到完整的明文 VLESS 请求头")
+            command = head[18 + head[17]]
+            found.append(COMMANDS.get(command, f"unknown-{command}"))
         return found
 
     def count(self):
@@ -216,13 +229,17 @@ class Tap:
     def cut(self):
         with self.lock:
             live, self.live = self.live, []
+            boundary = len(self.heads)
         for pair in live:
             for sock in pair:
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
                 sock.close()
+        return boundary
 
     def close(self):
+        with contextlib.suppress(OSError):
+            self.listener.shutdown(socket.SHUT_RDWR)
         self.listener.close()
         self.cut()
 
@@ -346,7 +363,11 @@ def associate(socks):
     return control, udp, bound
 
 
-def exchange(udp, bound, host, port, payload, source_port=None, timeout=mieru.IO_BUDGET):
+class NoDatagram(PacketFailure):
+    """No reply arrived within the receive window."""
+
+
+def exchange(udp, bound, host, port, payload, source_port=None, timeout=mieru.IO_BUDGET, *, previous=()):
     """Sends one datagram and checks the echo and the source the SOCKS reply names."""
     evidence = {"target": authority(host, port), "expected_length": len(payload), "expected_source": source_port or port}
     udp.settimeout(timeout)
@@ -354,11 +375,13 @@ def exchange(udp, bound, host, port, payload, source_port=None, timeout=mieru.IO
     try:
         packet, sender = udp.recvfrom(65535)
     except socket.timeout as error:
-        raise PacketFailure("UDP 没有回复", evidence) from error
+        raise NoDatagram("UDP 没有回复", evidence) from error
     source, got = unpack_udp(packet)
     evidence.update(source=list(source), actual_length=len(got), sender=list(sender))
-    if sender[1] != bound[1] or source[1] != (source_port or port) or got != payload:
+    if (sender != bound or not mieru.udp_source_matches(source, host, source_port or port)
+            or (got != payload and got not in previous)):
         raise PacketFailure("UDP 内容或回复来源不符", evidence)
+    return got
 
 
 def dropped(udp, bound, fixture, payload):
@@ -388,7 +411,10 @@ def udp_check(socks, fixtures, row, kind, tap):
             udp.sendto(b"\x00\x00\x00" + encode_address("127.0.0.1", port4) + payload, bound)
         udp.settimeout(mieru.IO_BUDGET)
         for payload in pending:
-            require(unpack_udp(udp.recvfrom(65535)[0])[1] == payload, "UDP 连发的顺序或边界不符")
+            wire, sender = udp.recvfrom(65535)
+            source, got = unpack_udp(wire)
+            require(sender == bound and source == ("127.0.0.1", port4) and got == payload,
+                    "UDP 连发的来源、顺序或边界不符")
         expected = row.get("policy", {}).get(kind, {})
         for port, fixture in ((53, fixtures.udp53), (443, fixtures.udp443)):
             if fixture is None or port not in expected:
@@ -436,18 +462,9 @@ def http_check(http, fixtures):
 
 
 def wrong_id_check(args, folder, kind, row, keys, peer, fixtures):
-    before = fixtures.tcp4.count
-    with client_process(args, folder, kind, row, keys, peer, WRONG_ID, "wrong-id") as (_, socks, _http):
-        denied = False
-        try:
-            conn, _ = mieru.socks_connect(socks, "127.0.0.1", fixtures.tcp4.server_address[1])
-            with conn:
-                conn.settimeout(5)
-                conn.sendall(b"must-not-reach-echo")
-                denied = not conn.recv(64)
-        except (Failure, OSError):
-            denied = True
-    require(denied and fixtures.tcp4.count == before, "错误 UUID 的流到达了回显目标")
+    with client_process(args, folder, kind, row, keys, peer, WRONG_ID, "wrong-id") as (client, socks, _http):
+        mieru.expect_bad_credentials(socks, fixtures.tcp4, early_connect_timeout=5)
+        client.ensure_alive()
 
 
 def row_case(args, folder, name, kind, fixtures):
@@ -481,13 +498,31 @@ def row_case(args, folder, name, kind, fixtures):
 def resend_until_echo(udp, bound, port, payload, seconds=15):
     """After a cut the first datagrams may meet the dead carrier, as UDP may lose them."""
     deadline = time.monotonic() + seconds
+    previous = set()
     while time.monotonic() < deadline:
+        # A reply to an earlier attempt can arrive after the next send.
+        # Only accept probes actually sent during this retry loop.
+        probe = payload + os.urandom(16)
         try:
-            exchange(udp, bound, "127.0.0.1", port, payload, timeout=0.4)
-            return
-        except PacketFailure:
-            continue
+            return exchange(udp, bound, "127.0.0.1", port, probe, timeout=0.4, previous=previous)
+        except NoDatagram:
+            previous.add(probe)
     raise Failure("切断承载后再发送的数据报始终没有回复")
+
+
+def recorded_port(fixture, probe):
+    with fixture.lock:
+        ports = fixture.sources.pop(probe, ())
+    require(len(ports) == 1, f"源站没有看到此探针或看到了多个源端口：{sorted(ports)}")
+    return next(iter(ports))
+
+
+def reattach_commands(tap, since, boundary, expected):
+    commands = tap.commands(since, boundary)
+    reconnected = tap.commands(boundary)
+    require(commands == [expected] and reconnected and set(reconnected) == {expected},
+            f"期望切断前后的承载命令均为 {expected}，实际为 {commands} -> {reconnected}")
+    return commands, reconnected
 
 
 def reattach_case(args, folder, server_kind, client_kind, fixtures):
@@ -504,19 +539,20 @@ def reattach_case(args, folder, server_kind, client_kind, fixtures):
             for label, fixture, same in (("xudp", fixtures.recorder, True), ("plain-udp", fixtures.udp53, False)):
                 if fixture is None:
                     continue
+                since = tap.count()
                 control, udp, bound = associate(socks)
                 with contextlib.closing(control), contextlib.closing(udp):
                     port = fixture.server_address[1]
-                    since = tap.count()
-                    exchange(udp, bound, "127.0.0.1", port, f"{label}-before".encode())
-                    before = fixture.sources[-1]
-                    command = tap.commands(since)
-                    tap.cut()
+                    probe = f"{label}-before".encode() + os.urandom(16)
+                    exchange(udp, bound, "127.0.0.1", port, probe)
+                    before = recorded_port(fixture, probe)
+                    boundary = tap.cut()
                     time.sleep(0.5)
-                    resend_until_echo(udp, bound, port, f"{label}-after".encode())
-                    after = fixture.sources[-1]
-                    record[label] = {"commands": command, "before": before, "after": after}
-                    require(command == (["mux"] if same else ["udp"]), f"{label} 的承载命令不符：{command}")
+                    echoed = resend_until_echo(udp, bound, port, f"{label}-after".encode())
+                    after = recorded_port(fixture, echoed)
+                    commands, reconnected = reattach_commands(tap, since, boundary, "mux" if same else "udp")
+                    record[label] = {"commands": commands, "before": before, "after": after,
+                                     "commands_after": reconnected}
                     if same:
                         require(after == before, f"GlobalID 续接后源站看到的源端口从 {before} 变成 {after}")
                     else:

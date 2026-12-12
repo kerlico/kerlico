@@ -43,7 +43,7 @@ mieru 共享 crate 在 Linux 上通过 `libc` 的 `recvmmsg` 批量接收 UDP �
 
 mieru 共享 crate 将每个服务端 UDP 监听分配给一个按需启动的 Tokio 单线程执行器。监听的套接字、发送队列、维护定时器和已交给出站的 `AsyncTcp` 都由该执行器驱动。认证、重排、窗口和恢复仍由同一个共享状态机处理，拨号仍属于出站。
 
-`kerlico-outbound` 在 Linux 上直接依赖 `libc`，用于已完成协议转换的原生 TCP 之间的内核复制和原生 UDP 的批量收发。依赖图保持独立于协议和角色 crate。
+`kerlico-shared` 在 Unix 上用 `libc` 区分 UDP 的报文过长和缓冲区不足，供客户端和出站共用。`kerlico-outbound` 在 Linux 上直接依赖 `libc`，用于已完成协议转换的原生 TCP 之间的内核复制和原生 UDP 的批量收发。依赖图保持独立于协议和角色 crate。
 
 `kerlico-shared::AsyncTcp` 使用 Tokio 的异步读写契约和已有执行器句柄，持有协议交出的明文读写两半；共享包不创建执行器、不拨号，也不依赖协议角色。统一出站可以把原生 TCP 转发移到这个执行器，见服务端文档。出站启用 Tokio 宏来同时推进两个方向和共同空闲期限。
 
@@ -139,7 +139,9 @@ AnyTLS 客户端 crate 用 `kerlico-outbound` 建立独立客户端的 TCP 连�
 
 客户端叶子的注册表把协议 id 对到该协议的 `CLIENT`。WireGuard 和 OpenVPN 提供数据包平面（`DataPlane`）。mieru、vless、anytls、hy2 和 ss2022 的 `ClientEntry::Proxy` 返回 `Arc<dyn Upstream>`。一个协议只能是数据包隧道或代理其中一种。
 
-`Upstream`、`Stream` 和 `Association` 定义在 `kerlico-shared` 的 `proxy` 模块，因为协议的客户端 crate 也会作为 `landing-<id>` 编进服务端，不能依赖客户端叶子。`Upstream::open_stream(host, port)` 打开 TCP 流，`associate()` 打开一条 SOCKS5 UDP 关联，`close()` 幂等地取消它打开的全部流和关联。`Stream::read_for` 在等待期内没有数据时返回 `TimedOut`，结束时返回 `Ok(0)` 或 `UnexpectedEof`。`Association::send_to` 带本机应用的 UDP 来源，同一关联的来源不变。协议拒绝的单个数据报以 `Ok` 丢弃，只有关联已经结束才返回错误。`recv_for` 一次给出一个完整数据报及其来源。
+`Upstream`、`Stream` 和 `Association` 定义在 `kerlico-shared` 的 `proxy` 模块，因为协议的客户端 crate 也会作为 `landing-<id>` 编进服务端，不能依赖客户端叶子。`Upstream::open_stream(host, port)` 打开 TCP 流，`associate()` 打开一条 SOCKS5 UDP 关联，`close()` 幂等地取消它打开的全部流和关联。`Stream::read_for` 在等待期内没有数据时返回 `TimedOut`，结束时返回 `Ok(0)` 或 `UnexpectedEof`。
+
+`Association::send_to` 带本机应用的 UDP 来源，同一关联的来源不变。协议拒绝的单个数据报以 `Ok` 丢弃，只有关联已经结束才返回错误。需要区分是否已提交的本机前端和落地调用 `try_send_to`，遇到被拒的单包会收到 `WouldBlock`，保留关联，不更新流量和空闲时间。两种调用共用同一发送路径。`recv_for` 一次给出一个完整数据报及其来源。
 
 SOCKS5 和 HTTP 前端在 `crates/client/src/proxy/`，只属于客户端叶子，所以服务端的 `landing-<id>` 构建不编入本机代理。前端用到的依赖里只有 `httparse` 是客户端叶子独有的。服务端叶子也依赖 `if-addrs`。`kerlico-shared`、`kerlico-outbound` 和 `kerlico-vless` 直接依赖 `socket2` 0.6，服务端叶子、`kerlico-mieru-server` 和 `kerlico-anytls-server` 直接依赖 `socket2` 0.5。
 
@@ -157,6 +159,14 @@ kerlico-client --mieru-proxy client.json    # 同一路径，protocol 固定为 
 LAN 开关为真时，枚举实际接口上的 IPv4 私网和链路本地地址，以及 IPv6 ULA 和链路本地地址，逐一绑定。IPv6 设置 `IPV6_V6ONLY`，链路本地地址携带接口作用域。没有合适地址时拒绝，不扩大到公网 wildcard。所有端口成功绑定后才开始接入，失败时释放先前绑定的端口。`Proxy::start(upstream, &LocalEntry)` 返回的句柄提供 `socks5_addrs()`、`http_addrs()`、`wait()` 和 `close()`；释放句柄会停止监听并等待受控任务。
 
 SOCKS5 包含 `CONNECT` 和 `UDP ASSOCIATE`，只接受无认证方法。UDP 关联受 TCP 控制连接的生命周期约束，验证请求声明的地址和实际来源，端口为 0 时固定第一个合法 UDP 来源。拒绝分片注入，回复写出协议给的来源地址。HTTP 代理接受普通请求和 `CONNECT`。普通 HTTP 按每个请求的目标打开一条流，支持 Content-Length、chunked 和同一本机连接上的跨目标请求。CONNECT 保留预读的隧道数据。头部、行长度和消息边界有上限，冲突的长度、非法地址和不支持的升级或期望明确拒绝。本机 TCP 读到 EOF 后保留反向响应，直到对端关闭、取消或 300 秒空闲。接入的本机连接设置 `TCP_NODELAY`，否则分两次写回应用的数据要等应用的延迟确认。SOCKS5 和 HTTP CONNECT 的 TCP 转发每个方向一次复制最多 64 KiB：从本机一次读到的数据整段交给协议写一次，协议一次交出的数据整段写回本机。
+
+普通 HTTP 连接在两个请求之间收到 EOF 时正常结束。仅收到部分请求头或请求体时会拒绝该请求，并释放已为它打开的上游流。上传请求体时也会读取上游响应。若上游提前返回最终响应（例如 413），入口会停止上传，转发该响应并关闭本机连接，避免把剩余请求体当作下一条请求。写入上游请求体失败后，入口最多等 1 秒接收响应首字节，收到完整的 103 等临时响应后重新计时。已经开始接收的响应允许分段到达，仍受 300 秒空闲上限约束。空闲等待下一次请求的计时从上一次响应转发完毕开始。
+
+HTTP 消息头和分块尾字段各自最多 32 KiB、128 个字段，每行含 CRLF 最多 8 KiB。允许 `Connection: TE`，其中的 `TE` 选项和对应的 `TE` 头只在这一跳生效。CONNECT 带 Host 时须与请求的目标一致。响应已经开始后遇到错误只关闭连接，不再附加一份错误响应。
+
+SOCKS5 入口拒绝含空白或控制字符的域名，这类数据报不占用 UDP 来源端口。UDP ASSOCIATE 遇上游明确不支持时返回命令不支持（REP 7），声明的来源 IP 与控制连接不符时返回拒绝（REP 2），一般建连失败返回 REP 1。SOCKS5 和 HTTP CONNECT 回复失败或预读数据上传失败时，立即释放已打开的上游流或关联。上游明确支持半关闭时，收到下行 EOF 后仍保留上传。转发预读数据和等待剩余上传时，停止信号与 300 秒空闲期限仍然有效。
+
+任一监听线程启动失败时，入口会停止并等待此前已启动的监听线程和连接任务。单条连接的工作线程创建失败时，只关闭该连接，监听器继续接入。SOCKS5 和 HTTP CONNECT 在相应的转发线程创建成功后才回复成功。
 
 ## 引擎和协议是两个 crate
 

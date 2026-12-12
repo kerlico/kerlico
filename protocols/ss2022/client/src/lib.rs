@@ -131,10 +131,8 @@ impl Client {
         }
         Err(last)
     }
-}
 
-impl Upstream for Client {
-    fn open_stream(&self, host: &str, port: u16) -> io::Result<Box<dyn Stream>> {
+    fn open_tcp(&self, host: &str, port: u16) -> io::Result<Tcp> {
         self.check()?;
         let destination = address(host, port)?;
         let socket = self.tcp_socket()?;
@@ -154,7 +152,13 @@ impl Upstream for Client {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         tcp.push(Arc::downgrade(&flow));
-        Ok(Box::new(Tcp(flow)))
+        Ok(Tcp(flow))
+    }
+}
+
+impl Upstream for Client {
+    fn open_stream(&self, host: &str, port: u16) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(self.open_tcp(host, port)?))
     }
 
     fn associate(&self) -> io::Result<Box<dyn Association>> {
@@ -244,20 +248,21 @@ impl Udp {
 }
 
 impl Association for Udp {
-    fn send_to(&self, _: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+    fn send_to(&self, source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+        kerlico_shared::ignore_udp_refusal(self.try_send_to(source, host, port, payload))
+    }
+    fn try_send_to(&self, _: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
         self.check()?;
-        let Ok(addr) = address(host, port) else {
-            return Ok(());
-        };
+        let addr = address(host, port).map_err(|_| io::ErrorKind::WouldBlock)?;
         let limit = udp_wire_limit(self.peer);
         if payload.len() > limit {
-            return Ok(());
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         let mut control = UdpSocketControlData::default();
         control.client_session_id = self.id;
         control.packet_id = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         let mut out = BytesMut::new();
         crypto_io::encrypt_client_payload(
@@ -271,9 +276,14 @@ impl Association for Udp {
             &mut out,
         );
         if out.len() > limit {
-            return Ok(());
+            return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.socket.send_to(&out, self.peer).map(|_| ())
+        match self.socket.send_to(&out, self.peer) {
+            Ok(n) if n == out.len() => Ok(()),
+            Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+            Err(error) if kerlico_shared::udp_send_refused(&error) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(error) => Err(error),
+        }
     }
 
     fn recv_for(&self, wait: Duration) -> io::Result<(String, u16, Vec<u8>)> {
@@ -334,7 +344,7 @@ impl Association for Udp {
 }
 
 enum Landing {
-    Tcp(Box<dyn Stream>),
+    Tcp(Tcp),
     Udp(Box<dyn Association>, Destination),
 }
 
@@ -348,7 +358,7 @@ pub fn land(
     Ok(Box::new(match dest.transport() {
         Transport::Tcp => Landing::Tcp(
             client
-                .open_stream(dest.host(), dest.port())
+                .open_tcp(dest.host(), dest.port())
                 .map_err(|_| OpenError::Transport)?,
         ),
         Transport::Udp => Landing::Udp(
@@ -374,15 +384,16 @@ impl InboundStream for Landing {
 
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
         match self {
-            Self::Tcp(tcp) => tcp.write_all(buf),
-            Self::Udp(udp, dest) => udp.send_to(
-                SocketAddr::from(([0, 0, 0, 0], 0)),
-                dest.host(),
-                dest.port(),
-                buf,
-            ),
+            Self::Tcp(tcp) => tcp.0.write_some(buf, FLOW_WAIT),
+            Self::Udp(udp, dest) => udp
+                .try_send_to(
+                    SocketAddr::from(([0, 0, 0, 0], 0)),
+                    dest.host(),
+                    dest.port(),
+                    buf,
+                )
+                .map(|_| buf.len()),
         }
-        .map(|_| buf.len())
         .map_err(map_io)
     }
 
@@ -391,5 +402,46 @@ impl InboundStream for Landing {
             Self::Tcp(tcp) => tcp.finish_write().map(|_| true).map_err(map_io),
             Self::Udp(..) => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn encrypted_udp_overhead_can_refuse_a_packet_without_closing_the_landing() -> io::Result<()> {
+        let peer = UdpSocket::bind("127.0.0.1:0")?;
+        peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut settings = Settings::default();
+        settings.insert_text("method", "2022-blake3-aes-128-gcm");
+        settings.insert_text("password", "AAECAwQFBgcICQoLDA0ODw==");
+        let target = Destination::new("example.test", 53, Transport::Udp).unwrap();
+        let landing = land("127.0.0.1", peer.local_addr()?.port(), &settings, &target).unwrap();
+        assert_eq!(landing.write_to_user(&vec![0; 65_507]), Err(PlaneFault::Again));
+        assert_eq!(landing.write_to_user(b"next"), Ok(4));
+        let n = peer.recv(&mut [0; 65_535])?;
+        assert!((4..65_507).contains(&n));
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_landing_reports_short_writes_and_retries_only_the_tail() -> io::Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let control = TcpStream::connect(listener.local_addr()?)?;
+        let (_local, _) = listener.accept()?;
+        let (stream, mut peer) = tokio::io::duplex(3);
+        let landing = Landing::Tcp(Tcp(Arc::new(TcpFlow::new(control, stream))));
+        assert_eq!(landing.write_to_user(b"abcdef"), Ok(3));
+        assert_eq!(landing.write_to_user(b"def"), Err(PlaneFault::Again));
+        let wait = Duration::from_secs(2);
+        let mut received = vec![0; 3];
+        block(wait, peer.read_exact(&mut received))?;
+        assert_eq!(landing.write_to_user(b"def"), Ok(3));
+        assert_eq!(landing.finish_to_user(), Ok(true));
+        block(wait, peer.read_to_end(&mut received))?;
+        assert_eq!(received, b"abcdef");
+        Ok(())
     }
 }

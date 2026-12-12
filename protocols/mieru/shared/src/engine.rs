@@ -43,6 +43,76 @@ pub struct Account {
     pub password: String,
 }
 
+/// Publishing a new account list preserves credentials that did not change.
+/// Only this table holds strong references to the registration tokens.
+#[derive(Clone, Default)]
+pub struct ServerAccounts(Arc<Mutex<BTreeMap<String, Registration>>>);
+
+struct Registration {
+    password: String,
+    token: Arc<()>,
+}
+
+impl ServerAccounts {
+    pub fn replace(&self, accounts: Vec<Account>) {
+        let mut current = self.0.lock().expect("accounts");
+        let next = accounts.into_iter().map(|Account { username, password }| {
+            let token = current.get(&username)
+                .filter(|entry| entry.password == password)
+                .map(|entry| entry.token.clone())
+                .unwrap_or_default();
+            (username, Registration { password, token })
+        }).collect();
+        *current = next;
+    }
+}
+
+enum Accounts {
+    Shared(Arc<Mutex<Vec<Account>>>),
+    Registered(ServerAccounts),
+}
+
+impl Accounts {
+    fn open(&self, header: &[u8]) -> Option<(crypto::Opened, Option<Weak<()>>)> {
+        // Snapshot each password and its registration together. Key derivation
+        // does not hold up account changes or other peers' handshakes.
+        let snapshot: Vec<_> = match self {
+            Self::Shared(accounts) => accounts.lock().expect("accounts").iter()
+                .map(|account| (account.clone(), None))
+                .collect(),
+            Self::Registered(accounts) => accounts.0.lock().expect("accounts").iter()
+                .map(|(name, entry)| (
+                    Account { username: name.clone(), password: entry.password.clone() },
+                    Some(Arc::downgrade(&entry.token)),
+                ))
+                .collect(),
+        };
+        snapshot.into_iter().find_map(|(account, registration)| {
+            crypto::open_first(&account.username, &account.password, header, meta::unix_now())
+                .map(|opened| (opened, registration))
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Identity {
+    username: String,
+    registration: Option<Weak<()>>,
+}
+
+impl Identity {
+    fn is_current(&self) -> bool {
+        self.registration.as_ref().is_none_or(|token| token.strong_count() != 0)
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for Identity {
+    fn from(username: &str) -> Self {
+        Self { username: username.to_owned(), registration: None }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Target {
     pub host: String,
@@ -111,7 +181,7 @@ enum LinkSocket {
 struct LinkSetup {
     role: Role,
     mtu: u16,
-    accounts: Arc<Mutex<Vec<Account>>>,
+    accounts: Accounts,
     socket: LinkSocket,
     ready: Option<Sender<Ready>>,
     bound_user: String,
@@ -126,9 +196,9 @@ struct Link {
     role: Role,
     tcp: bool,
     mtu: u16,
-    accounts: Arc<Mutex<Vec<Account>>>,
+    accounts: Accounts,
     send_dir: Mutex<Option<Direction>>,
-    bound_user: Mutex<String>,
+    bound_user: Mutex<Identity>,
     remote: SocketAddr,
     sessions: Mutex<HashMap<SocketAddr, SessionsByKey>>,
     write_tcp: Mutex<Option<Arc<TcpStream>>>,
@@ -150,7 +220,7 @@ struct Sess {
     link: Arc<Link>,
     id: u32,
     peer: SocketAddr,
-    username: String,
+    user: Identity,
     key: [u8; 32],
     pipe: Mutex<Pipe>,
     cv: Condvar,
@@ -167,7 +237,6 @@ struct Sess {
     last_rx: Mutex<Instant>,
     write_lock: Mutex<()>,
     read_lock: Mutex<()>,
-    phase: Mutex<ClientPhase>,
 }
 
 struct SendWindow {
@@ -181,6 +250,9 @@ struct SendWindow {
 struct Pipe {
     bytes: VecDeque<u8>,
     closed: bool,
+    // The first write, incoming reply and close all wake the same reader.
+    // Check them under the same lock used to enter the condition wait.
+    phase: ClientPhase,
     /// Threads that wait on the session's condvar. Bytes that arrive or leave wake nobody else.
     waiting: u32,
     task: Option<Waker>,
@@ -371,7 +443,7 @@ impl Client {
         let link = self.link()?;
         if self.inner.options.handshake == HandshakeMode::NoWait {
             let sess = open_raw(&link)?;
-            *sess.phase.lock().expect("phase") = ClientPhase::Lazy(request);
+            sess.pipe.lock().expect("pipe").phase = ClientPhase::Lazy(request);
             Ok(Conn {
                 kind: ConnKind::Stream(sess),
             })
@@ -458,6 +530,37 @@ pub fn serve_tcp(
     mtu: u16,
     ready: Sender<Ready>,
 ) -> io::Result<ServerHandle> {
+    start_tcp(tcp, peer, Accounts::Shared(accounts), mtu, ready)
+}
+
+impl ServerAccounts {
+    pub fn serve_tcp(
+        &self,
+        tcp: TcpStream,
+        peer: SocketAddr,
+        mtu: u16,
+        ready: Sender<Ready>,
+    ) -> io::Result<ServerHandle> {
+        start_tcp(tcp, peer, Accounts::Registered(self.clone()), mtu, ready)
+    }
+
+    pub fn serve_udp(
+        &self,
+        socket: UdpSocket,
+        mtu: u16,
+        ready: Sender<Ready>,
+    ) -> io::Result<ServerHandle> {
+        start_udp(socket, Accounts::Registered(self.clone()), mtu, ready)
+    }
+}
+
+fn start_tcp(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    accounts: Accounts,
+    mtu: u16,
+    ready: Sender<Ready>,
+) -> io::Result<ServerHandle> {
     tcp.set_nodelay(true).ok();
     tcp.set_read_timeout(Some(Duration::from_millis(200))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -480,6 +583,15 @@ pub fn serve_tcp(
 pub fn serve_udp(
     socket: UdpSocket,
     accounts: Arc<Mutex<Vec<Account>>>,
+    mtu: u16,
+    ready: Sender<Ready>,
+) -> io::Result<ServerHandle> {
+    start_udp(socket, Accounts::Shared(accounts), mtu, ready)
+}
+
+fn start_udp(
+    socket: UdpSocket,
+    accounts: Accounts,
     mtu: u16,
     ready: Sender<Ready>,
 ) -> io::Result<ServerHandle> {
@@ -519,7 +631,7 @@ fn dial_options(
     options: &ClientOptions,
     network: Option<&Weak<dyn Network>>,
 ) -> io::Result<Arc<Link>> {
-    let accounts = Arc::new(Mutex::new(vec![account.clone()]));
+    let accounts = Accounts::Shared(Arc::new(Mutex::new(vec![account.clone()])));
     let now = meta::unix_now();
     let send = crypto::client_direction(&account.username, &account.password, now);
     let transport = match options.transport {
@@ -623,7 +735,7 @@ impl Link {
             mtu,
             accounts,
             send_dir: Mutex::new(None),
-            bound_user: Mutex::new(bound_user),
+            bound_user: Mutex::new(Identity { username: bound_user, registration: None }),
             remote,
             sessions: Mutex::new(HashMap::new()),
             write_tcp: Mutex::new(write_tcp.map(Arc::new)),
@@ -801,18 +913,19 @@ impl Sess {
         link: Arc<Link>,
         id: u32,
         peer: SocketAddr,
-        username: String,
+        user: Identity,
         key: [u8; 32],
     ) -> Arc<Self> {
         Arc::new(Self {
             link,
             id,
             peer,
-            username,
+            user,
             key,
             pipe: Mutex::new(Pipe {
                 bytes: VecDeque::new(),
                 closed: false,
+                phase: ClientPhase::Established,
                 waiting: 0,
                 task: None,
             }),
@@ -841,7 +954,6 @@ impl Sess {
             last_rx: Mutex::new(Instant::now()),
             write_lock: Mutex::new(()),
             read_lock: Mutex::new(()),
-            phase: Mutex::new(ClientPhase::Established),
         })
     }
 
@@ -947,7 +1059,7 @@ impl Sess {
             let (next, status) = self.cv.wait_timeout(pipe, left).expect("cv");
             pipe = next;
             pipe.waiting -= 1;
-            if status.timed_out() && pipe.bytes.is_empty() {
+            if status.timed_out() && pipe.bytes.is_empty() && !pipe.closed {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "idle"));
             }
         }
@@ -1042,6 +1154,11 @@ impl Sess {
         let mut state = self.send_window.lock().expect("UDP send window");
         let window = u32::from(window);
         let old_window = std::mem::replace(&mut state.advertised, window);
+        // A peer may acknowledge the packet before it has sent OPEN_RESPONSE.
+        // Keep retransmission of the request armed until the session is open.
+        if self.waiting_for_open_response() {
+            return;
+        }
         if state.last_empty_ack == Some(unack) {
             // New tracked output invalidates this cache. A repeated empty
             // acknowledgement can still advertise newly available credit.
@@ -1123,7 +1240,7 @@ impl Sess {
         Ok(())
     }
 
-    fn write_app(&self, buf: &[u8]) -> io::Result<()> {
+    fn write_app(&self, buf: &[u8], mut queue_wait: Option<Duration>) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
@@ -1147,8 +1264,14 @@ impl Sess {
                     return Err(closed());
                 }
                 self.wait_slot()?;
-                let seq = self.next_send.fetch_add(1, Ordering::Relaxed);
-                self.emit_fragment(kind, seq, chunk, true, (count - index - 1) as u8)?;
+                let fragment = (count - index - 1) as u8;
+                if let Some(native) = &self.link.native {
+                    native.submit_segment(self, kind, chunk, fragment, queue_wait)?;
+                    queue_wait = Some(Duration::from_secs(60));
+                } else {
+                    let seq = self.next_send.fetch_add(1, Ordering::Relaxed);
+                    self.emit_fragment(kind, seq, chunk, true, fragment)?;
+                }
             }
         }
         Ok(())
@@ -1249,7 +1372,7 @@ impl Sess {
         if remember && !self.link.tcp {
             self.remember(kind, seq, payload, fragment);
         }
-        let result = self.write_wire(&envelope, payload);
+        let result = self.write_wire(kind, &envelope, payload);
         if result.is_err() && remember {
             self.send_window.lock().expect("UDP send window").flights.remove(&seq);
         }
@@ -1369,20 +1492,19 @@ impl Sess {
     }
 
     fn shutdown(&self, request: bool) {
-        let first = !self.closed.swap(true, Ordering::SeqCst);
-        self.pipe.lock().expect("pipe").closed = true;
+        let (first, was_started) = {
+            let mut pipe = self.pipe.lock().expect("pipe");
+            let first = !self.closed.swap(true, Ordering::SeqCst);
+            pipe.closed = true;
+            let started = !matches!(pipe.phase, ClientPhase::Lazy(_));
+            if !started {
+                pipe.phase = ClientPhase::Failed;
+            }
+            (first, started)
+        };
         self.wake_readers();
         self.send_cv.notify_all();
         self.wake_sender();
-        let was_started = {
-            let mut phase = self.phase.lock().expect("phase");
-            if matches!(*phase, ClientPhase::Lazy(_)) {
-                *phase = ClientPhase::Failed;
-                false
-            } else {
-                true
-            }
-        };
         if first && request && was_started {
             self.send_close(false);
         }
@@ -1418,7 +1540,7 @@ impl Sess {
             self.write_open(payload)
         } else {
             self.write_open(&[])?;
-            self.write_app(payload)
+            self.write_app(payload, None)
         }
     }
 
@@ -1427,13 +1549,14 @@ impl Sess {
             return Ok(());
         }
         let _write = self.write_lock.lock().expect("write");
-        if self.closed.load(Ordering::Acquire) {
-            return Err(closed());
-        }
         let lazy = {
-            let mut phase = self.phase.lock().expect("phase");
-            if matches!(*phase, ClientPhase::Lazy(_)) {
-                match std::mem::replace(&mut *phase, ClientPhase::AwaitReply) {
+            let mut pipe = self.pipe.lock().expect("pipe");
+            if self.closed.load(Ordering::Acquire) {
+                return Err(closed());
+            }
+            if matches!(pipe.phase, ClientPhase::Lazy(_)) {
+                self.cv.notify_all();
+                match std::mem::replace(&mut pipe.phase, ClientPhase::AwaitReply) {
                     ClientPhase::Lazy(request) => Some(request),
                     _ => unreachable!(),
                 }
@@ -1443,16 +1566,25 @@ impl Sess {
         };
         let result = if let Some(mut request) = lazy {
             request.extend_from_slice(payload);
-            let result = self.write_initial(&request);
-            self.cv.notify_all();
-            result
+            self.write_initial(&request)
         } else {
-            self.write_app(payload)
+            self.write_app(payload, None)
         };
-        if result.is_err() {
+        // Native UDP rejects a whole write before allocating its first sequence
+        // when the shared send queue is full. Other errors can be partial.
+        result.map_err(|error| {
+            if self.link.native.is_some() && error.kind() == io::ErrorKind::WouldBlock {
+                return error;
+            }
             self.shutdown(true);
-        }
-        result
+            if kerlico_shared::udp_send_refused(&error) {
+                // A window or queue timeout after the first fragment is fatal.
+                // Never let a relay treat a closed stream as a refused datagram.
+                io::Error::new(io::ErrorKind::BrokenPipe, error)
+            } else {
+                error
+            }
+        })
     }
 
     fn read_client(&self, buf: &mut [u8], wait: Option<Duration>) -> io::Result<usize> {
@@ -1471,21 +1603,21 @@ impl Sess {
         let _read = self.read_lock.lock().expect("read");
         let deadline = wait.map(|duration| Instant::now() + duration);
         loop {
-            let phase = self.phase.lock().expect("phase");
-            match &*phase {
+            let mut pipe = self.pipe.lock().expect("pipe");
+            match &pipe.phase {
                 ClientPhase::Established => break,
                 ClientPhase::Failed => return Err(closed()),
                 ClientPhase::AwaitReply => {
-                    drop(phase);
+                    drop(pipe);
                     let result = read_socks_reply_for(
                         self,
                         Some(remaining(deadline)?.unwrap_or(HANDSHAKE_TIMEOUT)),
                     );
                     match result {
-                        Ok(()) => *self.phase.lock().expect("phase") = ClientPhase::Established,
+                        Ok(()) => self.pipe.lock().expect("pipe").phase = ClientPhase::Established,
                         Err(error) => {
                             if error.kind() != io::ErrorKind::TimedOut {
-                                *self.phase.lock().expect("phase") = ClientPhase::Failed;
+                                self.pipe.lock().expect("pipe").phase = ClientPhase::Failed;
                                 self.shutdown(true);
                             }
                             return Err(error);
@@ -1493,17 +1625,15 @@ impl Sess {
                     }
                 }
                 ClientPhase::Lazy(_) => {
-                    drop(phase);
-                    let left = remaining(deadline)?.unwrap_or(Duration::from_millis(200));
-                    let mut pipe = self.pipe.lock().expect("pipe");
                     if pipe.closed {
                         return Err(closed());
                     }
+                    let left = remaining(deadline)?;
                     pipe.waiting += 1;
-                    let (mut pipe, _) = self
-                        .cv
-                        .wait_timeout(pipe, left.min(Duration::from_millis(200)))
-                        .expect("cv");
+                    pipe = match left {
+                        Some(wait) => self.cv.wait_timeout(pipe, wait).expect("cv").0,
+                        None => self.cv.wait(pipe).expect("cv"),
+                    };
                     pipe.waiting -= 1;
                 }
             }
@@ -1527,7 +1657,13 @@ impl Sess {
                 .clone()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "tcp"))?;
             let started = Instant::now();
-            write_all_timeout(tcp.as_ref(), wire)?;
+            if let Err(error) = write_all_timeout(tcp.as_ref(), wire) {
+                // All multiplexed sessions share one ordered nonce sequence.
+                // A failed batch may already have left a partial record on TCP.
+                // Retire the link before another writer acquires the wire lock.
+                self.link.close();
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, error));
+            }
             if wire.len() >= 16 * 1024 {
                 // A write that waited for the peer marks the underlay as slow. Its next segments
                 // go out one by one, so sessions that share it wait for a segment, not a batch.
@@ -1539,23 +1675,36 @@ impl Sess {
             let udp = udp
                 .as_ref()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "udp"))?;
-            udp.send(wire)?;
+            if udp.send(wire)? != wire.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
         }
         *self.last_tx.lock().expect("tx") = Instant::now();
         *self.link.last_activity.lock().expect("activity") = Instant::now();
         Ok(())
     }
 
-    fn write_wire(&self, envelope: &Envelope, payload: &[u8]) -> io::Result<()> {
+    fn write_wire(&self, kind: u8, envelope: &Envelope, payload: &[u8]) -> io::Result<()> {
+        // Check under the carrier's send lock. Cancellation may have won the
+        // race with a lazy OPEN or a retransmission waiting behind another flow.
+        let check = || {
+            if !self.link.alive.load(Ordering::Acquire)
+                || (self.closed.load(Ordering::Acquire) && !matches!(kind, CLOSE_REQUEST | CLOSE_RESPONSE))
+            {
+                return Err(closed());
+            }
+            Ok(())
+        };
         if let Some(native) = &self.link.native {
-            native.submit(self.peer, |wire| self.seal_udp(wire, envelope, payload))?;
+            native.submit(self.peer, None, |wire| {
+                check()?;
+                self.seal_udp(wire, envelope, payload)
+            })?;
             self.sent_now();
             return Ok(());
         }
         let mut wire = self.link.wire.lock().expect("wire order");
-        if !self.link.alive.load(Ordering::Acquire) {
-            return Err(closed());
-        }
+        check()?;
         wire.clear();
         if self.link.tcp {
             self.seal_tcp(&mut wire, envelope, payload)?;
@@ -1574,7 +1723,7 @@ impl Sess {
     }
 
     fn seal_udp(&self, wire: &mut Vec<u8>, envelope: &Envelope, payload: &[u8]) -> io::Result<()> {
-        let nonce = crypto::nonce_with_hint(&self.username);
+        let nonce = crypto::nonce_with_hint(&self.user.username);
         let mut dir = Direction::from_key(self.key);
         wire.extend_from_slice(&nonce);
         dir.seal_at_into(&nonce, &envelope.plain, wire);
@@ -1597,14 +1746,14 @@ impl Sess {
         let dir = guard
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "发送密钥未就绪"))?;
-        dir.seal_into(&self.username, &envelope.plain, wire);
+        dir.seal_into(&self.user.username, &envelope.plain, wire);
         wire.extend_from_slice(&envelope.prefix);
         if !payload.is_empty() {
             if envelope.mode == 0 {
-                dir.seal_into(&self.username, payload, wire);
+                dir.seal_into(&self.user.username, payload, wire);
             } else {
                 wire.extend(low_body(
-                    dir.seal(&self.username, payload),
+                    dir.seal(&self.user.username, payload),
                     envelope.mode,
                     envelope.mask,
                 )?);
@@ -1679,6 +1828,14 @@ impl Sess {
 }
 
 impl Conn {
+    /// Check only at handoff. Previously accepted streams remain usable.
+    pub fn account_is_current(&self) -> bool {
+        match &self.kind {
+            ConnKind::Stream(sess) => sess.user.is_current(),
+            ConnKind::Leg(leg) => leg.sess.user.is_current(),
+        }
+    }
+
     pub fn supports_async(&self) -> bool {
         matches!(&self.kind, ConnKind::Stream(sess) if sess.link.native.is_some())
     }
@@ -1741,6 +1898,12 @@ impl Conn {
         }
     }
 
+    /// A live UDP association can keep a previously accepted destination
+    /// after the login retires. Closing the association invalidates it.
+    pub fn datagram_is_open(&self) -> bool {
+        matches!(&self.kind, ConnKind::Leg(leg) if !leg.is_closed())
+    }
+
     pub fn write_datagram(&self, source: SocketAddr, payload: &[u8]) -> io::Result<()> {
         let ConnKind::Leg(leg) = &self.kind else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "UDP association required"));
@@ -1794,7 +1957,7 @@ impl Drop for Assoc {
 impl Leg {
     fn push(&self, payload: Vec<u8>) {
         let mut queue = self.queue.lock().expect("leg");
-        if queue.closed || queue.later.len() >= 64 {
+        if queue.closed || self.session_closed() || queue.later.len() >= 64 {
             return;
         }
         queue.later.push_back(payload);
@@ -1804,11 +1967,16 @@ impl Leg {
     fn close(&self) {
         let mut queue = self.queue.lock().expect("leg");
         queue.closed = true;
+        queue.later.clear();
         self.cv.notify_all();
     }
 
+    fn session_closed(&self) -> bool {
+        self.sess.closed.load(Ordering::Acquire) || !self.sess.link.alive.load(Ordering::Acquire)
+    }
+
     fn is_closed(&self) -> bool {
-        self.queue.lock().expect("leg").closed
+        self.queue.lock().expect("leg").closed || self.session_closed()
     }
 
     fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1819,6 +1987,9 @@ impl Leg {
         let deadline = Instant::now() + wait;
         let mut queue = self.queue.lock().expect("leg");
         loop {
+            if queue.closed || self.session_closed() {
+                return Err(closed());
+            }
             if let Some(packet) = queue.later.front() {
                 if packet.len() > buf.len() {
                     return Err(io::Error::new(
@@ -1829,9 +2000,6 @@ impl Leg {
                 let packet = queue.later.pop_front().expect("packet");
                 buf[..packet.len()].copy_from_slice(&packet);
                 return Ok(packet.len());
-            }
-            if queue.closed {
-                return Err(closed());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -1973,7 +2141,7 @@ fn reader_udp(socket: UdpSocket, link: Arc<Link>) {
 
 enum PacketSource {
     Session(Arc<Sess>),
-    Account { key: [u8; 32], username: String },
+    Account { key: [u8; 32], user: Identity },
 }
 
 struct Incoming<'a> {
@@ -2040,12 +2208,14 @@ fn dispatch_with_wakes(
             let _ = sess.send_ack();
             return;
         }
-        if link.session_count() >= WINDOW as usize {
+        if matches!(&incoming.source, PacketSource::Account { user, .. } if !user.is_current())
+            || link.session_count() >= WINDOW as usize
+        {
             close_unknown(link, incoming);
             return;
         }
-        let PacketSource::Account { key, username } = incoming.source else { return };
-        let sess = Sess::new(Arc::clone(link), incoming.meta.session, incoming.peer, username, key);
+        let PacketSource::Account { key, user } = incoming.source else { return };
+        let sess = Sess::new(Arc::clone(link), incoming.meta.session, incoming.peer, user, key);
         let (delivered, _) = sess.push_in(incoming.meta.seq, incoming.payload);
         sess.append(&delivered);
         if !link.insert(Arc::clone(&sess)) {
@@ -2055,7 +2225,7 @@ fn dispatch_with_wakes(
         if !link.tcp {
             let _ = sess.send_ack();
         }
-        if sess.write_open(&[]).is_err() {
+        if link.native.is_none() && sess.write_open(&[]).is_err() {
             sess.shutdown(false);
             return;
         }
@@ -2067,7 +2237,15 @@ fn dispatch_with_wakes(
         if let Some(sess) = existing {
             let (delivered, _) = sess.push_in(incoming.meta.seq, incoming.payload);
             sess.append(&delivered);
-            if incoming.meta.seq == 0 && sess.unack() != 0 {
+            if incoming.meta.seq == 0 && sess.unack() != 0 && !sess.open_response.load(Ordering::Acquire) {
+                if !link.tcp {
+                    let mut state = sess.send_window.lock().expect("UDP send window");
+                    if let Some(request) = state.flights.remove(&0) {
+                        if request.tx == 1 {
+                            state.recovery.sample(received.saturating_duration_since(request.sent));
+                        }
+                    }
+                }
                 let _pipe = sess.pipe.lock().expect("pipe");
                 sess.open_response.store(true, Ordering::Release);
                 sess.cv.notify_all();
@@ -2106,12 +2284,12 @@ fn dispatch_with_wakes(
 }
 
 fn close_unknown(link: &Arc<Link>, incoming: Incoming<'_>) {
-    let PacketSource::Account { key, username } = incoming.source else { return };
+    let PacketSource::Account { key, user } = incoming.source else { return };
     let sess = Sess::new(
         Arc::clone(link),
         incoming.meta.session,
         incoming.peer,
-        username,
+        user,
         key,
     );
     sess.send_close(false);
@@ -2124,6 +2302,14 @@ fn handshake(sess: Arc<Sess>, link: Arc<Link>) {
         sess.shutdown(false);
         return;
     };
+    // A full UDP queue must not retire a session just after its OPEN was
+    // acknowledged. Only this worker can wait for space, never the reactor.
+    if let Some(native) = &link.native {
+        if native.submit_segment(&sess, OPEN_RESPONSE, &[], 0, Some(HANDSHAKE_TIMEOUT)).is_err() {
+            sess.shutdown(false);
+            return;
+        }
+    }
     let request = match read_socks(&sess) {
         Ok(request) => request,
         Err(_) => {
@@ -2131,13 +2317,17 @@ fn handshake(sess: Arc<Sess>, link: Arc<Link>) {
             return;
         }
     };
-    if sess.write_app(&socks_reply()).is_err() {
+    if !sess.user.is_current() {
+        sess.shutdown(true);
+        return;
+    }
+    if sess.write_app(&socks_reply(), Some(HANDSHAKE_TIMEOUT)).is_err() {
         sess.shutdown(false);
         return;
     }
     if request.command == 1 {
         let _ = ready.send(Ready {
-            username: sess.username.clone(),
+            username: sess.user.username.clone(),
             target: request.target,
             udp: false,
             peer: sess.peer,
@@ -2158,6 +2348,9 @@ fn fanout(sess: Arc<Sess>, ready: Sender<Ready>) {
     let datagrams = Arc::new(DatagramSession::new(true));
     let mut legs: HashMap<(String, u16), Weak<Leg>> = HashMap::new();
     while let Ok(packet) = read_frame(&sess) {
+        if sess.closed.load(Ordering::Acquire) || !sess.link.alive.load(Ordering::Acquire) {
+            break;
+        }
         let (host, port, payload) = match parse_datagram(&packet) {
             Ok(parsed) => parsed,
             Err(_) => break,
@@ -2168,6 +2361,11 @@ fn fanout(sess: Arc<Sess>, ready: Sender<Ready>) {
                 leg.push(payload);
                 continue;
             }
+        }
+        // Existing UDP destinations can drain normally, but a retired
+        // association cannot open another one, even under the same username.
+        if !sess.user.is_current() {
+            continue;
         }
         legs.retain(|_, leg| leg.strong_count() != 0);
         let leg = Arc::new(Leg {
@@ -2185,7 +2383,7 @@ fn fanout(sess: Arc<Sess>, ready: Sender<Ready>) {
         legs.insert(key, Arc::downgrade(&leg));
         if ready
             .send(Ready {
-                username: sess.username.clone(),
+                username: sess.user.username.clone(),
                 target: Target { host, port },
                 udp: true,
                 peer: sess.peer,
@@ -2236,9 +2434,9 @@ fn open_raw(link: &Arc<Link>) -> io::Result<Arc<Sess>> {
             break candidate;
         }
     };
-    let username = link.bound_user.lock().expect("user").clone();
+    let user = link.bound_user.lock().expect("user").clone();
     let key = link.key_bytes()?;
-    let sess = Sess::new(Arc::clone(link), id, link.remote, username, key);
+    let sess = Sess::new(Arc::clone(link), id, link.remote, user, key);
     if !link.insert(Arc::clone(&sess)) {
         return Err(closed());
     }
@@ -2270,25 +2468,12 @@ fn read_tcp_segment(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "decrypt"))?;
         meta::parse(&header[..len])?
     } else {
-        let accounts = link.accounts.lock().expect("accounts").clone();
-        let mut opened = None;
-        for account in &accounts {
-            if let Some(found) = crypto::open_first(
-                &account.username,
-                &account.password,
-                header,
-                meta::unix_now(),
-            ) {
-                opened = Some(found);
-                break;
-            }
-        }
-        let opened =
-            opened.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "user"))?;
+        let (opened, registration) = link.accounts.open(header)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "user"))?;
         if link.role == Role::Server {
             *link.send_dir.lock().expect("send") = Some(opened.direction.fork_send());
         }
-        *link.bound_user.lock().expect("user") = opened.username;
+        *link.bound_user.lock().expect("user") = Identity { username: opened.username, registration };
         *recv = Some(opened.direction);
         meta::parse(&opened.plain)?
     };
@@ -2335,7 +2520,7 @@ fn deliver_tcp(link: &Arc<Link>, peer: SocketAddr, meta: Meta, payload: &[u8], k
         Some(sess) => PacketSource::Session(sess),
         None => PacketSource::Account {
             key,
-            username: link.bound_user.lock().expect("user").clone(),
+            user: link.bound_user.lock().expect("user").clone(),
         },
     };
     dispatch_with_wakes(link, Incoming { peer, meta, payload: Cow::Borrowed(payload), source }, None);
@@ -2352,15 +2537,15 @@ fn parse_udp_packet<'a>(packet: &'a mut [u8], peer: SocketAddr, link: &Link) -> 
     {
         (meta, PacketSource::Session(sess), direction)
     } else {
-        let accounts = link.accounts.lock().expect("accounts").clone();
-        let opened = accounts.iter().find_map(|account| {
-            crypto::open_first(&account.username, &account.password, header, meta::unix_now())
-        })?;
+        let (opened, registration) = link.accounts.open(header)?;
         let meta = meta::parse(&opened.plain).ok()?;
         if link.role == Role::Server && (meta.kind != OPEN_REQUEST || meta.session == 0) {
             return None;
         }
-        let source = PacketSource::Account { key: opened.direction.key_bytes(), username: opened.username };
+        let source = PacketSource::Account {
+            key: opened.direction.key_bytes(),
+            user: Identity { username: opened.username, registration },
+        };
         (meta, source, opened.direction)
     };
     let payload = udp_body(&meta, &nonce, body, &mut direction)?;
@@ -2423,6 +2608,7 @@ fn write_all_timeout(mut tcp: &TcpStream, bytes: &[u8]) -> io::Result<()> {
         match tcp.write(rest) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "tcp")),
             Ok(n) => rest = &rest[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
                     || error.kind() == io::ErrorKind::TimedOut =>
@@ -2566,12 +2752,17 @@ fn socks_reply() -> Vec<u8> {
 }
 
 fn write_frame(sess: &Sess, packet: &[u8]) -> io::Result<()> {
-    if packet.len() > 65535 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame"));
+    if sess.closed.load(Ordering::Acquire) {
+        return Err(closed());
     }
+    // The SOCKS header and payload share the u16 length. Refuse the entire
+    // datagram before taking a sequence number, just like a full send queue.
+    let len = u16::try_from(packet.len()).map_err(|_| {
+        io::Error::new(io::ErrorKind::WouldBlock, "mieru UDP frame too large")
+    })?;
     let mut frame = Vec::with_capacity(4 + packet.len());
     frame.push(0);
-    frame.extend((packet.len() as u16).to_be_bytes());
+    frame.extend(len.to_be_bytes());
     frame.extend_from_slice(packet);
     frame.push(0xff);
     sess.write_client(&frame)
@@ -2602,6 +2793,9 @@ fn read_frame_for(sess: &Sess, wait: Duration) -> io::Result<Vec<u8>> {
 }
 
 fn udp_datagram(host: &str, port: u16, payload: &[u8]) -> io::Result<Vec<u8>> {
+    if host.is_empty() || port == 0 || host.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid UDP destination"));
+    }
     let mut out = vec![0, 0, 0];
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         out.push(1);
@@ -2850,7 +3044,7 @@ mod tests {
         let link = Link::new(LinkSetup {
             role: Role::Server,
             mtu: 1400,
-            accounts: Arc::new(Mutex::new(Vec::new())),
+            accounts: Accounts::Registered(ServerAccounts::default()),
             socket: LinkSocket::Detached(transport),
             ready: None,
             bound_user: String::new(),
@@ -2873,6 +3067,67 @@ mod tests {
         }
     }
 
+    fn tcp_carrier() -> io::Result<(Arc<Link>, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let remote = listener.local_addr()?;
+        let socket = TcpStream::connect(remote)?;
+        let (peer, _) = listener.accept()?;
+        let link = Link::new(LinkSetup {
+            role: Role::Client,
+            mtu: 1400,
+            accounts: Accounts::Registered(ServerAccounts::default()),
+            socket: LinkSocket::Tcp(socket),
+            ready: None,
+            bound_user: "alice".into(),
+            remote,
+        });
+        *link.send_dir.lock().unwrap() = Some(Direction::from_key([7; 32]));
+        Ok((link, peer))
+    }
+
+    #[test]
+    fn failed_sealed_batch_retires_tcp_carrier_and_preserves_received_data() -> io::Result<()> {
+        let (link, _peer) = tcp_carrier()?;
+        let first = open_raw(&link)?;
+        let second = open_raw(&link)?;
+        second.append(b"final");
+        link.write_tcp.lock().unwrap().as_ref().unwrap().shutdown(Shutdown::Write)?;
+        assert_eq!(first.write_client(b"request").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(!link.alive.load(Ordering::Acquire));
+        assert!(open_raw(&link).is_err());
+        assert!(second.closed.load(Ordering::Acquire));
+        let mut bytes = [0; 5];
+        let wait = Some(Duration::from_secs(1));
+        assert_eq!(second.read_client(&mut bytes, wait)?, 5);
+        assert_eq!(&bytes, b"final");
+        assert_eq!(second.read_client(&mut bytes, wait).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_lazy_open_cannot_send_on_a_reusable_carrier() -> io::Result<()> {
+        let (link, mut peer) = tcp_carrier()?;
+        let sess = open_raw(&link)?;
+        sess.pipe.lock().unwrap().phase = ClientPhase::Lazy(socks_request(1, "test.invalid", 443)?);
+        thread::scope(|scope| {
+            let wire = link.wire.lock().unwrap();
+            let send = scope.spawn(|| sess.write_client(b"first"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !matches!(sess.pipe.lock().unwrap().phase, ClientPhase::AwaitReply) {
+                assert!(Instant::now() < deadline, "first write did not start");
+                thread::yield_now();
+            }
+            sess.shutdown(false);
+            drop(wire);
+            assert_eq!(send.join().unwrap().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        });
+        peer.set_nonblocking(true)?;
+        assert_eq!(peer.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(link.alive.load(Ordering::Acquire));
+        assert!(open_raw(&link).is_ok());
+        Ok(())
+    }
+
     fn packet_session() -> (Arc<Sess>, UdpSocket) {
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -2882,7 +3137,7 @@ mod tests {
         let link = Link::new(LinkSetup {
             role: Role::Server,
             mtu: 1280,
-            accounts: Arc::new(Mutex::new(Vec::new())),
+            accounts: Accounts::Registered(ServerAccounts::default()),
             socket: LinkSocket::Udp(socket),
             ready: None,
             bound_user: "alice".into(),
@@ -2891,6 +3146,37 @@ mod tests {
         let sess = Sess::new(link, 31, addr, "alice".into(), [7; 32]);
         assert!(sess.link.insert(sess.clone()));
         (sess, peer)
+    }
+
+    #[test]
+    fn ordinary_udp_ack_keeps_the_open_request_until_the_response() {
+        let link = Link::new(LinkSetup {
+            role: Role::Client,
+            mtu: 1400,
+            accounts: Accounts::Registered(ServerAccounts::default()),
+            socket: LinkSocket::Detached(Transport::Udp),
+            ready: None,
+            bound_user: "alice".into(),
+            remote: "127.0.0.1:1234".parse().unwrap(),
+        });
+        let sess = Sess::new(link.clone(), 17, link.remote, "alice".into(), [7; 32]);
+        sess.next_send.store(1, Ordering::Relaxed);
+        sess.remember(OPEN_REQUEST, 0, b"request", 0);
+        sess.on_ack(1, 23);
+        {
+            let window = sess.send_window.lock().unwrap();
+            assert_eq!(window.advertised, 23);
+            assert_eq!(window.flights[&0].kind, OPEN_REQUEST);
+        }
+        assert!(sess.waiting_for_open_response());
+        dispatch_with_wakes(&link, Incoming {
+            peer: sess.peer,
+            meta: meta::parse(&meta::session(OPEN_RESPONSE, sess.id, 0, 0, 0)).unwrap(),
+            payload: Cow::Borrowed(&[]),
+            source: PacketSource::Session(sess.clone()),
+        }, None);
+        assert!(!sess.waiting_for_open_response());
+        assert!(sess.send_window.lock().unwrap().flights.is_empty());
     }
 
     #[test]
@@ -3313,6 +3599,73 @@ mod tests {
             assert!(n > 0);
             filled += n;
         }
+    }
+
+    #[test]
+    fn retired_tcp_login_cannot_open_another_session() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let peer = listener.local_addr()?;
+        let users = ServerAccounts::default();
+        users.replace(vec![account()]);
+        let accounts = users.clone();
+        let (tx, rx) = dispatch::channel(None);
+        let server = thread::spawn(move || {
+            let (tcp, peer) = listener.accept()?;
+            accounts.serve_tcp(tcp, peer, 1400, tx)
+        });
+        let link = dial(peer, &account(), true)?;
+        let handle = server.join().unwrap()?;
+        let target = Target { host: "first.example".into(), port: 80 };
+        let first = open_connect(&link, &target, &[])?;
+        let accepted = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let other = Account { username: "bob".into(), password: "other".into() };
+        users.replace(vec![account(), other.clone()]);
+        assert!(accepted.conn.account_is_current());
+        let second = open_connect(&link, &target, &[])?;
+        let queued = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        users.replace(vec![other.clone()]);
+        users.replace(vec![account(), other]);
+        assert!(!queued.conn.account_is_current());
+        assert!(open_connect(&link, &target, &[]).is_err());
+        assert!(rx.try_recv().is_err());
+        first.write_user(b"ok")?;
+        let mut buf = [0; 2];
+        read_exact_user(&accepted.conn, &mut buf);
+        assert_eq!(&buf, b"ok");
+        drop(second);
+        handle.close();
+        Ok(())
+    }
+
+    #[test]
+    fn retired_udp_association_keeps_only_existing_destinations() -> io::Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let peer = socket.local_addr()?;
+        let users = ServerAccounts::default();
+        users.replace(vec![account()]);
+        let (tx, rx) = dispatch::channel(None);
+        let handle = users.serve_udp(socket, 1400, tx)?;
+        let assoc = associate(peer, &account(), true)?;
+        assoc.send_to("192.0.2.1", 53, b"old")?;
+        let wait = Duration::from_secs(5);
+        let first = rx.recv_timeout(wait).unwrap();
+        let mut buf = [0; 3];
+        assert_eq!(first.conn.read_for(&mut buf, wait)?, 3);
+        assert_eq!(&buf, b"old");
+        let mut changed = account();
+        changed.password.push('2');
+        users.replace(vec![changed]);
+        users.replace(vec![account()]);
+        assert!(!first.conn.account_is_current());
+        assoc.send_to("192.0.2.2", 53, b"blocked")?;
+        assoc.send_to("192.0.2.1", 53, b"new")?;
+        // Frames arrive in order. The existing leg proves the fanout worker
+        // has already processed the preceding request for another destination.
+        assert_eq!(first.conn.read_for(&mut buf, wait)?, 3);
+        assert_eq!(&buf, b"new");
+        assert!(rx.try_recv().is_err());
+        handle.close();
+        Ok(())
     }
 
     #[test]

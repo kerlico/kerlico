@@ -14,6 +14,10 @@ pub fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 message")
 }
 
+fn valid_domain(host: &str) -> bool {
+    !host.is_empty() && !host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
 pub async fn read_address<R: AsyncRead + Unpin>(read: &mut R, kind: u8) -> io::Result<Address> {
     let mut wire = [0; 259];
     wire[0] = kind;
@@ -55,6 +59,9 @@ pub fn decode(wire: &[u8]) -> io::Result<(Address, &[u8])> {
                 .split_at_checked(usize::from(len))
                 .ok_or_else(invalid)?;
             let host = std::str::from_utf8(host).map_err(|_| invalid())?;
+            if !valid_domain(host) {
+                return Err(invalid());
+            }
             (host.to_owned(), rest)
         }
         _ => return Err(invalid()),
@@ -96,7 +103,7 @@ pub fn encode(wire: &mut Vec<u8>, address: &Address) -> io::Result<()> {
         encode_ip(wire, SocketAddr::new(ip, address.port));
     } else {
         let len = u8::try_from(address.host.len()).map_err(|_| invalid())?;
-        if len == 0 {
+        if !valid_domain(&address.host) {
             return Err(invalid());
         }
         wire.extend([3, len]);
@@ -122,4 +129,26 @@ pub fn udp_parts(wire: &[u8]) -> io::Result<(&[u8], &[u8])> {
         _ => return Err(invalid()),
     };
     body.split_at_checked(header).ok_or_else(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_bytes_are_checked_before_encoding_or_accepting_a_destination() {
+        for host in ["", "a\0b", "a b", "a\nb", "a\u{2003}b"] {
+            let mut wire = vec![3, host.len() as u8];
+            wire.extend_from_slice(host.as_bytes());
+            wire.extend_from_slice(&53_u16.to_be_bytes());
+            assert!(decode(&wire).is_err());
+            let mut encoded = vec![5, 1, 0];
+            assert!(encode(&mut encoded, &Address { host: host.into(), port: 53 }).is_err());
+            assert_eq!(encoded, [5, 1, 0]);
+        }
+        let target = Address { host: "a".repeat(255), port: 53 };
+        let mut wire = Vec::new();
+        encode(&mut wire, &target).unwrap();
+        assert_eq!(decode(&wire).unwrap().0, target);
+    }
 }

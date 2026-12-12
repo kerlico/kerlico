@@ -5,7 +5,7 @@ use std::io::{self, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -22,7 +22,13 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 const WAIT: Duration = Duration::from_millis(200);
 
-type Users = Arc<RwLock<HashMap<[u8; 32], UserEmail>>>;
+// Each registration has its own identity, even when a removed email and
+// password are later reused. Existing sessions keep the old registration.
+type Users = Arc<RwLock<HashMap<[u8; 32], Arc<UserEmail>>>>;
+
+fn current_user(users: &Users, hash: &[u8; 32], account: &Arc<UserEmail>) -> bool {
+    users.read().expect("users").get(hash).is_some_and(|active| Arc::ptr_eq(active, account))
+}
 
 pub struct AnyTlsInbound {
     tag: NodeTag,
@@ -33,7 +39,7 @@ pub struct AnyTlsInbound {
 }
 
 enum Ready {
-    Stream(Opened),
+    Stream(Opened, Arc<UserEmail>),
     Fallback(Destination, FallbackFlow),
 }
 
@@ -70,18 +76,18 @@ impl Accept for AnyTlsInbound {
         }
         let hash = password_hash(password);
         let mut users = self.users.write().expect("users");
-        if users.get(&hash).is_some_and(|owner| owner != email) {
-            return Err(OpenError::Settings);
+        if let Some(owner) = users.get(&hash) {
+            return if owner.as_ref() == email { Ok(()) } else { Err(OpenError::Settings) };
         }
-        users.retain(|_, owner| owner != email);
-        users.insert(hash, email.clone());
+        users.retain(|_, owner| owner.as_ref() != email);
+        users.insert(hash, Arc::new(email.clone()));
         Ok(())
     }
 
     fn remove_user(&mut self, email: &UserEmail) -> Result<(), OpenError> {
         let mut users = self.users.write().expect("users");
         let before = users.len();
-        users.retain(|_, owner| owner != email);
+        users.retain(|_, owner| owner.as_ref() != email);
         if users.len() == before {
             return Err(OpenError::Settings);
         }
@@ -90,8 +96,8 @@ impl Accept for AnyTlsInbound {
 
     fn accept(&mut self) -> Result<Handoff, OpenError> {
         loop {
-            let opened = match self.ready.try_recv() {
-                Ok(Ready::Stream(opened)) => opened,
+            let (opened, account) = match self.ready.try_recv() {
+                Ok(Ready::Stream(opened, account)) => (opened, account),
                 Ok(Ready::Fallback(dest, flow)) => {
                     let email = UserEmail::parse("fallback").expect("fallback account");
                     return Ok(Handoff::new(self.tag.clone(), email, dest, Box::new(flow)));
@@ -99,10 +105,10 @@ impl Accept for AnyTlsInbound {
                 Err(TryRecvError::Empty) => return Err(OpenError::Again),
                 Err(TryRecvError::Disconnected) => return Err(OpenError::Transport),
             };
-            // A user removed after the session started gets no new streams.
-            let Some(email) = self.users.read().expect("users").get(&opened.user).cloned() else {
+            // Removal can race with a stream already in the dispatch queue.
+            if !current_user(&self.users, &opened.user, &account) {
                 continue;
-            };
+            }
             let transport = match opened.flow {
                 Flow::Tcp(_) => Transport::Tcp,
                 Flow::Udp(_) => Transport::Udp,
@@ -117,7 +123,7 @@ impl Accept for AnyTlsInbound {
                     (Box::new(UdpFlow(leg)), group)
                 }
             };
-            let mut handoff = Handoff::new(self.tag.clone(), email, destination, stream);
+            let mut handoff = Handoff::new(self.tag.clone(), account.as_ref().clone(), destination, stream);
             if transport == Transport::Udp {
                 handoff.set_peer(opened.peer);
             }
@@ -165,6 +171,12 @@ impl InboundStream for FallbackFlow {
         let n = (&self.tcp).write(&buf[..self.download.limit(buf.len())]).map_err(map_io)?;
         self.download.wait(n);
         Ok(n)
+    }
+
+    fn finish_to_user(&self) -> Result<bool, PlaneFault> {
+        // Fallback owns a dedicated plain socket, outside AnyTLS multiplexing.
+        self.tcp.shutdown(std::net::Shutdown::Write).map_err(map_io)?;
+        Ok(true)
     }
 }
 
@@ -226,15 +238,26 @@ fn map_io(error: io::Error) -> PlaneFault {
 struct Listener {
     users: Users,
     ready: Arc<Mutex<dispatch::Sender<Ready>>>,
+    authenticated: OnceLock<Arc<UserEmail>>,
+}
+
+impl Listener {
+    fn new(users: &Users, ready: &Arc<Mutex<dispatch::Sender<Ready>>>) -> Self {
+        Self { users: Arc::clone(users), ready: Arc::clone(ready), authenticated: OnceLock::new() }
+    }
 }
 
 impl Inbound for Listener {
     fn authenticate(&self, hash: &[u8; 32]) -> bool {
-        self.users.read().expect("users").contains_key(hash)
+        let users = self.users.read().expect("users");
+        users.get(hash).is_some_and(|account| self.authenticated.set(Arc::clone(account)).is_ok())
     }
 
     fn open(&self, opened: Opened) {
-        let _ = self.ready.lock().expect("ready").send(Ready::Stream(opened));
+        let Some(account) = self.authenticated.get() else { return; };
+        if current_user(&self.users, &opened.user, account) {
+            let _ = self.ready.lock().expect("ready").send(Ready::Stream(opened, Arc::clone(account)));
+        }
     }
 }
 
@@ -518,18 +541,18 @@ pub fn listen(tag: &NodeTag, bind: &ListenAddr, settings: &Settings) -> Result<B
         connections: Mutex::new(HashMap::new()),
     });
     let ready_tx = Arc::new(Mutex::new(ready_tx));
-    let inbound: Arc<dyn Inbound> = Arc::new(Listener { users: Arc::clone(&users), ready: ready_tx.clone() });
     let task = {
         let control = Arc::clone(&control);
+        let users = Arc::clone(&users);
         thread::Builder::new()
             .name("anytls-accept".into())
-            .spawn(move || accept_loop(control, node, inbound, ready_tx))
+            .spawn(move || accept_loop(control, node, users, ready_tx))
             .map_err(|_| OpenError::Transport)?
     };
     Ok(Box::new(AnyTlsInbound { tag: tag.clone(), users, ready, control, accept_loop: Some(task) }))
 }
 
-fn accept_loop(control: Arc<Control>, node: Node, inbound: Arc<dyn Inbound>, ready: Arc<Mutex<dispatch::Sender<Ready>>>) {
+fn accept_loop(control: Arc<Control>, node: Node, users: Users, ready: Arc<Mutex<dispatch::Sender<Ready>>>) {
     while !control.closed.load(Ordering::Acquire) {
         let tcp = match control.listener.accept() {
             Ok((tcp, _)) => tcp,
@@ -546,7 +569,7 @@ fn accept_loop(control: Arc<Control>, node: Node, inbound: Arc<dyn Inbound>, rea
         let control = Arc::clone(&control);
         let carrier = Arc::clone(&node.carrier);
         let padding = node.padding.clone();
-        let inbound = Arc::clone(&inbound);
+        let inbound = Arc::new(Listener::new(&users, &ready));
         let ready = ready.clone();
         struct Registration { control: Arc<Control>, id: u64 }
         impl Drop for Registration {
@@ -612,6 +635,86 @@ fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusing_a_password_never_reauthorizes_old_or_queued_streams() {
+        let (tx, ready) = dispatch::channel(None);
+        let tx = Arc::new(Mutex::new(tx));
+        let control = Arc::new(Control {
+            closed: AtomicBool::new(false),
+            listener: TcpListener::bind("127.0.0.1:0").unwrap(),
+            next: AtomicU64::new(0),
+            connections: Mutex::new(HashMap::new()),
+        });
+        let users: Users = Arc::new(RwLock::new(HashMap::new()));
+        let mut node = AnyTlsInbound {
+            tag: NodeTag::parse("test").unwrap(), users: users.clone(), ready,
+            control: control.clone(), accept_loop: None,
+        };
+        let email = UserEmail::parse("first").unwrap();
+        let mut account = Settings::default();
+        account.insert_text("password", "reused");
+        let hash = password_hash("reused");
+        node.add_user(&email, &account).unwrap();
+        let original = Listener::new(&users, &tx);
+        assert!(original.authenticate(&hash));
+
+        // Generate real stream handles, driving the callbacks synchronously so
+        // we can remove an account between queueing and accepting a stream.
+        let tcp = TcpStream::connect(control.listener.local_addr().unwrap()).unwrap();
+        let (_peer, peer) = control.listener.accept().unwrap();
+        let session = Session::client(kerlico_anytls::tls::Established::plaintext(tcp),
+            SchemeCell::new(Scheme::default_scheme()), "test", &hash).unwrap();
+        let opened = || Opened {
+            user: hash, peer, target: kerlico_anytls::Target::new("example.test", 443),
+            flow: Flow::Tcp(session.open_stream().unwrap()),
+        };
+        node.add_user(&email, &account).unwrap();
+        original.open(opened());
+        assert_eq!(node.accept().unwrap().user(), &email);
+        original.open(opened());
+        node.remove_user(&email).unwrap();
+        node.add_user(&email, &account).unwrap();
+        assert!(matches!(node.accept(), Err(OpenError::Again)), "stale queued stream");
+        original.open(opened());
+        assert!(matches!(node.accept(), Err(OpenError::Again)), "stale session");
+
+        let replacement = Listener::new(&users, &tx);
+        assert!(replacement.authenticate(&hash));
+        replacement.open(opened());
+        assert_eq!(node.accept().unwrap().user(), &email);
+        let other = UserEmail::parse("second").unwrap();
+        assert!(node.add_user(&other, &account).is_err());
+        node.remove_user(&email).unwrap();
+        node.add_user(&other, &account).unwrap();
+        replacement.open(opened());
+        assert!(matches!(node.accept(), Err(OpenError::Again)), "wrong account");
+        let fresh = Listener::new(&users, &tx);
+        assert!(fresh.authenticate(&hash));
+        fresh.open(opened());
+        assert_eq!(node.accept().unwrap().user(), &other);
+        session.close();
+    }
+
+    #[test]
+    fn fallback_keeps_the_upload_open_after_downlink_fin() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let (tcp, _) = listener.accept()?;
+        let flow = FallbackFlow::new(tcp, b"pre".to_vec(), 0)?;
+        assert_eq!(flow.finish_to_user(), Ok(true));
+        let mut buf = [0; 3];
+        assert_eq!(client.read(&mut buf)?, 0);
+        client.write_all(b"x")?;
+        client.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(flow.read_from_user(&mut buf), Ok(3));
+        assert_eq!(&buf, b"pre");
+        assert_eq!(flow.read_from_user(&mut buf), Ok(1));
+        assert_eq!(buf[0], b'x');
+        assert_eq!(flow.read_from_user(&mut buf), Ok(0));
+        Ok(())
+    }
 
     #[test]
     fn node_settings_follow_the_mihomo_names() {

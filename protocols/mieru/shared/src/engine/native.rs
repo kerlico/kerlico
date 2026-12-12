@@ -86,6 +86,7 @@ pub(super) struct Udp {
     tx: Mutex<Tx>,
     pending: Notify,
     space: Arc<Notify>,
+    sync_space: Condvar,
     stopped: AtomicBool,
     closed: Notify,
 }
@@ -106,6 +107,7 @@ impl Udp {
             tx: Mutex::new(Tx::default()),
             pending: Notify::new(),
             space: Arc::new(Notify::new()),
+            sync_space: Condvar::new(),
             stopped: AtomicBool::new(false),
             closed: Notify::new(),
         }))
@@ -119,11 +121,34 @@ impl Udp {
             .ok_or_else(closed)
     }
 
+    pub(super) fn submit_segment(
+        &self,
+        sess: &Sess,
+        kind: u8,
+        payload: &[u8],
+        fragment: u8,
+        wait: Option<Duration>,
+    ) -> io::Result<u64> {
+        let ticket = self.submit(sess.peer, wait.map(|limit| (sess, limit)), |wire| {
+            if sess.closed.load(Ordering::Acquire) {
+                return Err(closed());
+            }
+            let seq = sess.next_send.fetch_add(1, Ordering::Relaxed);
+            let envelope = sess.envelope(kind, seq, payload.len(), fragment)?;
+            sess.seal_udp(wire, &envelope, payload)?;
+            sess.remember(kind, seq, payload, fragment);
+            Ok(())
+        })?;
+        sess.sent_now();
+        Ok(ticket)
+    }
+
     /// Reserve bounded queue space before invoking the encoder. WouldBlock never
     /// consumes a sequence number or changes the session's retransmission state.
     pub(super) fn submit(
         &self,
         peer: SocketAddr,
+        wait: Option<(&Sess, Duration)>,
         encode: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
     ) -> io::Result<u64> {
         let mut tx = self.tx.lock().expect("native UDP send");
@@ -131,7 +156,29 @@ impl Udp {
             return Err(closed());
         }
         if tx.bytes + MAX_WIRE > QUEUE_LIMIT {
-            return Err(io::ErrorKind::WouldBlock.into());
+            // Only handshake workers and synchronous writes which already
+            // committed a prefix can wait. Never block the listener reactor.
+            let Some((sess, limit)) = wait else {
+                return Err(io::ErrorKind::WouldBlock.into());
+            };
+            let deadline = Instant::now() + limit;
+            while tx.bytes + MAX_WIRE > QUEUE_LIMIT {
+                if sess.closed.load(Ordering::Acquire) {
+                    return Err(closed());
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(timed_out());
+                }
+                tx = self
+                    .sync_space
+                    .wait_timeout(tx, left.min(Duration::from_millis(200)))
+                    .expect("native UDP send")
+                    .0;
+                if self.stopped.load(Ordering::Acquire) {
+                    return Err(closed());
+                }
+            }
         }
         tx.scratch.clear();
         encode(&mut tx.scratch)?;
@@ -197,6 +244,7 @@ impl Udp {
         drop(tx);
         if sent != 0 {
             self.space.notify_waiters();
+            self.sync_space.notify_all();
         }
         Ok(pending)
     }
@@ -210,6 +258,7 @@ impl Udp {
         let mut tx = self.tx.lock().expect("native UDP send");
         tx.packets.clear();
         tx.bytes = 0;
+        self.sync_space.notify_all();
     }
 }
 
@@ -485,17 +534,9 @@ impl AsyncWrite for Writer {
                 .space
                 .get_or_insert_with(|| Box::pin(native.space.clone().notified_owned()));
             space.as_mut().enable();
-            let result = native.submit(sess.peer, |wire| {
-                let seq = sess.next_send.fetch_add(1, Ordering::Relaxed);
-                let payload = &bytes[..count];
-                let envelope = sess.envelope(kind, seq, payload.len(), 0)?;
-                sess.seal_udp(wire, &envelope, payload)?;
-                sess.remember(kind, seq, payload, 0);
-                Ok(())
-            });
+            let result = native.submit_segment(sess, kind, &bytes[..count], 0, None);
             match result {
                 Ok(ticket) => {
-                    sess.sent_now();
                     this.ticket = ticket;
                     sess.send_task.lock().expect("send task").take();
                     this.space = None;
@@ -517,7 +558,8 @@ impl AsyncWrite for Writer {
         use std::future::Future;
         let this = self.get_mut();
         let flow = this.flow.clone();
-        let native = flow.session().link.native.as_ref().unwrap();
+        let sess = flow.session();
+        let native = sess.link.native.as_ref().unwrap();
         loop {
             let space = this
                 .space
@@ -527,11 +569,18 @@ impl AsyncWrite for Writer {
                 return Poll::Ready(Err(closed()));
             }
             if native.tx.lock().expect("native UDP send").sent >= this.ticket {
+                if this.deadline.is_some() {
+                    sess.send_task.lock().expect("send task").take();
+                }
                 this.space = None;
                 this.deadline = None;
                 return Poll::Ready(Ok(()));
             }
             if space.as_mut().poll(cx).is_pending() {
+                *sess.send_task.lock().expect("send task") = Some(cx.waker().clone());
+                if sess.closed.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(closed()));
+                }
                 return this.stalled(cx).map(|result| result.map(|_| ()));
             }
             this.space = None;
@@ -621,7 +670,7 @@ mod tests {
         let link = Link::new(LinkSetup {
             role: Role::Server,
             mtu: 1280,
-            accounts: Arc::new(Mutex::new(Vec::new())),
+            accounts: Accounts::Registered(ServerAccounts::default()),
             socket: LinkSocket::Native(native),
             ready: None,
             bound_user: String::new(),
@@ -636,6 +685,26 @@ mod tests {
         );
         assert!(sess.link.insert(sess.clone()));
         (sess, peer)
+    }
+
+    fn seed_queue(sess: &Sess, bytes: usize) {
+        let mut tx = sess.link.native.as_ref().unwrap().tx.lock().unwrap();
+        tx.packets.push_back(Packet {
+            peer: sess.peer,
+            wire: vec![0; bytes],
+            ticket: 1,
+        });
+        tx.bytes = bytes;
+        tx.appended = 1;
+    }
+
+    fn decode(sess: &Sess, wire: &mut [u8]) -> (u32, u8, Vec<u8>) {
+        let nonce = wire[..24].try_into().unwrap();
+        let mut cipher = Direction::from_key(sess.key);
+        let header_len = cipher.open_at_slice(&nonce, &mut wire[24..72]).unwrap();
+        let meta = meta::parse(&wire[24..24 + header_len]).unwrap();
+        let payload = udp_body(&meta, &nonce, &mut wire[72..], &mut cipher).unwrap();
+        (meta.seq, meta.fragment, payload.into_owned())
     }
 
     #[test]
@@ -664,16 +733,9 @@ mod tests {
         ));
         let mut wire = [0; 2048];
         let len = peer.recv(&mut wire).unwrap();
-        let nonce: [u8; 24] = wire[..24].try_into().unwrap();
-        let mut cipher = Direction::from_key(sess.key);
-        let header_len = cipher.open_at_slice(&nonce, &mut wire[24..72]).unwrap();
-        let meta = meta::parse(&wire[24..24 + header_len]).unwrap();
-        assert_eq!((meta.seq, meta.fragment), (0, 0));
         assert_eq!(
-            udp_body(&meta, &nonce, &mut wire[72..len], &mut cipher)
-                .unwrap()
-                .as_ref(),
-            b"replacement"
+            decode(&sess, &mut wire[..len]),
+            (0, 0, b"replacement".to_vec())
         );
         assert!(matches!(
             Pin::new(&mut halves.write).poll_shutdown(&mut cx),
@@ -691,6 +753,117 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         assert_eq!(buf.filled(), b"reply");
+        sess.link.close();
+    }
+
+    #[test]
+    fn udp_handshake_waits_for_queue_capacity_without_losing_the_open_response() {
+        let (sess, peer) = session();
+        let link = &sess.link;
+        let (ready, accepted) = dispatch::channel(None);
+        *link.ready.lock().unwrap() = Some(ready);
+        seed_queue(&sess, QUEUE_LIMIT);
+        let request = socks_request(1, "test.invalid", 443).unwrap();
+        let id = sess.id + 1;
+        dispatch_with_wakes(link, Incoming {
+            peer: sess.peer,
+            meta: meta::parse(&meta::session(OPEN_REQUEST, id, 0, request.len() as u16, 0)).unwrap(),
+            payload: Cow::Borrowed(&request),
+            source: PacketSource::Account { key: sess.key, user: sess.user.clone() },
+        }, None);
+        let opening = link.get(sess.peer, id).expect("the handshake must remain live");
+        assert_eq!(opening.next_send.load(Ordering::Relaxed), 0);
+        assert!(opening.send_window.lock().unwrap().flights.is_empty());
+        link.native.as_ref().unwrap().flush_with(|packet| Ok(packet.wire.len())).unwrap();
+        let flow = accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(flow.target.host, "test.invalid");
+        let mut wire = [0; 2048];
+        let n = peer.recv(&mut wire).unwrap();
+        assert_eq!(decode(&opening, &mut wire[..n]), (0, 0, Vec::<u8>::new()));
+        assert_eq!(opening.send_window.lock().unwrap().flights[&0].kind, OPEN_RESPONSE);
+        let n = peer.recv(&mut wire).unwrap();
+        assert_eq!(decode(&opening, &mut wire[..n]), (1, 0, socks_reply()));
+        link.close();
+    }
+
+    #[test]
+    fn full_queue_drops_only_the_unstarted_datagram() {
+        let (sess, peer) = session();
+        let native = sess.link.native.as_ref().unwrap();
+        seed_queue(&sess, QUEUE_LIMIT);
+        assert_eq!(
+            write_frame(&sess, b"dropped").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!sess.closed.load(Ordering::Acquire));
+        assert_eq!(sess.next_send.load(Ordering::Relaxed), 0);
+        assert!(sess.send_window.lock().unwrap().flights.is_empty());
+
+        native.flush_with(|packet| Ok(packet.wire.len())).unwrap();
+        write_frame(&sess, b"next").unwrap();
+        let mut wire = [0; 2048];
+        let len = peer.recv(&mut wire).unwrap();
+        assert_eq!(
+            decode(&sess, &mut wire[..len]),
+            (0, 0, b"\0\0\x04next\xff".to_vec())
+        );
+        sess.link.close();
+    }
+
+    #[test]
+    fn started_datagram_resumes_after_queue_drains_without_a_sequence_gap() {
+        let (sess, peer) = session();
+        let native = sess.link.native.as_ref().unwrap();
+        seed_queue(&sess, QUEUE_LIMIT - MAX_WIRE);
+        let writer = sess.clone();
+        let len = fragment_size(false, sess.link.mtu, 0);
+        let task = thread::spawn(move || write_frame(&writer, &vec![1; len]));
+        udp_executor().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), native.pending.notified())
+                .await
+                .unwrap();
+        });
+        let mut first = native.tx.lock().unwrap().packets[1].wire.clone();
+        native.flush_with(|packet| Ok(packet.wire.len())).unwrap();
+        task.join().unwrap().unwrap();
+        let mut second = [0; 2048];
+        let n = peer.recv(&mut second).unwrap();
+        let (seq, fragment, mut frame) = decode(&sess, &mut first);
+        assert_eq!((seq, fragment), (0, 1));
+        let (seq, fragment, suffix) = decode(&sess, &mut second[..n]);
+        assert_eq!((seq, fragment), (1, 0));
+        frame.extend(suffix);
+        assert_eq!(&frame[..3], &[0, (len >> 8) as u8, len as u8]);
+        assert_eq!(&frame[3..3 + len], vec![1; len]);
+        assert_eq!(&frame[3 + len..], &[0xff]);
+        sess.link.close();
+    }
+
+    #[test]
+    fn closing_one_session_wakes_its_pending_flush() {
+        let (sess, _peer) = session();
+        let runtime = udp_executor().unwrap();
+        let _entered = runtime.enter();
+        seed_queue(&sess, 4);
+        let mut halves = Conn {
+            kind: ConnKind::Stream(sess.clone()),
+        }
+        .into_async();
+        let wakes = Arc::new(Count::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut halves.write).poll_write(&mut cx, b"pending"),
+            Poll::Ready(Ok(7))
+        ));
+        assert!(Pin::new(&mut halves.write).poll_flush(&mut cx).is_pending());
+        sess.shutdown(false);
+        assert!(sess.link.alive.load(Ordering::Acquire));
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
+        assert!(matches!(
+            Pin::new(&mut halves.write).poll_flush(&mut cx),
+            Poll::Ready(Err(_))
+        ));
         sess.link.close();
     }
 
@@ -727,17 +900,7 @@ mod tests {
         let _entered = runtime.enter();
         let native = sess.link.native.as_ref().unwrap();
         let address = native.transport().unwrap().raw.local_addr().unwrap();
-        {
-            // Model a socket that has accepted none of its already sealed queue.
-            let mut tx = native.tx.lock().unwrap();
-            tx.packets.push_back(Packet {
-                peer: sess.peer,
-                wire: vec![0; QUEUE_LIMIT],
-                ticket: 1,
-            });
-            tx.bytes = QUEUE_LIMIT;
-            tx.appended = 1;
-        }
+        seed_queue(&sess, QUEUE_LIMIT);
         let mut halves = Conn {
             kind: ConnKind::Stream(sess.clone()),
         }
@@ -880,16 +1043,7 @@ mod tests {
         let runtime = udp_executor().unwrap();
         let _entered = runtime.enter();
         let native = sess.link.native.as_ref().unwrap();
-        {
-            let mut tx = native.tx.lock().unwrap();
-            tx.packets.push_back(Packet {
-                peer: sess.peer,
-                wire: b"lead".to_vec(),
-                ticket: 1,
-            });
-            tx.bytes = 4;
-            tx.appended = 1;
-        }
+        seed_queue(&sess, 4);
         let mut halves = Conn {
             kind: ConnKind::Stream(sess.clone()),
         }
@@ -903,7 +1057,7 @@ mod tests {
         ));
         for _ in 0..32 {
             native
-                .submit(sess.peer, |wire| {
+                .submit(sess.peer, None, |wire| {
                     wire.extend_from_slice(b"later");
                     Ok(())
                 })

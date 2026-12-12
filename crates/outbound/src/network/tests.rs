@@ -110,6 +110,64 @@ fn dns_tcp_and_udp_exchange_preserve_the_entire_message() {
 }
 
 #[test]
+fn split_carrier_shutdown_forwards_fin_only_when_supported() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Peer(AtomicBool);
+    impl BytePipe for Peer {
+        fn read_pipe(&self, buf: &mut [u8]) -> Result<usize, OpenError> {
+            assert!(self.0.load(Ordering::Acquire));
+            buf[0] = 7;
+            Ok(1)
+        }
+        fn write_pipe(&self, _: &[u8]) -> Result<usize, OpenError> { unreachable!() }
+        fn finish_write(&self) -> Result<bool, OpenError> {
+            self.0.store(true, Ordering::Release);
+            Ok(true)
+        }
+    }
+    impl InboundStream for Peer {
+        fn read_from_user(&self, buf: &mut [u8]) -> Result<usize, PlaneFault> {
+            self.read_pipe(buf).map_err(|_| PlaneFault::Transport)
+        }
+        fn write_to_user(&self, _: &[u8]) -> Result<usize, PlaneFault> { unreachable!() }
+        fn finish_to_user(&self) -> Result<bool, PlaneFault> {
+            self.finish_write().map_err(|_| PlaneFault::Transport)
+        }
+    }
+
+    let timeout = Duration::from_secs(1);
+    for carrier in [
+        NetworkConnection::Stream(Box::new(WarpStream { pipe: Arc::new(Peer::default()), timeout })),
+        NetworkConnection::Stream(Box::new(LandingStream::new(
+            Arc::new(Peer::default()),
+            Transport::Tcp,
+            timeout,
+        ))),
+    ] {
+        let (mut read, mut write) = carrier.split().unwrap();
+        write.shutdown().unwrap();
+        let mut response = [0];
+        read.read_exact(&mut response).unwrap();
+        assert_eq!(response, [7]);
+    }
+}
+
+#[test]
+fn only_a_tcp_landing_represents_closure_as_a_zero_byte_read() {
+    struct Closed;
+    impl InboundStream for Closed {
+        fn read_from_user(&self, _: &mut [u8]) -> Result<usize, PlaneFault> { Err(PlaneFault::Closed) }
+        fn write_to_user(&self, _: &[u8]) -> Result<usize, PlaneFault> { unreachable!() }
+    }
+    let mut tcp = LandingStream::new(Arc::new(Closed), Transport::Tcp, Duration::ZERO);
+    let mut udp = LandingStream::new(Arc::new(Closed), Transport::Udp, Duration::ZERO);
+    assert_eq!(tcp.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(udp.read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
 fn landing_split_can_write_while_the_other_half_is_reading() {
     struct Duplex {
         received: std::sync::Condvar,
@@ -140,14 +198,15 @@ fn landing_split_can_write_while_the_other_half_is_reading() {
         }
     }
     let (started, ready) = std::sync::mpsc::channel();
-    let connection = NetworkConnection::Stream(Box::new(LandingStream {
-        stream: Arc::new(Duplex {
+    let connection = NetworkConnection::Stream(Box::new(LandingStream::new(
+        Arc::new(Duplex {
             received: std::sync::Condvar::new(),
             bytes: Mutex::new(Vec::new()),
             reading: started,
         }),
-        timeout: Duration::from_secs(3),
-    }));
+        Transport::Tcp,
+        Duration::from_secs(3),
+    )));
     let (mut read, mut write) = connection.split().unwrap();
     let reader = std::thread::spawn(move || {
         let mut bytes = [0; 16];
@@ -156,7 +215,123 @@ fn landing_split_can_write_while_the_other_half_is_reading() {
     });
     ready.recv_timeout(Duration::from_secs(1)).unwrap();
     write.write_all(b"duplex").unwrap();
+    assert_eq!(write.shutdown().unwrap_err().kind(), io::ErrorKind::Unsupported);
     assert_eq!(reader.join().unwrap(), b"duplex");
+}
+
+#[test]
+fn landing_tcp_timeout_requires_the_same_bytes_across_split_and_clone() {
+    #[derive(Default)]
+    struct Encoder {
+        calls: Mutex<usize>,
+        delivered: Mutex<Vec<u8>>,
+    }
+    impl InboundStream for Encoder {
+        fn read_from_user(&self, buf: &mut [u8]) -> Result<usize, PlaneFault> {
+            buf[0] = 7;
+            Ok(1)
+        }
+        fn write_to_user(&self, bytes: &[u8]) -> Result<usize, PlaneFault> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            let accepted = match *calls {
+                1 => {
+                    assert_eq!(bytes, b"abcdef");
+                    return Err(PlaneFault::Again);
+                }
+                // A pending encrypted batch drains the old prefix regardless
+                // of which bytes the caller offers to this invocation.
+                2 => &b"abc"[..],
+                _ => bytes,
+            };
+            self.delivered.lock().unwrap().extend_from_slice(accepted);
+            Ok(accepted.len())
+        }
+        fn finish_to_user(&self) -> Result<bool, PlaneFault> {
+            Ok(true)
+        }
+    }
+    let encoder = Arc::new(Encoder::default());
+    let mut stream = LandingStream::new(encoder.clone(), Transport::Tcp, Duration::ZERO);
+    let connection = NetworkConnection::Stream(Box::new(stream.clone()));
+    assert_eq!(stream.write(b"abcdef").unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let (mut read, mut write) = connection.split().unwrap();
+    for changed in [&b"x"[..], b"abcdeg", b"abcdefg"] {
+        assert_eq!(write.write(changed).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(write.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(write.shutdown().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(*encoder.calls.lock().unwrap(), 1);
+    let mut response = [0];
+    read.read_exact(&mut response).unwrap();
+    assert_eq!(response, [7]);
+
+    let retry = b"abcdef".to_vec();
+    assert_eq!(write.write(&retry).unwrap(), 3);
+    stream.write_all(&retry[3..]).unwrap();
+    write.write_all(b"next").unwrap();
+    write.flush().unwrap();
+    write.shutdown().unwrap();
+    assert_eq!(stream.write(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(&*encoder.delivered.lock().unwrap(), b"abcdefnext");
+}
+
+#[test]
+fn connected_tcp_relay_retries_only_the_unwritten_suffix() {
+    struct Sink<'a> {
+        seen: &'a Mutex<Instant>,
+        initial: Instant,
+        step: usize,
+        delivered: Vec<u8>,
+    }
+    impl Write for Sink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.step += 1;
+            match self.step {
+                1 => {
+                    // Reading from the source alone must not refresh the clock.
+                    assert_eq!(*self.seen.lock().unwrap(), self.initial);
+                    self.delivered.extend_from_slice(&bytes[..2]);
+                    Ok(2)
+                }
+                2 => {
+                    assert!(*self.seen.lock().unwrap() > self.initial);
+                    assert_eq!(bytes, b"cdef");
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+                3 => Err(io::ErrorKind::Interrupted.into()),
+                4 => Err(io::ErrorKind::WouldBlock.into()),
+                _ => {
+                    self.delivered.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let initial = Instant::now() - Duration::from_secs(1);
+    let seen = Mutex::new(initial);
+    let mut sink = Sink { seen: &seen, initial, step: 0, delivered: Vec::new() };
+    relay_direction(&b"abcdef"[..], &mut sink, &seen, 0).unwrap();
+    assert_eq!(sink.delivered, b"abcdef");
+    assert_eq!(sink.step, 5);
+}
+
+#[test]
+fn connected_tcp_relay_stops_when_backpressure_outlasts_shared_idle() {
+    struct Stalled<'a>(&'a Mutex<Instant>, bool);
+    impl Write for Stalled<'_> {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            assert!(!self.1, "write continued after idle expiry");
+            self.1 = true;
+            *self.0.lock().unwrap() = Instant::now() - crate::copy::IDLE;
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let seen = Mutex::new(Instant::now());
+    let error = relay_direction(&b"x"[..], Stalled(&seen, false), &seen, 0).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 #[test]

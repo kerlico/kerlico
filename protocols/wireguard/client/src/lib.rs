@@ -2,10 +2,7 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr, UdpSocket},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock, Weak,
-    },
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -356,7 +353,6 @@ fn associate_landing(
         _tunnel: tunnel,
         network: runtime.network.clone(),
         resolved: Mutex::default(),
-        closed: AtomicBool::new(false),
     }))
 }
 
@@ -366,7 +362,6 @@ struct TunnelAssociation {
     _tunnel: Arc<Tunnel>,
     network: Arc<dyn Network>,
     resolved: Mutex<HashMap<(String, u16), CachedTarget>>,
-    closed: AtomicBool,
 }
 
 impl TunnelAssociation {
@@ -391,33 +386,24 @@ impl TunnelAssociation {
 }
 
 impl Association for TunnelAssociation {
-    fn send_to(&self, _: SocketAddr, host: &str, port: u16, data: &[u8]) -> io::Result<()> {
-        if self.closed.load(Ordering::Acquire) {
+    fn send_to(&self, source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+        kerlico_shared::ignore_udp_refusal(self.try_send_to(source, host, port, payload))
+    }
+    fn try_send_to(&self, _: SocketAddr, host: &str, port: u16, data: &[u8]) -> io::Result<()> {
+        if self.datagrams.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let Ok(targets) = self.targets(host, port) else {
-            return Ok(());
-        };
-        for target in targets {
-            match self.datagrams.send_to(target, data) {
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                result => return result,
-            }
-        }
-        Ok(())
+        let targets = self.targets(host, port).map_err(|_| io::ErrorKind::WouldBlock)?;
+        self.datagrams.send_to_any(targets, data)
     }
 
     fn recv_for(&self, wait: Duration) -> io::Result<(String, u16, Vec<u8>)> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
         let (source, data) = self.datagrams.recv_for(wait)?;
         Ok((source.ip().to_string(), source.port(), data))
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.datagrams.close();
     }
 }
 
@@ -437,7 +423,10 @@ impl InboundStream for LandingFlow {
         }
     }
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
-        self.pipe.write(buf).map_err(plane_error)
+        self.pipe.write(buf).map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidInput => PlaneFault::Again, // Oversized UDP packet.
+            _ => plane_error(error),
+        })
     }
     fn finish_to_user(&self) -> Result<bool, PlaneFault> {
         Ok(self.pipe.finish())

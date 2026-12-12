@@ -9,7 +9,7 @@ pub use system_dns::exchange_system_dns;
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kerlico_shared::runtime::{
@@ -23,27 +23,55 @@ use crate::{select_exit, BytePipe, Exit, Native, Outbound, Reachability};
 
 thread_local! { static IN_LANDING: Cell<bool> = const { Cell::new(false) }; }
 
+fn relay_direction(
+    mut source: impl Read,
+    mut sink: impl Write,
+    seen: &Mutex<Instant>,
+    rate_bits: u64,
+) -> io::Result<()> {
+    let pace = FallbackRate::new(rate_bits);
+    let mut buffer = vec![0; pace.limit(64 * 1024)];
+    let check_idle = || {
+        if seen.lock().expect("TCP relay activity").elapsed() >= crate::copy::IDLE {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "idle TCP relay"));
+        }
+        Ok(())
+    };
+    let retryable = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    };
+    loop {
+        check_idle()?;
+        let n = match source.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(error) if retryable(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        pace.wait(n);
+        let mut pending = &buffer[..n];
+        while !pending.is_empty() {
+            check_idle()?;
+            match sink.write(pending) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    *seen.lock().expect("TCP relay activity") = Instant::now();
+                    pending = &pending[n..];
+                }
+                Err(error) if retryable(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 impl Outbound {
     pub fn relay_connected_tcp(&self, client: &TcpStream, target: &TcpStream, rate_bits: u64) -> io::Result<()> {
-        const IDLE: Duration = Duration::from_secs(300);
-        fn copy(mut source: &TcpStream, mut sink: &TcpStream, seen: &std::sync::Mutex<Instant>, rate_bits: u64) -> io::Result<()> {
-            let pace = FallbackRate::new(rate_bits);
-            let mut buffer = vec![0; pace.limit(64 * 1024)];
-            let result = (|| loop {
-                match source.read(&mut buffer) {
-                    Ok(0) => return Ok(()),
-                    Ok(n) => {
-                        *seen.lock().expect("TCP relay activity") = Instant::now();
-                        pace.wait(n);
-                        sink.write_all(&buffer[..n])?;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
-                        && seen.lock().expect("TCP relay activity").elapsed() < IDLE => continue,
-                    Err(error) => return Err(error),
-                }
-            })();
-            match result {
+        fn copy(source: &TcpStream, sink: &TcpStream, seen: &Mutex<Instant>, rate_bits: u64) -> io::Result<()> {
+            match relay_direction(source, sink, seen, rate_bits) {
                 Ok(_) => { let _ = sink.shutdown(std::net::Shutdown::Write); Ok(()) }
                 Err(error) => {
                     let _ = source.shutdown(std::net::Shutdown::Both);
@@ -54,11 +82,12 @@ impl Outbound {
         }
         for socket in [client, target] {
             socket.set_read_timeout(Some(Duration::from_secs(1)))?;
-            socket.set_write_timeout(Some(Duration::from_secs(30)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(1)))?;
         }
-        let seen = std::sync::Mutex::new(Instant::now());
+        let seen = Mutex::new(Instant::now());
         std::thread::scope(|scope| {
-            let down = scope.spawn(|| copy(target, client, &seen, rate_bits));
+            let down = std::thread::Builder::new()
+                .spawn_scoped(scope, || copy(target, client, &seen, rate_bits))?;
             let up = copy(client, target, &seen, rate_bits);
             let down = down.join().map_err(|_| io::Error::other("TCP relay thread failed"))?;
             up.and(down)
@@ -135,10 +164,11 @@ impl Outbound {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid carrier destination")
                 })?;
             let stream = dial(&destination).map_err(open_error)?;
-            return Ok(NetworkConnection::Stream(Box::new(LandingStream {
-                stream: Arc::from(stream),
-                timeout: request.timeout,
-            })));
+            return Ok(NetworkConnection::Stream(Box::new(LandingStream::new(
+                Arc::from(stream),
+                request.transport,
+                request.timeout,
+            ))));
         }
         let peer = request
             .addresses
@@ -467,13 +497,18 @@ fn race_native(request: &NetworkDial, exit: Exit) -> io::Result<NetworkConnectio
         {
             let peer = candidates[next];
             next += 1;
-            active += 1;
             let mut request = request.clone();
             request.timeout = deadline.saturating_duration_since(now);
             let send = send.clone();
-            std::thread::spawn(move || {
+            match std::thread::Builder::new().spawn(move || {
                 let _ = send.send(open_native(&request, peer));
-            });
+            }) {
+                Ok(_) => active += 1,
+                Err(failed) if active == 0 => return Err(failed),
+                // In-flight attempts can still win. A failed spawn never
+                // produces a result on the channel.
+                Err(failed) => error = failed,
+            }
             next_launch = now + race.delay;
         }
         if active == 0 && next == candidates.len() {
@@ -521,6 +556,9 @@ impl kerlico_shared::runtime::NetworkWrite for WarpStream {
         self.timeout = timeout;
         Ok(())
     }
+    fn shutdown(&mut self) -> io::Result<()> {
+        half_close(self.pipe.finish_write().map_err(open_error)?)
+    }
 }
 impl Read for WarpStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -539,10 +577,29 @@ impl Write for WarpStream {
         Ok(())
     }
 }
+enum LandingWrite {
+    Ready,
+    Pending(Box<[u8]>),
+    Finished,
+    Failed,
+}
+
 #[derive(Clone)]
 struct LandingStream {
     stream: Arc<dyn InboundStream>,
     timeout: Duration,
+    tcp_write: Option<Arc<Mutex<LandingWrite>>>,
+}
+
+impl LandingStream {
+    fn new(stream: Arc<dyn InboundStream>, transport: Transport, timeout: Duration) -> Self {
+        Self {
+            stream,
+            timeout,
+            tcp_write: (transport == Transport::Tcp)
+                .then(|| Arc::new(Mutex::new(LandingWrite::Ready))),
+        }
+    }
 }
 impl kerlico_shared::runtime::NetworkStream for LandingStream {
     fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
@@ -564,24 +621,92 @@ impl kerlico_shared::runtime::NetworkWrite for LandingStream {
         self.timeout = timeout;
         Ok(())
     }
+    fn shutdown(&mut self) -> io::Result<()> {
+        let finish = || half_close(self.stream.finish_to_user().map_err(plane_error)?);
+        let Some(state) = &self.tcp_write else { return finish(); };
+        let mut state = state.lock().expect("landing TCP writer");
+        match &*state {
+            LandingWrite::Pending(_) => return Err(io::ErrorKind::WouldBlock.into()),
+            LandingWrite::Finished => return Ok(()),
+            LandingWrite::Failed => return Err(io::ErrorKind::BrokenPipe.into()),
+            LandingWrite::Ready => {}
+        }
+        finish()?;
+        *state = LandingWrite::Finished;
+        Ok(())
+    }
 }
 impl Read for LandingStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         retry(self.timeout, || match self.stream.read_from_user(bytes) {
-            Err(PlaneFault::Closed) => Ok(0),
+            // A zero-byte UDP read is a real packet, not an EOF marker.
+            Err(PlaneFault::Closed) if self.tcp_write.is_some() => Ok(0),
             result => result.map_err(plane_error),
         })
     }
 }
 impl Write for LandingStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        retry(self.timeout, || {
-            self.stream.write_to_user(bytes).map_err(plane_error)
-        })
+        let send = || retry(self.timeout, || self.stream.write_to_user(bytes).map_err(plane_error));
+        let Some(state) = &self.tcp_write else { return send(); };
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        // Some encoders retain partially sent ciphertext across Again. The
+        // next successful write acknowledges that batch, even after a timeout.
+        let mut state = state.lock().expect("landing TCP writer");
+        match &*state {
+            LandingWrite::Pending(previous) if previous.as_ref() != bytes => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "retry the unacknowledged landing TCP write with the same bytes",
+                ));
+            }
+            LandingWrite::Finished | LandingWrite::Failed => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            _ => {}
+        }
+        match send() {
+            Ok(n) if n > 0 && n <= bytes.len() => {
+                *state = LandingWrite::Ready;
+                Ok(n)
+            }
+            Ok(n) => {
+                *state = LandingWrite::Failed;
+                let kind = if n == 0 {
+                    io::ErrorKind::WriteZero
+                } else {
+                    io::ErrorKind::InvalidData
+                };
+                Err(kind.into())
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                if matches!(*state, LandingWrite::Ready) {
+                    *state = LandingWrite::Pending(bytes.into());
+                }
+                Err(error)
+            }
+            Err(error) => {
+                *state = LandingWrite::Failed;
+                Err(error)
+            }
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(state) = &self.tcp_write {
+            match &*state.lock().expect("landing TCP writer") {
+                LandingWrite::Pending(_) => return Err(io::ErrorKind::WouldBlock.into()),
+                LandingWrite::Failed => return Err(io::ErrorKind::BrokenPipe.into()),
+                _ => {}
+            }
+        }
         Ok(())
     }
+}
+
+fn half_close(supported: bool) -> io::Result<()> {
+    if supported { Ok(()) } else { Err(io::ErrorKind::Unsupported.into()) }
 }
 
 fn retry<T>(timeout: Duration, mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {

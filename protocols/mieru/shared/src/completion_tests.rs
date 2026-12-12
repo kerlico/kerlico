@@ -138,6 +138,35 @@ fn no_wait_is_lazy_and_hides_the_reply() {
 }
 
 #[test]
+fn lazy_reader_wakes_on_first_write_and_drains_the_final_reply() {
+    let server = Server::new(Transport::Tcp, 1400);
+    let client = server.client(ClientOptions {
+        handshake: HandshakeMode::NoWait,
+        ..ClientOptions::default()
+    });
+    let conn = client.open(&target()).unwrap();
+    let ConnKind::Stream(sess) = &conn.kind else { unreachable!() };
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| read_bytes(&conn, 5));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sess.pipe.lock().unwrap().waiting == 0 {
+            assert!(Instant::now() < deadline, "reader did not wait for a write");
+            thread::yield_now();
+        }
+        conn.write_user(b"first").unwrap();
+        let remote = server.next();
+        assert_eq!(read_bytes(&remote.conn, 5), b"first");
+        remote.conn.write_user(b"final").unwrap();
+        remote.conn.close();
+        assert_eq!(reader.join().unwrap(), b"final");
+    });
+    assert_eq!(
+        conn.read_for(&mut [0; 1], Duration::from_secs(2)).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[test]
 fn off_uses_one_underlay_per_session_and_client_drop_keeps_live_streams() {
     let server = Server::new(Transport::Tcp, 1400);
     let client = server.client(ClientOptions {
@@ -236,6 +265,43 @@ fn udp_messages_keep_empty_packets_boundaries_and_reopen_targets() {
         assert_eq!(&packet[..3], b"new");
         assoc.close();
         assert_eq!(client.active_sessions(), 0);
+    }
+}
+
+#[test]
+fn udp_frame_limit_includes_address_and_preserves_the_next_packet() {
+    let wait = Duration::from_secs(5);
+    let limit = usize::from(u16::MAX) - 22; // SOCKS5 UDP header with an IPv6 address.
+    let payload = vec![0x5a; limit + 1];
+    let source = "[::1]:53".parse().unwrap();
+    let long_host = "a".repeat(256);
+    for transport in [Transport::Tcp, Transport::Udp] {
+        let server = Server::new(transport, 1400);
+        let client = server.client(ClientOptions { transport, ..ClientOptions::default() });
+        let assoc = client.associate().unwrap();
+        let seq = assoc.sess.next_send.load(Ordering::Relaxed);
+        for (host, port) in [("", 53), ("::1", 0), ("bad host", 53), (long_host.as_str(), 53)] {
+            assert_eq!(assoc.send_to(host, port, &payload).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(assoc.send_to("::1", 53, &payload).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(assoc.sess.next_send.load(Ordering::Relaxed), seq);
+        assoc.send_to("::1", 53, &payload[..limit]).unwrap();
+        let remote = server.next();
+        let mut buf = vec![0; limit];
+        assert_eq!(remote.conn.read_for(&mut buf, wait).unwrap(), limit);
+        assert_eq!(buf, payload[..limit]);
+        assert_eq!(remote.conn.write_datagram(source, &payload).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        remote.conn.write_datagram(source, b"next").unwrap();
+        assert_eq!(assoc.recv_for(wait).unwrap(), ("::1".into(), 53, b"next".to_vec()));
+
+        assert_eq!(remote.conn.write_user(&payload).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        remote.conn.write_user(&payload[..limit]).unwrap();
+        assert_eq!(assoc.recv_for(wait).unwrap().2, payload[..limit]);
+        assoc.send_to("::1", 53, b"ok").unwrap();
+        assert_eq!(remote.conn.read_for(&mut buf, wait).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ok");
+        assoc.close();
+        assert_eq!(assoc.send_to("::1", 53, &payload).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 }
 

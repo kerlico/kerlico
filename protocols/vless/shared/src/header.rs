@@ -1,4 +1,6 @@
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeaderError {
@@ -160,6 +162,42 @@ pub fn encode_udp(payload: &[u8]) -> Result<Vec<u8>, HeaderError> {
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     out.extend_from_slice(payload);
     Ok(out)
+}
+
+/// Finish one length-prefixed datagram while the caller owns the writer.
+/// UDP callers can drop a refused packet, so a partial frame must never be
+/// left for the next call to acknowledge. Discard the writer on error.
+pub fn write_udp(writer: &mut impl Write, payload: &[u8]) -> io::Result<usize> {
+    if !UdpFraming::Plain.carries(payload) { return Ok(payload.len()); }
+    let frame = encode_udp(payload).map_err(|_| io::ErrorKind::InvalidInput)?;
+    write_frame(writer, &frame, Duration::from_secs(2))?;
+    Ok(payload.len())
+}
+
+fn write_frame(writer: &mut impl Write, mut frame: &[u8], wait: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let result = if frame.is_empty() {
+            writer.flush()
+        } else {
+            match writer.write(frame) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => { frame = &frame[n..]; continue; }
+                Err(error) => Err(error),
+            }
+        };
+        match result {
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                // A buffered carrier may have accepted bytes even when the
+                // outer write hasn't reported a prefix yet.
+                if Instant::now() >= deadline { return Err(io::ErrorKind::BrokenPipe.into()); }
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            result => return result,
+        }
+    }
 }
 
 pub fn decode_udp(input: &[u8]) -> Result<(&[u8], usize), HeaderError> {
@@ -374,6 +412,40 @@ mod tests {
         let packet = encode_udp(b"dns").unwrap();
         assert_eq!(packet, [0, 3, b'd', b'n', b's']);
         assert_eq!(decode_udp(&packet).unwrap().0, b"dns");
+    }
+
+    #[test]
+    fn udp_short_writes_and_flush_retries_do_not_consume_the_next_datagram() {
+        #[derive(Default)]
+        struct Sink { wire: Vec<u8>, attempts: usize, flushes: usize }
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.attempts += 1;
+                match self.attempts {
+                    2 => return Err(io::ErrorKind::TimedOut.into()),
+                    3 => return Err(io::ErrorKind::WouldBlock.into()),
+                    4 => return Err(io::ErrorKind::Interrupted.into()),
+                    _ => {}
+                }
+                self.wire.push(data[0]);
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 1 { return Err(io::ErrorKind::TimedOut.into()); }
+                Ok(())
+            }
+        }
+        let mut sink = Sink::default();
+        assert_eq!(write_udp(&mut sink, b"one").unwrap(), 3);
+        assert_eq!(write_udp(&mut sink, b"").unwrap(), 0);
+        assert_eq!(write_udp(&mut sink, b"second").unwrap(), 6);
+        assert_eq!(sink.wire, b"\x00\x03one\x00\x00\x00\x06second");
+        assert_eq!(sink.flushes, 4);
+        let mut stalled = Sink::default();
+        let error = write_frame(&mut stalled, b"\x00\x03one", Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(stalled.wire, [0]);
     }
 
     #[test]

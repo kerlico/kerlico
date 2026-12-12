@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    mpsc, Arc, RwLock,
+    mpsc, Arc, OnceLock, RwLock,
 };
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -20,29 +20,52 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 mod udp;
 
+#[cfg(test)]
+mod tests;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FLOW_WAIT: Duration = Duration::from_millis(200);
 
 struct Account {
-    email: UserEmail,
+    identity: Identity,
     password: Vec<u8>,
+}
+
+/// Each add creates a fresh authorization, even if the credentials are reused.
+/// Pending requests and UDP controls need no copy of the password.
+#[derive(Clone)]
+struct Identity {
+    email: UserEmail,
+    live: Arc<AtomicBool>,
+}
+
+impl Identity {
+    fn new(email: UserEmail) -> Self {
+        Self { email, live: Arc::new(AtomicBool::new(true)) }
+    }
+}
+
+struct Pending {
+    handoff: Handoff,
+    authorized: Arc<AtomicBool>,
+    association: Option<Arc<AtomicBool>>,
 }
 
 struct State {
     tag: NodeTag,
     auth: u8,
-    anonymous: UserEmail,
+    anonymous: Identity,
     udp: bool,
     advertised_ip: Option<IpAddr>,
     users: RwLock<HashMap<String, Account>>,
-    ready: dispatch::SyncSender<Handoff>,
+    ready: dispatch::SyncSender<Pending>,
     queued: Arc<AtomicUsize>,
     associations: Semaphore,
 }
 
 struct Node {
     state: Arc<State>,
-    flows: mpsc::Receiver<Handoff>,
+    flows: mpsc::Receiver<Pending>,
     stop: Option<watch::Sender<()>>,
     task: Option<std::thread::JoinHandle<()>>,
 }
@@ -72,7 +95,13 @@ impl Accept for Node {
     fn remove_user(&mut self, email: &UserEmail) -> Result<(), OpenError> {
         let mut users = self.state.users.write().expect("SOCKS5 users");
         let before = users.len();
-        users.retain(|_, user| &user.email != email);
+        users.retain(|_, user| {
+            if &user.identity.email != email {
+                return true;
+            }
+            user.identity.live.store(false, Ordering::Release);
+            false
+        });
         if before == users.len() {
             Err(OpenError::Settings)
         } else {
@@ -81,10 +110,20 @@ impl Accept for Node {
     }
 
     fn accept(&mut self) -> Result<Handoff, OpenError> {
-        self.flows.try_recv().map_err(|error| match error {
-            mpsc::TryRecvError::Empty => OpenError::Again,
-            mpsc::TryRecvError::Disconnected => OpenError::Transport,
-        })
+        loop {
+            let pending = self.flows.try_recv().map_err(|error| match error {
+                mpsc::TryRecvError::Empty => OpenError::Again,
+                mpsc::TryRecvError::Disconnected => OpenError::Transport,
+            })?;
+            if !pending.authorized.load(Ordering::Acquire) {
+                let _ = pending.handoff.report_connect(Err(OpenError::Settings));
+                continue;
+            }
+            if pending.association.is_some_and(|live| !live.load(Ordering::Acquire)) {
+                continue;
+            }
+            return Ok(pending.handoff);
+        }
     }
 }
 
@@ -93,13 +132,13 @@ fn add_account(state: &State, email: UserEmail, user: &str, pass: &str) -> Resul
         return Err(OpenError::Settings);
     }
     let mut users = state.users.write().expect("SOCKS5 users");
-    if users.contains_key(user) || users.values().any(|account| account.email == email) {
+    if users.contains_key(user) || users.values().any(|account| account.identity.email == email) {
         return Err(OpenError::Settings);
     }
     users.insert(
         user.to_owned(),
         Account {
-            email,
+            identity: Identity::new(email),
             password: pass.as_bytes().to_vec(),
         },
     );
@@ -146,7 +185,7 @@ pub fn listen(
     let state = Arc::new(State {
         tag: tag.clone(),
         auth,
-        anonymous: UserEmail::parse("socks").expect("static user"),
+        anonymous: Identity::new(UserEmail::parse("socks").expect("static user")),
         udp,
         advertised_ip: ip.filter(|ip| !ip.is_unspecified()),
         users: RwLock::default(),
@@ -216,7 +255,7 @@ async fn accept_loop(listener: TcpListener, state: Arc<State>, mut stopped: watc
     }
 }
 
-async fn authenticate(stream: &mut tokio::net::TcpStream, state: &State) -> io::Result<UserEmail> {
+async fn authenticate(stream: &mut tokio::net::TcpStream, state: &State) -> io::Result<Identity> {
     let mut header = [0; 2];
     stream.read_exact(&mut header).await?;
     if header[0] != 5 || header[1] == 0 {
@@ -245,13 +284,13 @@ async fn authenticate(stream: &mut tokio::net::TcpStream, state: &State) -> io::
     let length = stream.read_u8().await?;
     let password = &mut password[..usize::from(length)];
     stream.read_exact(password).await?;
-    let email = std::str::from_utf8(username).ok().and_then(|name| {
+    let identity = std::str::from_utf8(username).ok().and_then(|name| {
         let users = state.users.read().expect("SOCKS5 users");
         let user = users.get(name)?;
-        bool::from(user.password.ct_eq(password)).then(|| user.email.clone())
+        bool::from(user.password.ct_eq(password)).then(|| user.identity.clone())
     });
-    stream.write_all(&[1, u8::from(email.is_none())]).await?;
-    email.ok_or_else(invalid)
+    stream.write_all(&[1, u8::from(identity.is_none())]).await?;
+    identity.ok_or_else(invalid)
 }
 
 async fn serve(
@@ -280,6 +319,9 @@ async fn serve(
     .await
     .map_err(|_| io::ErrorKind::TimedOut)??;
     drop(handshake);
+    if !user.live.load(Ordering::Acquire) {
+        return stream.write_all(&reply(2, unspecified(peer))).await;
+    }
     match command {
         1 if address.port != 0 => {
             let dest = Destination::new(address.host, address.port, Transport::Tcp)
@@ -291,16 +333,17 @@ async fn serve(
             let stream = TcpFlow {
                 socket,
                 peer,
-                acknowledged: AtomicBool::new(false),
+                reported: OnceLock::new(),
             };
-            let mut handoff = Handoff::new(state.tag.clone(), user, dest, Box::new(stream));
+            let mut handoff = Handoff::new(state.tag.clone(), user.email, dest, Box::new(stream));
             handoff.set_peer(peer);
-            if let Err(error) = state.ready.try_send(handoff) {
-                let handoff = match error {
-                    mpsc::TrySendError::Full(handoff)
-                    | mpsc::TrySendError::Disconnected(handoff) => handoff,
+            let pending = Pending { handoff, authorized: user.live, association: None };
+            if let Err(error) = state.ready.try_send(pending) {
+                let pending = match error {
+                    mpsc::TrySendError::Full(pending)
+                    | mpsc::TrySendError::Disconnected(pending) => pending,
                 };
-                let _ = handoff.report_connect(Err(OpenError::Transport));
+                let _ = pending.handoff.report_connect(Err(OpenError::Again));
             }
             Ok(())
         }
@@ -343,7 +386,7 @@ fn map_io(error: io::Error) -> PlaneFault {
 struct TcpFlow {
     socket: TcpStream,
     peer: SocketAddr,
-    acknowledged: AtomicBool,
+    reported: OnceLock<Result<(), PlaneFault>>,
 }
 
 impl InboundStream for TcpFlow {
@@ -364,26 +407,35 @@ impl InboundStream for TcpFlow {
         self.report_connect_bound(result, None)
     }
 
-    fn report_connect_bound(&self, result: Result<(), OpenError>, bound: Option<ConnectBound>) -> Result<(), PlaneFault> {
-        if self.acknowledged.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
-        let code = match result {
-            Ok(()) => 0,
-            Err(OpenError::Settings) => 2,
-            Err(_) => 5,
-        };
-        let wire = match bound.filter(|_| code == 0) {
-            Some(ConnectBound::Socket(address)) => reply(code, address),
-            Some(ConnectBound::Name(name)) => {
-                let mut wire = vec![5, code, 0];
-                kerlico_socks::encode(&mut wire, &Address { host: name.host().to_owned(), port: name.port() })
-                    .map_err(map_io)?;
-                wire
-            }
-            None => reply(code, unspecified(self.peer)),
-        };
-        (&self.socket).write_all(&wire).map_err(map_io)
+    fn report_connect_bound(
+        &self,
+        result: Result<(), OpenError>,
+        bound: Option<ConnectBound>,
+    ) -> Result<(), PlaneFault> {
+        self.reported.get_or_init(|| {
+            let code = match result {
+                Ok(()) => 0,
+                Err(OpenError::Settings) => 2,
+                Err(OpenError::Again) => 1,
+                Err(OpenError::Transport) => 5,
+            };
+            let wire = match bound.filter(|_| code == 0) {
+                Some(ConnectBound::Socket(address)) => reply(code, address),
+                Some(ConnectBound::Name(name)) => {
+                    let mut wire = vec![5, code, 0];
+                    let address = Address { host: name.host().to_owned(), port: name.port() };
+                    kerlico_socks::encode(&mut wire, &address).map_err(map_io)?;
+                    wire
+                }
+                None => reply(code, unspecified(self.peer)),
+            };
+            // A write failure can leave a prefix of the reply on the wire.
+            // Cache the failure too, and never restart that frame or relay data.
+            (&self.socket).write_all(&wire).map_err(|_| {
+                let _ = self.socket.shutdown(Shutdown::Both);
+                PlaneFault::Closed
+            })
+        }).clone()
     }
 
     fn finish_to_user(&self) -> Result<bool, PlaneFault> {

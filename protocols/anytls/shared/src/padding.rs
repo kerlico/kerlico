@@ -28,9 +28,12 @@ pub struct Scheme {
 }
 
 impl Scheme {
-    /// `None` where mihomo's `NewPaddingFactory` returns nil: no `k=v` line at all, or a `stop`
-    /// that `strconv.Atoi` rejects.
+    /// Follow mihomo's parsing, then check lengths before a peer-supplied
+    /// scheme can replace the settings used by every client session.
     pub fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() > crate::frame::MAX_DATA {
+            return None; // cmdUpdatePaddingScheme is a single control frame.
+        }
         let map = string_map(raw);
         if map.is_empty() {
             return None;
@@ -44,7 +47,19 @@ impl Scheme {
             if pkt.to_string() != *key {
                 continue;
             }
-            packets.insert(pkt, sizes(value));
+            let template = sizes(value);
+            if pkt == 0 && matches!(template.first(), Some(Size::Check)) {
+                return None; // The password record needs a length, not a check mark.
+            }
+            // Each length can be the body of a waste-only frame. A range's
+            // upper endpoint is excluded except for fixed-size entries.
+            for size in &template {
+                if let Size::Range(min, max) = *size {
+                    let largest = if min == max { max } else { max - 1 };
+                    u16::try_from(largest).ok()?;
+                }
+            }
+            packets.insert(pkt, template);
         }
         Some(Self {
             raw: raw.to_vec(),
@@ -269,5 +284,29 @@ mod tests {
         assert_eq!(cell.load().md5(), crate::vectors::DEFAULT_MD5);
         assert!(cell.update(b"stop=1"));
         assert_eq!(cell.load().stop(), 1);
+    }
+
+    #[test]
+    fn padding_updates_respect_the_wire_length_and_half_open_ranges() {
+        let cell = SchemeCell::new(Scheme::default_scheme());
+        let before = cell.load();
+        for invalid in [
+            "stop=2\n0=c",
+            "stop=2\n0=65536-65536",
+            "stop=2\n1=5-5,65535-65537",
+            "stop=2\n1=1-9223372036854775807",
+        ] {
+            assert!(!cell.update(invalid.as_bytes()));
+            assert!(Arc::ptr_eq(&before, &cell.load()));
+        }
+        let mut raw = b"stop=2\n0=65535-65536\n1=65535-65535\n".to_vec();
+        raw.resize(crate::frame::MAX_DATA, b' ');
+        assert!(cell.update(&raw));
+        let mut sizes = Vec::new();
+        cell.load().record_sizes(0, &mut sizes);
+        assert_eq!(sizes, [65535]);
+        raw.push(b' ');
+        assert!(!cell.update(&raw));
+        assert_eq!(cell.load().raw().len(), crate::frame::MAX_DATA);
     }
 }

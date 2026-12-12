@@ -6,6 +6,23 @@ use std::net::UdpSocket;
 
 use crate::PlaneFault;
 
+/// A rejected datagram does not invalidate the socket or the UDP association.
+pub fn udp_send_refused(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10040 | 10055)) { // WSAEMSGSIZE, WSAENOBUFS
+        return true;
+    }
+    false
+}
+
 pub trait DatagramUplink: Send + Sync {
     /// A closed route can be resolved again. A temporarily blocked route drops
     /// just this datagram.

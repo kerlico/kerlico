@@ -1,5 +1,6 @@
 mod entry;
 mod mux;
+mod xhttp_h2;
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -14,7 +15,7 @@ use kerlico_shared::{
     ClientEntry, Destination, InboundStream, OpenError, PlaneFault, Settings, Transport,
 };
 use kerlico_vless::{
-    client_key, decode_reality_key, decode_short_id, decode_udp, encode_request, encode_udp, decode_mux, reality_reader, reality_writer, AppReader, AppWriter, EncReader, EncWriter,
+    client_key, decode_reality_key, decode_short_id, decode_udp, encode_request, reality_reader, reality_writer, AppReader, AppWriter, EncReader, EncWriter,
     grpc_path, normalize_path, parse_id, Addr, Command, Request,
     GrpcConnection, GrpcStream, HttpIo, H2Conn, H2Request, H2Stream, KcpIo, read_packet_ack, read_response_head,
     ChunkReader, ChunkPair, MuxFrame, DATA, KEEP, NEW,
@@ -31,11 +32,7 @@ pub fn land(
     settings: &Settings,
     destination: &Destination,
 ) -> Result<Box<dyn InboundStream>, OpenError> {
-    Ok(match open(host, port, settings, destination, None)? {
-        Opened::Relay(relay) => relay,
-        Opened::Mux(session) => Box::new(session),
-        Opened::Reverse(bridge) => Box::new(Bridge::from_reverse(bridge)),
-    })
+    Ok(open(host, port, settings, destination, None)?.into_stream())
 }
 
 /// Opens a UDP flow whose datagrams may each go to a different destination, as Xray carries
@@ -71,15 +68,28 @@ enum UdpCarrier {
     Mux(mux::Session),
 }
 
+// Xray's public UDP writer consumes a refused datagram. The relay needs
+// to distinguish this from an actual send for traffic and idle accounting.
+fn skip_refused(result: Result<usize, PlaneFault>, len: usize) -> Result<usize, PlaneFault> {
+    match result {
+        Err(PlaneFault::Again) => Ok(len),
+        result => result,
+    }
+}
+
 impl UdpSession {
     pub fn send_to(&self, destination: &Destination, datagram: &[u8]) -> Result<usize, PlaneFault> {
+        skip_refused(self.try_send_to(destination, datagram), datagram.len())
+    }
+
+    fn try_send_to(&self, destination: &Destination, datagram: &[u8]) -> Result<usize, PlaneFault> {
         match &self.carrier {
             UdpCarrier::Mux(session) => {
                 let target = mux::target(destination).map_err(|_| PlaneFault::Transport)?;
-                session.send_datagram(datagram, Some(&target))
+                session.try_send_datagram(datagram, Some(&target))
             }
             UdpCarrier::Plain(relay) if destination.host() == self.first.host() && destination.port() == self.first.port() => {
-                relay.write_to_user(datagram)
+                relay.forward_datagram(datagram, None)
             }
             UdpCarrier::Plain(_) => Err(PlaneFault::Transport),
         }
@@ -109,6 +119,24 @@ enum Opened {
     Relay(Box<Relay>),
     Mux(mux::Session),
     Reverse(ReverseBridge),
+}
+
+impl Opened {
+    fn into_stream(self) -> Box<dyn InboundStream> {
+        match self {
+            Self::Relay(relay) => relay,
+            Self::Mux(session) => Box::new(session),
+            Self::Reverse(bridge) => Box::new(Bridge::from_reverse(bridge)),
+        }
+    }
+
+    fn supports_half_close(&self) -> bool {
+        let Self::Relay(relay) = self else { return false };
+        !relay.udp && matches!(
+            relay.write.lock().expect("write").as_ref(),
+            Some(Link::MaskedWrite(writer)) if writer.is_plain_tcp()
+        )
+    }
 }
 
 fn open(host: &str, port: u16, settings: &Settings, destination: &Destination, global_id: Option<NonZeroU64>) -> Result<Opened, OpenError> {
@@ -583,7 +611,7 @@ enum Link {
     XdriveWrite(kerlico_vless::xdrive::XdriveWrite),
     HysteriaRead(kerlico_vless::HysteriaRead),
     HysteriaWrite(kerlico_vless::HysteriaWrite),
-    H3(Arc<kerlico_vless::H3Stream>),
+    H3(Arc<xhttp_h2::H3>),
     #[cfg(test)]
     Tcp(std::net::TcpStream),
     TlsRead(Box<kerlico_vless::AdvancedTlsRead<Box<Link>>>),
@@ -603,7 +631,7 @@ enum Link {
     Duplex(Box<Link>, Box<Link>),
     Response(Box<kerlico_vless::ResponseReader<Link>>),
     Vision(Box<kerlico_vless::VisionIo<Link>>),
-    H2(Arc<H2Stream<Link>>),
+    H2(Arc<xhttp_h2::Tracked>),
 }
 
 struct HttpLink { read: Link, write: Link, h2: bool }
@@ -670,24 +698,24 @@ impl HttpDial {
     }
 }
 
-enum XhttpConnection {
-    H1(Box<Option<HttpLink>>),
+enum XhttpCarrier {
+    H1(Box<Mutex<Option<HttpLink>>>),
     // Go's HTTP/2 transport dials another connection when the peer's stream limit is reached.
-    H2(Vec<H2Conn<Link>>),
+    H2(Mutex<Vec<Arc<H2Conn<Link>>>>),
     H3(kerlico_vless::H3Conn),
 }
 
-struct XhttpCarrier(Mutex<XhttpConnection>);
-
 impl kerlico_vless::xmux::XmuxConnection for XhttpCarrier {
     fn is_closed(&self) -> bool {
-        match &*self.0.lock().expect("XHTTP carrier") {
-            XhttpConnection::H1(_) => false,
-            XhttpConnection::H2(conns) => conns.first().is_none_or(|conn| !conn.is_open()),
-            XhttpConnection::H3(conn) => conn.is_closed(),
+        match self {
+            Self::H1(_) => false,
+            Self::H2(conns) => !conns.lock().expect("XHTTP H2 connections").iter().any(|conn| conn.is_open()),
+            Self::H3(conn) => conn.is_closed(),
         }
     }
 }
+
+const XHTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type XhttpLease = Arc<kerlico_vless::xmux::XmuxLease<XhttpCarrier>>;
 
@@ -795,7 +823,7 @@ impl XhttpEndpoint {
     }
 
     fn acquire(&self) -> std::io::Result<XhttpLease> {
-        self.pool.acquire(|| self.connect().map(|conn| XhttpCarrier(Mutex::new(conn)))).map(Arc::new)
+        self.pool.acquire(|| self.connect()).map(Arc::new)
     }
 
     /// A packet-up POST that finds the budget spent opens on another connection that the switch does not charge.
@@ -806,19 +834,19 @@ impl XhttpEndpoint {
         Ok(())
     }
 
-    fn connect(&self) -> std::io::Result<XhttpConnection> {
+    fn connect(&self) -> std::io::Result<XhttpCarrier> {
         if let Some(tls) = self.dial.quic.as_ref()
         {
             let (endpoint, masks, _) = udp_endpoint(&self.dial.host, self.dial.port, self.dial.network.as_deref(), &self.dial.socket_options, &self.dial.masks)?;
             let options = kerlico_vless::QuicOptions::parse(self.dial.masks.quic_params())?;
             return kerlico_vless::H3Conn::connect_crypto_with_options(endpoint, tls.clone(), &self.dial.name, &masks, &options, kerlico_vless::QuicCarrier::Xhttp, self.config.xmux().keepalive_seconds)
-                .map(XhttpConnection::H3);
+                .map(XhttpCarrier::H3);
         }
         let socket = self.dial.connect()?;
         if socket.h2() {
-            return self.h2(socket).map(|conn| XhttpConnection::H2(vec![conn]));
+            return self.h2(socket).map(|conn| XhttpCarrier::H2(Mutex::new(vec![Arc::new(conn)])));
         }
-        Ok(XhttpConnection::H1(Box::new(Some(socket))))
+        Ok(XhttpCarrier::H1(Box::new(Mutex::new(Some(socket)))))
     }
 
     fn h2(&self, socket: HttpLink) -> std::io::Result<H2Conn<Link>> {
@@ -829,11 +857,11 @@ impl XhttpEndpoint {
 
     fn h2_stream(
         &self,
-        conns: &mut Vec<H2Conn<Link>>,
+        conns: &Mutex<Vec<Arc<H2Conn<Link>>>>,
         request: &XhttpRequest<'_>,
         end: bool,
-        wait: bool,
-    ) -> std::io::Result<H2Stream<Link>> {
+        control: &Arc<xhttp_h2::Control>,
+    ) -> std::io::Result<Arc<xhttp_h2::Tracked>> {
         let headers = request.header_pairs();
         let open = |conn: &H2Conn<Link>| {
             let target = H2Request {
@@ -843,22 +871,30 @@ impl XhttpEndpoint {
                 scheme: self.scheme,
                 extra: &headers,
             };
-            conn.try_request(&target, end, wait)
+            control.check_open()?;
+            conn.try_request_for(&target, end, XHTTP_REQUEST_TIMEOUT)
         };
-        conns.retain(H2Conn::is_open);
-        for conn in conns.iter() {
-            if let Some(stream) = open(conn)? {
-                return Ok(stream);
+        // The connection itself arbitrates stream slots. Never hold the XMUX
+        // list mutex across a dial, a flush or a wait for peer SETTINGS.
+        let candidates = {
+            let mut conns = conns.lock().expect("XHTTP H2 connections");
+            conns.retain(|conn| conn.is_open());
+            conns.clone()
+        };
+        for conn in candidates {
+            if let Some(stream) = open(&conn)? {
+                return control.track(stream);
             }
         }
+        control.check_open()?;
         let socket = self.dial.connect()?;
         if !socket.h2() {
             return Err(std::io::Error::other("XHTTP peer changed HTTP versions"));
         }
         let conn = self.h2(socket)?;
         let stream = open(&conn)?.ok_or_else(|| std::io::Error::other("XHTTP peer allows no concurrent streams"))?;
-        conns.push(conn);
-        Ok(stream)
+        conns.lock().expect("XHTTP H2 connections").push(Arc::new(conn));
+        control.track(stream)
     }
 
     fn request<'a>(
@@ -885,19 +921,20 @@ impl XhttpEndpoint {
 
     fn start_stream(
         &self,
-        connection: &mut XhttpConnection,
+        connection: &XhttpCarrier,
         request: &XhttpRequest<'_>,
+        control: &Arc<xhttp_h2::Control>,
     ) -> std::io::Result<Link> {
         let headers = request.header_pairs();
         match connection {
-            XhttpConnection::H1(slot) => {
-                let mut socket = self.take_h1(slot)?;
+            XhttpCarrier::H1(slot) => {
+                let mut socket = self.take_h1(&mut slot.lock().expect("XHTTP H1 socket"))?;
                 request.write_h1(&mut socket, &self.authority)?;
                 let (read, write) = socket.split()?;
                 Ok(Link::Duplex(Box::new(read), Box::new(write)))
             }
-            XhttpConnection::H2(conns) => Ok(Link::H2(Arc::new(self.h2_stream(conns, request, false, false)?))),
-            XhttpConnection::H3(conn) => {
+            XhttpCarrier::H2(conns) => self.h2_stream(conns, request, false, control).map(Link::H2),
+            XhttpCarrier::H3(conn) => {
                 let stream = conn.request(
                     &request.method,
                     &request.target,
@@ -906,25 +943,27 @@ impl XhttpEndpoint {
                     &headers,
                     false,
                 )?;
-                Ok(Link::H3(Arc::new(stream)))
+                control.track(stream).map(Link::H3)
             }
         }
     }
 
-    fn download(&self, connection: &mut XhttpConnection, session: &str) -> std::io::Result<Xdown> {
+    fn download(&self, connection: &XhttpCarrier, session: &str, control: &Arc<xhttp_h2::Control>) -> std::io::Result<Xdown> {
         let request = self.request(XhttpRequestKind::Download { session }, &[])?;
         let headers = request.header_pairs();
         match connection {
-            XhttpConnection::H1(slot) => {
-                let mut socket = self.take_h1(slot)?;
+            XhttpCarrier::H1(slot) => {
+                let mut socket = self.take_h1(&mut slot.lock().expect("XHTTP H1 socket"))?;
                 request.write_h1(&mut socket, &self.authority)?;
                 let rest = read_response_head(&mut socket)?;
                 Ok(Xdown::H1(ChunkReader::new(socket, rest)))
             }
-            XhttpConnection::H2(conns) => self
-                .h2_stream(conns, &request, request.method == "GET", true)
-                .map(Xdown::H2),
-            XhttpConnection::H3(conn) => conn
+            XhttpCarrier::H2(conns) => {
+                let stream = self.h2_stream(conns, &request, request.method == "GET", control)?;
+                stream.stream.wait_response_for(XHTTP_REQUEST_TIMEOUT)?;
+                Ok(Xdown::H2(stream))
+            }
+            XhttpCarrier::H3(conn) => conn
                 .open(
                     &request.method,
                     &request.target,
@@ -933,7 +972,8 @@ impl XhttpEndpoint {
                     &headers,
                     true,
                 )
-                .map(|stream| Xdown::H3(Box::new(stream))),
+                .and_then(|stream| control.track(stream))
+                .map(Xdown::H3),
         }
     }
 }
@@ -989,10 +1029,11 @@ fn open_xhttp(
         .transpose()?;
     let open = || -> std::io::Result<(Link, Link)> {
         let upload_connection = upload.acquire()?;
+        let control = Arc::new(xhttp_h2::Control::default());
         if mode == XhttpMode::StreamOne {
             let request = upload.request(XhttpRequestKind::StreamOne, &[])?;
             upload_connection.charge();
-            let stream = upload.start_stream(&mut upload_connection.connection().0.lock().expect("XHTTP carrier"), &request)?;
+            let stream = upload.start_stream(upload_connection.connection(), &request, &control)?;
             let (read, write) = match stream {
                     Link::Duplex(mut read, write) => {
                         let rest = read_response_head(&mut *read)?;
@@ -1012,37 +1053,38 @@ fn open_xhttp(
             Some(download) => {
                 let lease = download.acquire()?;
                 lease.charge();
-                let reader = download.download(&mut lease.connection().0.lock().expect("XHTTP carrier"), &session)?;
+                let reader = download.download(lease.connection(), &session, &control)?;
                 (reader, lease)
             }
             None => {
                 upload_connection.charge();
-                let reader = upload.download(&mut upload_connection.connection().0.lock().expect("XHTTP carrier"), &session)?;
+                let reader = upload.download(upload_connection.connection(), &session, &control)?;
                 (reader, upload_connection.clone())
             }
         };
         let writer = if mode == XhttpMode::StreamUp {
             let request = upload.request(XhttpRequestKind::StreamUp { session: &session }, &[])?;
             upload_connection.charge();
-            let stream = upload.start_stream(&mut upload_connection.connection().0.lock().expect("XHTTP carrier"), &request)?;
-            XhttpUpload::Stream(XhttpStreamUpload::new(stream))
+            let stream = upload.start_stream(upload_connection.connection(), &request, &control)?;
+            XhttpUpload::Stream(XhttpStreamUpload::new(stream)?)
         } else {
             let limit = upload.config.upload_limit()?;
-            XhttpUpload::Packets(XhttpPacketUpload {
-                endpoint: upload,
-                connection: upload_connection.clone(),
-                session,
-                limit,
-                sequence: 0,
-                last_post: None,
-                held: Vec::new(),
-                held_first: encrypted,
-                failed: None,
-            })
+            XhttpUpload::Packets {
+                pending: PendingPackets::new(limit, encrypted),
+                upload: XhttpPacketUpload {
+                    endpoint: upload,
+                    connection: upload_connection.clone(),
+                    control: control.clone(),
+                    session,
+                    last_post: None,
+                },
+            }
         };
         let client = Arc::new(XhttpClient {
+            control,
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
+            failed: OnceLock::new(),
         });
         let leases = Arc::new(vec![upload_connection, download_connection]);
         Ok((Link::Leased { link: Box::new(Link::Xhttp(client.clone())), _leases: leases.clone() }, Link::Leased { link: Box::new(Link::Xhttp(client)), _leases: leases }))
@@ -1052,8 +1094,8 @@ fn open_xhttp(
 
 enum Xdown {
     H1(ChunkReader),
-    H2(H2Stream<Link>),
-    H3(Box<kerlico_vless::H3Stream>),
+    H2(Arc<xhttp_h2::Tracked>),
+    H3(Arc<xhttp_h2::H3>),
 }
 
 impl Xdown {
@@ -1067,17 +1109,29 @@ impl Xdown {
 }
 
 struct XhttpClient {
+    control: Arc<xhttp_h2::Control>,
     reader: Mutex<Xdown>,
     writer: Mutex<XhttpUpload>,
+    // The timer can fail after the caller has already handed off the header.
+    // Reads must observe that failure without waiting on a concurrent POST.
+    failed: OnceLock<std::io::ErrorKind>,
 }
 
 enum XhttpUpload {
     Stream(XhttpStreamUpload),
-    Packets(XhttpPacketUpload),
+    Packets { pending: PendingPackets, upload: XhttpPacketUpload },
 }
 
 impl XhttpClient {
+    fn check_upload(&self) -> std::io::Result<()> {
+        match self.failed.get() {
+            Some(kind) => Err((*kind).into()),
+            None => Ok(()),
+        }
+    }
+
     fn pull(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check_upload()?;
         self.reader.lock().expect("XHTTP reader").pull(buf)
     }
 
@@ -1087,18 +1141,27 @@ impl XhttpClient {
         }
         match &mut *self.writer.lock().expect("XHTTP writer") {
             XhttpUpload::Stream(stream) => stream.push(buf),
-            XhttpUpload::Packets(packets) => {
-                if packets.hold_first(buf) {
-                    let client = Arc::clone(self);
-                    std::thread::spawn(move || {
+            XhttpUpload::Packets { pending, upload } => {
+                self.check_upload()?;
+                if pending.hold_first(buf) {
+                    let client = Arc::downgrade(self);
+                    let started = std::thread::Builder::new().spawn(move || {
                         std::thread::sleep(FIRST_PAYLOAD_WAIT);
-                        if let XhttpUpload::Packets(packets) = &mut *client.writer.lock().expect("XHTTP writer") {
-                            packets.release();
+                        let Some(client) = client.upgrade() else { return; };
+                        let mut writer = client.writer.lock().expect("XHTTP writer");
+                        if let XhttpUpload::Packets { pending, upload } = &mut *writer {
+                            pending.release_on_timer(&client.failed, |seq, data| upload.post(seq, data));
                         }
                     });
-                    return Ok(buf.len());
+                    return pending.timer_started(started.map(|_| ()), &self.failed);
                 }
-                packets.push(buf)
+                let result = pending.push(buf, |seq, data| upload.post(seq, data));
+                if let Err(error) = &result {
+                    if !xhttp_retryable(error) {
+                        let _ = self.failed.set(error.kind());
+                    }
+                }
+                result
             }
         }
     }
@@ -1106,7 +1169,7 @@ impl XhttpClient {
     fn flush(&self) -> std::io::Result<()> {
         match &mut *self.writer.lock().expect("XHTTP writer") {
             XhttpUpload::Stream(stream) => stream.write.flush(),
-            XhttpUpload::Packets(_) => Ok(()),
+            XhttpUpload::Packets { .. } => self.check_upload(),
         }
     }
 }
@@ -1117,7 +1180,7 @@ struct XhttpStreamUpload {
 }
 
 impl XhttpStreamUpload {
-    fn new(stream: Link) -> Self {
+    fn new(stream: Link) -> std::io::Result<Self> {
         let active = Arc::new(());
         let watching = Arc::downgrade(&active);
         let (read, write, chunked) = match stream {
@@ -1126,15 +1189,15 @@ impl XhttpStreamUpload {
             Link::H3(stream) => (Link::H3(stream.clone()), Link::H3(stream), false),
             _ => unreachable!("XHTTP streaming transport"),
         };
-        std::thread::spawn(move || {
-            let mut read: Box<dyn Read> = if chunked {
-                let mut read = read;
-                let Ok(rest) = read_response_head(&mut read) else {
-                    return;
-                };
-                Box::new(ChunkReader::new(read, rest))
-            } else {
-                Box::new(read)
+        std::thread::Builder::new().spawn(move || {
+            let mut read: Box<dyn Read> = match read {
+                Link::H2(stream) => Box::new(xhttp_h2::Drain(stream)),
+                Link::H3(stream) => Box::new(xhttp_h2::Drain(stream)),
+                mut read if chunked => {
+                    let Ok(rest) = read_response_head(&mut read) else { return; };
+                    Box::new(ChunkReader::new(read, rest))
+                }
+                read => Box::new(read),
             };
             let mut scratch = [0; 4096];
             while watching.strong_count() != 0 {
@@ -1145,11 +1208,11 @@ impl XhttpStreamUpload {
                     Err(_) => break,
                 }
             }
-        });
-        Self {
+        })?;
+        Ok(Self {
             write: XhttpBodyWriter::new(write, chunked),
             _active: active,
-        }
+        })
     }
 
     fn push(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1163,16 +1226,23 @@ const FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(100);
 struct XhttpPacketUpload {
     endpoint: Arc<XhttpEndpoint>,
     connection: XhttpLease,
+    control: Arc<xhttp_h2::Control>,
     session: String,
-    limit: usize,
-    sequence: u64,
     last_post: Option<std::time::Instant>,
-    held: Vec<u8>,
-    held_first: bool,
-    failed: Option<std::io::ErrorKind>,
 }
 
-impl XhttpPacketUpload {
+struct PendingPackets {
+    limit: usize,
+    sequence: u64,
+    held: Vec<u8>,
+    held_first: bool,
+}
+
+impl PendingPackets {
+    fn new(limit: usize, encrypted: bool) -> Self {
+        Self { limit: limit.max(1), sequence: 0, held: Vec::new(), held_first: encrypted }
+    }
+
     /// The first plaintext write is the VLESS header. It waits for the first payload or the deadline.
     fn hold_first(&mut self, bytes: &[u8]) -> bool {
         if self.held_first {
@@ -1183,55 +1253,128 @@ impl XhttpPacketUpload {
         true
     }
 
-    fn release(&mut self) {
-        let held = std::mem::take(&mut self.held);
-        for chunk in held.chunks(self.limit.max(1)) {
-            if let Err(error) = self.post(chunk) {
-                self.failed = Some(error.kind());
-                return;
-            }
+    fn timer_started(
+        &mut self,
+        started: std::io::Result<()>,
+        failed: &OnceLock<std::io::ErrorKind>,
+    ) -> std::io::Result<usize> {
+        // The caller cannot hand off this header without its release timer.
+        if let Err(error) = started {
+            self.held.clear();
+            let error = packet_failure(error);
+            let _ = failed.set(error.kind());
+            return Err(error);
+        }
+        Ok(self.held.len())
+    }
+
+    fn release_on_timer(
+        &mut self,
+        failed: &OnceLock<std::io::ErrorKind>,
+        post: impl FnMut(u64, &[u8]) -> std::io::Result<()>,
+    ) {
+        if failed.get().is_some() { return; }
+        if let Err(error) = self.release(post) {
+            // The caller already handed us the header, so nobody can retry it.
+            let _ = failed.set(packet_failure(error).kind());
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if let Some(kind) = self.failed {
-            return Err(kind.into());
+    fn release(&mut self, mut post: impl FnMut(u64, &[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        while !self.held.is_empty() {
+            let n = self.limit.min(self.held.len());
+            post(self.sequence, &self.held[..n])?;
+            self.sequence += 1;
+            self.held.drain(..n);
         }
-        if !self.held.is_empty() {
-            if self.held.len() + bytes.len() <= self.limit {
-                let mut merged = std::mem::take(&mut self.held);
-                merged.extend_from_slice(bytes);
-                self.post(&merged)?;
-                return Ok(bytes.len());
+        Ok(())
+    }
+
+    fn push(&mut self, bytes: &[u8], mut post: impl FnMut(u64, &[u8]) -> std::io::Result<()>) -> std::io::Result<usize> {
+        if !self.held.is_empty() && self.held.len() + bytes.len() <= self.limit {
+            // A failure before dispatch leaves the original header available
+            // to either a synchronous retry or the first-payload timer.
+            let header = self.held.len();
+            self.held.extend_from_slice(bytes);
+            if let Err(error) = post(self.sequence, &self.held) {
+                self.held.truncate(header);
+                return Err(error);
             }
-            self.release();
-            if let Some(kind) = self.failed {
-                return Err(kind.into());
-            }
+            self.held.clear();
+            self.sequence += 1;
+            return Ok(bytes.len());
         }
+        self.release(&mut post)?;
         let packet = &bytes[..bytes.len().min(self.limit)];
-        self.post(packet)?;
+        post(self.sequence, packet)?;
+        self.sequence += 1;
         Ok(packet.len())
     }
+}
 
-    fn post(&mut self, packet: &[u8]) -> std::io::Result<()> {
+/// Once dispatch may have reached the server, retrying the application write
+/// would risk submitting it twice. A failed background release is terminal too.
+fn packet_failure(error: std::io::Error) -> std::io::Error {
+    if xhttp_retryable(&error) {
+        std::io::Error::new(std::io::ErrorKind::ConnectionAborted, error)
+    } else {
+        error
+    }
+}
+
+fn post_h1<S: Read + Write>(
+    request: &XhttpRequest<'_>,
+    authority: &str,
+    socket: &mut S,
+    mut reconnect: Option<impl FnOnce() -> std::io::Result<S>>,
+) -> std::io::Result<bool> {
+    struct Progress<'a, S> {
+        socket: &'a mut S,
+        started: bool,
+    }
+    impl<S: Write> Write for Progress<'_, S> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = self.socket.write(bytes)?;
+            self.started |= n != 0;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> { self.socket.flush() }
+    }
+
+    loop {
+        let mut writer = Progress { socket: &mut *socket, started: false };
+        if let Err(error) = request.write_h1(&mut writer, authority) {
+            // Only redial a stale pooled connection before any reported
+            // progress and with a separate, still untouched request body.
+            // For header/cookie uploads even the first write can carry data
+            // buffered by a lower record layer before returning a timeout.
+            if writer.started || request.body.is_empty() {
+                return Err(packet_failure(error));
+            }
+            let Some(connect) = reconnect.take().filter(|_| error.kind() != std::io::ErrorKind::InvalidData) else {
+                return Err(error);
+            };
+            *socket = connect()?;
+            continue;
+        }
+        return read_packet_ack(socket, &request.method).map_err(packet_failure);
+    }
+}
+
+impl XhttpPacketUpload {
+    fn post(&mut self, seq: u64, packet: &[u8]) -> std::io::Result<()> {
         let request = self.endpoint.request(
             XhttpRequestKind::PacketUp {
                 session: &self.session,
-                seq: self.sequence,
+                seq,
             },
             packet,
         )?;
-        if let Some(last) = self.last_post {
-            let delay = self
-                .endpoint
-                .config
-                .post_interval()?
-                .saturating_sub(last.elapsed());
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
-        }
+        let delay = match self.last_post {
+            Some(last) => self.endpoint.config.post_interval()?.saturating_sub(last.elapsed()),
+            None => Duration::ZERO,
+        };
+        self.control.wait_for_post(delay)?;
         self.last_post = Some(std::time::Instant::now());
         self.endpoint.count_packet(&mut self.connection)?;
         let headers = request.header_pairs();
@@ -1241,47 +1384,49 @@ impl XhttpPacketUpload {
             scheme,
             ..
         } = &*self.endpoint;
-        match &mut *self.connection.connection().0.lock().expect("XHTTP carrier") {
-            XhttpConnection::H1(slot) => {
+        let opening_error = |error| {
+            if request.body.is_empty() { packet_failure(error) } else { error }
+        };
+        self.control.check_open()?;
+        match self.connection.connection() {
+            XhttpCarrier::H1(slot) => {
+                let mut slot = slot.lock().expect("XHTTP H1 socket");
+                self.control.check_open()?;
                 let pooled = slot.is_some();
-                let mut socket = self.endpoint.take_h1(slot)?;
-                let send = |socket: &mut HttpLink| {
-                    request.write_h1(socket, authority)?;
-                    read_packet_ack(socket, &request.method)
-                };
-                let keep = match send(&mut socket) {
-                    Err(error) if pooled && error.kind() != std::io::ErrorKind::InvalidData => {
-                        socket = dial.connect()?;
-                        if socket.h2() {
-                            return Err(std::io::Error::other("XHTTP peer changed HTTP versions"));
-                        }
-                        send(&mut socket)?
+                let mut socket = self.endpoint.take_h1(&mut slot)?;
+                let reconnect = pooled.then_some(|| {
+                    let socket = dial.connect()?;
+                    if socket.h2() {
+                        return Err(std::io::Error::other("XHTTP peer changed HTTP versions"));
                     }
-                    result => result?,
-                };
-                if keep {
-                    **slot = Some(socket);
+                    Ok(socket)
+                });
+                if post_h1(&request, authority, &mut socket, reconnect)? {
+                    *slot = Some(socket);
                 }
             }
-            XhttpConnection::H2(conns) => {
+            XhttpCarrier::H2(conns) => {
                 let empty = request.body.is_empty();
-                let stream = self.endpoint.h2_stream(conns, &request, empty, empty)?;
-                if !empty {
-                    stream.finish(request.body)?;
+                let tracked = self.endpoint.h2_stream(conns, &request, empty, &self.control).map_err(opening_error)?;
+                if empty {
+                    tracked.stream.wait_response_for(XHTTP_REQUEST_TIMEOUT).map_err(packet_failure)?;
+                } else {
+                    tracked.stream.finish_for(request.body, XHTTP_REQUEST_TIMEOUT).map_err(packet_failure)?;
                 }
             }
-            XhttpConnection::H3(conn) => conn
-                .request(
+            XhttpCarrier::H3(conn) => {
+                let stream = conn.request(
                     &request.method,
                     &request.target,
                     authority,
                     scheme,
                     &headers,
                     false,
-                )?
-                .finish(request.body)?,
+                ).map_err(opening_error)?;
+                let tracked = self.control.track(stream).map_err(packet_failure)?;
+                tracked.stream.finish(request.body).map_err(packet_failure)?;
+            }
         }
-        self.sequence += 1;
         Ok(())
     }
 }
@@ -1296,6 +1441,19 @@ fn xhttp_retryable(error: &std::io::Error) -> bool {
 }
 
 impl Link {
+    fn xhttp_control(&mut self) -> Option<Arc<xhttp_h2::Control>> {
+        match self {
+            Self::Leased { link, .. } => link.xhttp_control(),
+            Self::Response(reader) => reader.inner_mut().xhttp_control(),
+            Self::EncRead(reader) => reader.inner_mut().xhttp_control(),
+            Self::Vision(reader) => reader.inner_mut().xhttp_control(),
+            Self::H2(link) => Some(link.control.clone()),
+            Self::H3(link) => Some(link.control.clone()),
+            Self::Xhttp(client) => Some(client.control.clone()),
+            _ => None,
+        }
+    }
+
     fn supports_vision(&self) -> bool {
         match self {
             Self::EncRead(_) | Self::RealityRead(_) => true,
@@ -1313,7 +1471,7 @@ impl Link {
             Self::XdriveWrite(io) => io.set_timeout(Some(timeout)),
             Self::HysteriaRead(io) => io.set_timeout(timeout),
             Self::HysteriaWrite(io) => io.set_timeout(timeout),
-            Self::H3(io) => io.set_timeout(timeout),
+            Self::H3(io) => io.control.set_timeout(timeout),
             #[cfg(test)]
             Self::Tcp(tcp) => {
                 tcp.set_read_timeout(Some(timeout)).ok();
@@ -1327,7 +1485,7 @@ impl Link {
             Self::Grpc(grpc) => grpc.set_timeout(timeout),
             Self::Http(http) => http.map_io(|read| read.set_timeout(timeout), |write| write.set_timeout(timeout)),
             Self::Kcp(kcp) => kcp.set_timeout(timeout),
-            Self::Xhttp(_) => {}
+            Self::Xhttp(client) => client.control.set_timeout(timeout),
             Self::Chunks(_) => {}
             Self::EncRead(enc) => enc.inner_mut().set_timeout(timeout),
             Self::EncWrite(enc) => enc.inner_mut().set_timeout(timeout),
@@ -1336,7 +1494,7 @@ impl Link {
             Self::Duplex(read, write) => { read.set_timeout(timeout); write.set_timeout(timeout); },
             Self::Response(inner) => inner.inner_mut().set_timeout(timeout),
             Self::Vision(inner) => inner.inner_mut().set_timeout(timeout),
-            Self::H2(_) => {}
+            Self::H2(link) => link.control.set_timeout(timeout),
         }
     }
 }
@@ -1383,7 +1541,7 @@ impl Write for Link {
             Self::MaskedRead(_) => Err(std::io::ErrorKind::Unsupported.into()),
             Self::XdriveWrite(io) => io.write(buf),
             Self::HysteriaWrite(io) => io.write(buf),
-            Self::H3(io) => io.write(buf),
+            Self::H3(io) => io.stream.write(buf).map_err(packet_failure),
             Self::XdriveRead(_) | Self::HysteriaRead(_) => Err(std::io::Error::other("read half")),
             #[cfg(test)]
             Self::Tcp(tcp) => tcp.write(buf),
@@ -1403,7 +1561,7 @@ impl Write for Link {
             Self::Duplex(_, write) => write.write(buf),
             Self::Response(inner) => inner.write(buf),
             Self::Vision(inner) => inner.write(buf),
-            Self::H2(link) => link.write(buf),
+            Self::H2(link) => link.stream.write(buf),
         }
     }
 
@@ -1414,7 +1572,7 @@ impl Write for Link {
             Self::MaskedRead(_) => Ok(()),
             Self::XdriveWrite(io) => io.flush(),
             Self::HysteriaWrite(io) => io.flush(),
-            Self::H3(io) => io.flush(),
+            Self::H3(io) => io.stream.flush(),
             Self::XdriveRead(_) | Self::HysteriaRead(_) => Ok(()),
             #[cfg(test)]
             Self::Tcp(tcp) => tcp.flush(),
@@ -1434,7 +1592,7 @@ impl Write for Link {
             Self::Duplex(_, write) => write.flush(),
             Self::Response(inner) => inner.flush(),
             Self::Vision(inner) => inner.flush(),
-            Self::H2(link) => link.flush(),
+            Self::H2(link) => link.stream.flush(),
         }
     }
 }
@@ -1615,6 +1773,11 @@ impl ReverseShared {
         if !matches!(frame.status, NEW | KEEP) { return Err(std::io::Error::other("reverse session status")); }
         let (lane, fresh) = {
             let mut sessions = self.sessions.lock().expect("reverse");
+            // The writer can close the bridge while the reader still holds
+            // decoded frames. Never register a lane after close_all drained it.
+            if self.closed() {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
             if frame.status == NEW {
                 if sessions.contains_key(&id) { return Err(std::io::Error::other("duplicate reverse session")); }
                 if sessions.len() >= REVERSE_SESSION_LIMIT {
@@ -1639,30 +1802,24 @@ impl ReverseShared {
             match lane {
                 Some(lane) => (lane, false),
                 None => {
-                    if session.lanes.len() >= 64 {
-                        drop(sessions);
-                        self.close_session(id);
-                        self.uplink.end(id, true);
-                        return Ok(());
-                    }
+                    // An extra UDP target cannot evict the existing ones.
+                    if session.lanes.len() >= 64 { return Ok(()); }
                     let lane = Arc::new(ReverseLane { id, destination, shared: self.clone(), cv: std::sync::Condvar::new(), queue: Mutex::new(ReverseQueue { bytes: std::collections::VecDeque::new(), packets: std::collections::VecDeque::new(), size: 0, closed: false }) });
                     session.lanes.insert(key, Arc::downgrade(&lane));
                     (lane, true)
                 }
             }
         };
-        if !lane.push_incoming(frame.payload) {
+        if lane.push_incoming(frame.payload) {
+            if !fresh { return Ok(()); }
+            let flow = ReverseFlow { destination: lane.destination.clone(), stream: Box::new(ReverseStream(lane.clone())) };
+            if incoming.try_send(flow).is_ok() { return Ok(()); }
+        }
+        // A refused UDP KEEP loses one packet. Dropping a fresh lane also
+        // frees its slot and byte budget so the next packet can retry.
+        if frame.status == NEW || lane.destination.transport() == Transport::Tcp {
             self.close_session(id);
             self.uplink.end(id, true);
-            return Ok(());
-        }
-        if fresh {
-            let flow = ReverseFlow { destination: lane.destination.clone(), stream: Box::new(ReverseStream(lane)) };
-            if let Err(error) = incoming.try_send(flow) {
-                self.close_session(id);
-                self.uplink.end(id, true);
-                drop(error);
-            }
         }
         Ok(())
     }
@@ -1682,11 +1839,15 @@ fn reverse_destination(address: Option<&Addr>, port: u16, network: u8) -> std::i
 }
 
 fn reverse_loop(mut read: Link, mut pending: Vec<u8>, shared: Arc<ReverseShared>, incoming: kerlico_shared::dispatch::SyncSender<ReverseFlow>) {
+    let mut decoder = match &mut read {
+        Link::Vision(reader) => reader.reverse_mux_decoder(),
+        _ => kerlico_vless::ReverseMuxDecoder::default(),
+    };
     let mut buf = [0; 8192];
     'connection: loop {
         if shared.closed() { break; }
         loop {
-            match decode_mux(&pending) {
+            match decoder.decode(&pending) {
                 Ok((frame, used)) => {
                     pending.drain(..used);
                     if frame.status == kerlico_vless::KEEPALIVE { continue; }
@@ -1774,7 +1935,7 @@ impl ReverseLane {
                 self.shared.queued.fetch_sub(n, std::sync::atomic::Ordering::AcqRel);
                 return Ok(n);
             }
-            if queue.closed { return Err(PlaneFault::Closed); }
+            if queue.closed || self.shared.closed() { return Err(PlaneFault::Closed); }
             let (next, waited) = self.cv.wait_timeout(queue, Duration::from_millis(200)).expect("reverse");
             queue = next;
             if waited.timed_out() { return Err(PlaneFault::Again); }
@@ -1816,6 +1977,10 @@ impl Drop for ReverseLane {
 struct ReverseStream(Arc<ReverseLane>);
 
 impl InboundStream for ReverseStream {
+    fn forward_datagram(&self, buf: &[u8], _: Option<std::net::SocketAddr>) -> Result<usize, PlaneFault> {
+        if buf.is_empty() || !kerlico_vless::UdpFraming::Mux.carries(buf) { return Err(PlaneFault::Again); }
+        self.0.write(buf)
+    }
     fn read_from_user(&self, buf: &mut [u8]) -> Result<usize, PlaneFault> { self.0.read(buf) }
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> { self.0.write(buf) }
 }
@@ -1844,20 +2009,43 @@ impl Bridge {
 }
 
 impl InboundStream for Bridge {
+    fn forward_datagram(&self, buf: &[u8], source: Option<std::net::SocketAddr>) -> Result<usize, PlaneFault> {
+        self.first()?.forward_datagram(buf, source)
+    }
     fn read_from_user(&self, buf: &mut [u8]) -> Result<usize, PlaneFault> { self.first()?.read_from_user(buf) }
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> { self.first()?.write_to_user(buf) }
 }
 
 struct Relay {
     read: Mutex<Link>,
-    write: Mutex<Link>,
+    write: Mutex<Option<Link>>,
+    xhttp: Option<Arc<xhttp_h2::Control>>,
     udp: bool,
     pending: Mutex<Vec<u8>>,
     staged: Mutex<Vec<u8>>,
-    unsent: Mutex<Vec<u8>>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        if let Some(control) = &self.xhttp { control.close(); }
+    }
 }
 
 impl InboundStream for Relay {
+    fn forward_datagram(&self, buf: &[u8], _: Option<std::net::SocketAddr>) -> Result<usize, PlaneFault> {
+        if !kerlico_vless::UdpFraming::Plain.carries(buf) { return Err(PlaneFault::Again); }
+        self.write_to_user(buf)
+    }
+    fn finish_to_user(&self) -> Result<bool, PlaneFault> {
+        if self.udp {
+            return Ok(false);
+        }
+        match self.write.lock().expect("write").as_mut() {
+            Some(Link::MaskedWrite(writer)) => writer.finish_plain_tcp().map_err(map_io),
+            _ => Ok(false),
+        }
+    }
+
     fn read_from_user(&self, buf: &mut [u8]) -> Result<usize, PlaneFault> {
         if self.udp {
             return self.read_packet(buf);
@@ -1885,75 +2073,35 @@ impl InboundStream for Relay {
     }
 
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
-        if self.finish_unsent()? || (self.udp && !kerlico_vless::UdpFraming::Plain.carries(buf)) {
-            return Ok(buf.len());
-        }
+        let mut write = self.write.lock().expect("write");
+        let socket = write.as_mut().ok_or(PlaneFault::Closed)?;
+        socket.set_timeout(Duration::from_millis(200));
         if !self.udp {
             // A byte stream needs no copy of its own: the link takes what it can and the caller
             // comes back with the rest.
             if buf.is_empty() {
                 return Ok(0);
             }
-            let mut socket = self.write.lock().expect("write");
-            socket.set_timeout(Duration::from_millis(200));
             return match socket.write(buf) {
                 Ok(0) => Err(PlaneFault::Closed),
                 Ok(n) => Ok(n),
                 Err(error) => Err(map_io(error)),
             };
         }
-        let mut rest = encode_udp(buf).map_err(|_| PlaneFault::Transport)?;
-        self.write_vec(&mut rest)?;
-        if !rest.is_empty() {
-            *self.unsent.lock().expect("unsent") = rest;
-            return Err(PlaneFault::Again);
-        }
-        Ok(buf.len())
+        kerlico_vless::write_udp(socket, buf).map_err(|error| {
+            *write = None;
+            map_io(error)
+        })
     }
 }
 
 impl Relay {
-    fn new(read: Link, write: Link, udp: bool) -> Self {
+    fn new(mut read: Link, write: Link, udp: bool) -> Self {
         Self {
-            read: Mutex::new(read), write: Mutex::new(write), udp,
-            pending: Mutex::new(Vec::new()), staged: Mutex::new(Vec::new()), unsent: Mutex::new(Vec::new()),
+            xhttp: read.xhttp_control(),
+            read: Mutex::new(read), write: Mutex::new(Some(write)), udp,
+            pending: Mutex::new(Vec::new()), staged: Mutex::new(Vec::new()),
         }
-    }
-
-    fn finish_unsent(&self) -> Result<bool, PlaneFault> {
-        let mut unsent = self.unsent.lock().expect("unsent");
-        if unsent.is_empty() {
-            return Ok(false);
-        }
-        let mut rest = std::mem::take(&mut *unsent);
-        drop(unsent);
-        self.write_vec(&mut rest)?;
-        if rest.is_empty() {
-            return Ok(true);
-        }
-        *self.unsent.lock().expect("unsent") = rest;
-        Err(PlaneFault::Again)
-    }
-
-    fn write_vec(&self, rest: &mut Vec<u8>) -> Result<(), PlaneFault> {
-        let mut socket = self.write.lock().expect("write");
-        socket.set_timeout(Duration::from_millis(200));
-        while !rest.is_empty() {
-            match socket.write(rest) {
-                Ok(0) => return Err(PlaneFault::Closed),
-                Ok(n) => {
-                    rest.drain(..n);
-                }
-                Err(error) => {
-                    let fault = map_io(error);
-                    if fault == PlaneFault::Again {
-                        return Ok(());
-                    }
-                    return Err(fault);
-                }
-            }
-        }
-        Ok(())
     }
 
     fn fill_pending(&self) -> Result<(), PlaneFault> {
@@ -2026,7 +2174,7 @@ fn map_io(error: std::io::Error) -> PlaneFault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kerlico_vless::{decode_request, encode_mux, encode_response, Response};
+    use kerlico_vless::{decode_mux, decode_request, encode_mux, encode_response, Response};
     use std::net::{TcpListener, TcpStream};
 
     fn reverse_fixture() -> (ReverseBridge, TcpStream) {
@@ -2114,6 +2262,24 @@ mod tests {
     }
 
     #[test]
+    fn reverse_shutdown_rejects_new_frames_and_drains_existing_data() {
+        let (bridge, _peer) = reverse_fixture();
+        let (sender, receiver) = kerlico_shared::dispatch::sync_channel(2, None);
+        let request = |id| kerlico_vless::session_frame(id, true, 80, "target.test", b"ok");
+        bridge.shared.route(request(3), &sender).unwrap();
+        let existing = receiver.try_recv().unwrap();
+        bridge.shared.close_all();
+        let error = bridge.shared.route(request(5), &sender).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(receiver.try_recv().is_err());
+        assert!(bridge.shared.sessions.lock().unwrap().is_empty());
+        let mut buf = [0; 2];
+        assert_eq!(existing.stream().read_from_user(&mut buf), Ok(2));
+        assert_eq!(&buf, b"ok");
+        assert_eq!(existing.stream().read_from_user(&mut buf), Err(PlaneFault::Closed));
+    }
+
+    #[test]
     fn reverse_load_counts_the_control_session_and_follows_drain() {
         let (bridge, mut peer) = reverse_fixture();
         let settle = |expected: BridgeLoad| {
@@ -2165,6 +2331,63 @@ mod tests {
             }
         }
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn reverse_udp_overflow_leaves_other_targets_and_later_packets_intact() {
+        let (bridge, _peer) = reverse_fixture();
+        let (sender, incoming) = kerlico_shared::dispatch::sync_channel(1, None);
+        let send = |status, port, byte| {
+            let mut frame = kerlico_vless::session_frame(7, false, port, "dns.test", &[byte]);
+            frame.status = status;
+            bridge.shared.route(frame, &sender).unwrap();
+        };
+        send(NEW, 53, 0);
+        let slow = incoming.try_recv().unwrap();
+        for byte in 1..=64 { send(KEEP, 53, byte); }
+        assert_eq!(bridge.load(), BridgeLoad::Active(1));
+        send(KEEP, 54, 70);
+        send(KEEP, 55, 71); // No room for a third target in the accept queue.
+        let fast = incoming.try_recv().unwrap();
+        send(KEEP, 54, 72);
+        send(KEEP, 55, 73);
+        let retry = incoming.try_recv().unwrap();
+        let mut byte = [0];
+        for value in [70, 72] {
+            assert_eq!(fast.stream().read_from_user(&mut byte), Ok(1));
+            assert_eq!(byte, [value]);
+        }
+        assert_eq!(retry.stream().read_from_user(&mut byte), Ok(1));
+        assert_eq!(byte, [73]);
+        for value in 0..64 {
+            assert_eq!(slow.stream().read_from_user(&mut byte), Ok(1));
+            assert_eq!(byte, [value]);
+        }
+        send(KEEP, 53, 99);
+        assert_eq!(slow.stream().read_from_user(&mut byte), Ok(1));
+        assert_eq!(byte, [99]);
+        assert_eq!(bridge.shared.queued.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn reverse_udp_target_limit_reuses_a_released_slot() {
+        let (bridge, _peer) = reverse_fixture();
+        let (sender, incoming) = kerlico_shared::dispatch::sync_channel(64, None);
+        let send = |port| {
+            let mut frame = kerlico_vless::session_frame(7, false, port, "dns.test", b"x");
+            if port != 1 { frame.status = KEEP; }
+            bridge.shared.route(frame, &sender).unwrap();
+        };
+        for port in 1..=65 { send(port); }
+        assert_eq!(bridge.load(), BridgeLoad::Active(1));
+        let mut flows: Vec<_> = incoming.try_iter().collect();
+        assert_eq!(flows.len(), 64);
+        flows.pop();
+        send(65);
+        assert_eq!(incoming.try_recv().unwrap().destination().port(), 65);
+        drop(flows);
+        assert_eq!(bridge.load(), BridgeLoad::Active(0));
+        assert_eq!(bridge.shared.queued.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
     #[test]
@@ -2240,7 +2463,14 @@ mod tests {
                 Err(error) => panic!("reverse open {error:?}; logs {}", path.display()),
             }
         };
-        std::thread::sleep(Duration::from_millis(100));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match bridge.load() {
+                BridgeLoad::Active(1..) => break,
+                BridgeLoad::Active(0) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                state => panic!("{variant} portal did not register its control session: {state:?}"),
+            }
+        }
         let expected: Vec<_> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
         let compare = expected.clone();
         let large = std::thread::spawn(move || {
@@ -2299,15 +2529,39 @@ mod tests {
     }
 
     #[test]
-    fn land_writes_a_tcp_header() {
+    fn raw_client_keeps_uploading_after_response_fin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = kerlico_shared::PeerAddr::parse(&listener.local_addr().unwrap().to_string()).unwrap();
+        let mut settings = Settings::default();
+        settings.insert_text("encryption", "none");
+        settings.insert_text("id", "response-fin");
+        let upstream = entry::upstream(&peer, &settings).unwrap();
+        let stream = upstream.open_stream("example.com", 443).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.write_all(&[0, 0]).unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(stream.read_for(&mut [0; 1], Duration::from_secs(2)).unwrap(), 0);
+        assert!(stream.supports_half_close());
+        stream.write_all(b"after FIN").unwrap();
+        stream.finish_write().unwrap();
+        let mut buf = Vec::new();
+        socket.read_to_end(&mut buf).unwrap();
+        let (_, used) = decode_request(&buf).unwrap();
+        assert_eq!(&buf[used..], b"after FIN");
+    }
+
+    #[test]
+    fn land_writes_a_tcp_header_and_keeps_reading_after_fin() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 128];
-            let n = socket.read(&mut buf).unwrap();
-            let (request, used) = decode_request(&buf[..n]).unwrap();
-            assert_eq!(used, n);
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = Vec::new();
+            socket.read_to_end(&mut buf).unwrap();
+            let (request, used) = decode_request(&buf).unwrap();
+            assert_eq!(&buf[used..], b"request");
             assert_eq!(request.command, Command::Tcp);
             assert_eq!(request.port, 443);
             socket
@@ -2326,10 +2580,12 @@ mod tests {
         settings.insert_text("id", "我爱🍉老师1314");
         let destination = Destination::new("example.com", 443, Transport::Tcp).unwrap();
         let stream = land("127.0.0.1", port, &settings, &destination).unwrap();
+        assert_eq!(stream.write_to_user(b"request").unwrap(), 7);
+        assert!(stream.finish_to_user().unwrap());
+        server.join().unwrap();
         let mut buf = [0u8; 2];
         assert_eq!(stream.read_from_user(&mut buf).unwrap(), 2);
         assert_eq!(&buf, b"ok");
-        server.join().unwrap();
     }
 
     #[test]
@@ -2820,6 +3076,117 @@ mod tests {
         assert_eq!(stream.read_from_user(&mut buf).unwrap(), 2);
         assert_eq!(&buf, b"ok");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn xhttp_retries_keep_the_first_header_and_only_unacknowledged_chunks() {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+
+        let mut pending = PendingPackets::new(32, false);
+        assert!(pending.hold_first(b"HEAD"));
+        let error = pending.push(b"body", |seq, bytes| {
+            assert_eq!(seq, 0);
+            assert_eq!(bytes, b"HEADbody");
+            Err(TimedOut.into())
+        }).unwrap_err();
+        assert_eq!(map_io(error), PlaneFault::Again);
+        assert_eq!(pending.push(b"body", |seq, bytes| {
+            assert_eq!(seq, 0);
+            assert_eq!(bytes, b"HEADbody");
+            Ok(())
+        }).unwrap(), 4);
+        assert_eq!(pending.sequence, 1);
+        pending.release_on_timer(&OnceLock::new(), |_, _| panic!("duplicate first header"));
+
+        let mut split = PendingPackets::new(3, false);
+        assert!(split.hold_first(b"abcdef"));
+        let mut sent = Vec::new();
+        let error = split.push(b"ghi", |seq, bytes| {
+            if seq == 1 { return Err(WouldBlock.into()); }
+            sent.push((seq, bytes.to_vec()));
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(map_io(error), PlaneFault::Again);
+        assert_eq!(split.push(b"ghi", |seq, bytes| {
+            sent.push((seq, bytes.to_vec()));
+            Ok(())
+        }).unwrap(), 3);
+        assert_eq!(sent, [(0, b"abc".to_vec()), (1, b"def".to_vec()), (2, b"ghi".to_vec())]);
+    }
+
+    #[test]
+    fn xhttp_background_header_timeout_is_terminal() {
+        let mut pending = PendingPackets::new(32, false);
+        assert!(pending.hold_first(b"HEAD"));
+        let failed = OnceLock::new();
+        pending.release_on_timer(&failed, |seq, bytes| {
+            assert_eq!(seq, 0);
+            assert_eq!(bytes, b"HEAD");
+            Err(std::io::ErrorKind::TimedOut.into())
+        });
+        assert_eq!(map_io((*failed.get().unwrap()).into()), PlaneFault::Transport);
+        pending.release_on_timer(&failed, |_, _| panic!("replayed failed POST"));
+    }
+
+    #[test]
+    fn xhttp_h1_redials_only_before_dispatch_and_never_replays_a_lost_ack() {
+        use std::io::{self, Cursor};
+
+        struct Peer {
+            remaining: usize,
+            sent: Vec<u8>,
+            ack: Cursor<&'static [u8]>,
+        }
+        impl Peer {
+            fn new(remaining: usize, ack: &'static [u8]) -> Self {
+                Self { remaining, sent: Vec::new(), ack: Cursor::new(ack) }
+            }
+        }
+        impl Write for Peer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.remaining == 0 { return Err(io::ErrorKind::TimedOut.into()); }
+                let n = bytes.len().min(self.remaining);
+                self.sent.extend_from_slice(&bytes[..n]);
+                self.remaining -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl Read for Peer {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                if self.ack.get_ref().is_empty() { return Err(io::ErrorKind::TimedOut.into()); }
+                self.ack.read(bytes)
+            }
+        }
+
+        let host = "example.test";
+        let request = |placement| {
+            let config = XhttpConfig::from_settings(|key| match key {
+                "mode" => Some("packet-up"),
+                "uplinkDataPlacement" => Some(placement),
+                _ => None,
+            }).unwrap();
+            config.request(
+                XhttpRequestKind::PacketUp { session: "test", seq: 0 },
+                host, "http", b"HEADbody",
+            ).unwrap()
+        };
+        let body = request("body");
+        let mut stale = Peer::new(0, b"");
+        let ack = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert!(post_h1(&body, host, &mut stale, Some(|| Ok(Peer::new(usize::MAX, ack)))).unwrap());
+        assert!(stale.sent.ends_with(b"\r\n\r\nHEADbody"));
+        for (packet, remaining) in [
+            (body, 3),
+            (request("body"), usize::MAX),
+            (request("header"), 0),
+            (request("cookie"), 0),
+        ] {
+            let mut peer = Peer::new(remaining, b"");
+            let error = post_h1(&packet, host, &mut peer, Some(|| panic!("ambiguous POST replay"))).unwrap_err();
+            assert_eq!(map_io(error), PlaneFault::Transport);
+            if remaining == usize::MAX { assert!(peer.sent.ends_with(b"HEADbody")); }
+        }
     }
 
     #[test]
@@ -3573,6 +3940,14 @@ mod tests {
             }
         };
         assert_eq!(reply, ("198.51.100.2".to_string(), 5353, b"two".to_vec()), "the reply keeps the source the server named");
+        // An invalid destination must not retire the working carrier. The next
+        // valid packet still needs to arrive as KEEP on that same connection.
+        association.send_to(source, &"x".repeat(256), 5353, b"invalid").unwrap();
+        association.send_to(source, "198.51.100.3", 5353, &vec![0; 65536]).unwrap();
+        assert_eq!(
+            association.try_send_to(source, "198.51.100.3", 5353, &vec![0; 65536]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
         association.send_to(source, "198.51.100.3", 5353, b"three").unwrap();
         let third = Some(Addr::V4("198.51.100.3".parse().unwrap()));
         let keep = loop {

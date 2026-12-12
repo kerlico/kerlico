@@ -29,13 +29,28 @@ pub trait Stream: Send + Sync {
 }
 
 /// One SOCKS5 UDP association. `source` is the local application's UDP address, the same for
-/// every datagram of the association. A datagram the protocol refuses is dropped with `Ok`;
-/// `Err` from either call means the association is finished. `recv_for` gives one whole datagram
+/// every datagram of the association. A local packet refusal is silent in `send_to`.
+/// A carrier that cannot safely accept the next packet must report a terminal
+/// error. `recv_for` gives one whole datagram
 /// and the address it came from, or `TimedOut` when none arrived within `wait`.
 pub trait Association: Send + Sync {
     fn send_to(&self, source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()>;
+    /// Forwarders need to distinguish an accepted datagram from a local drop.
+    /// Return `WouldBlock` only if a new packet can safely follow. An association
+    /// with no silent drops can use the default.
+    fn try_send_to(&self, source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+        self.send_to(source, host, port, payload)
+    }
     fn recv_for(&self, wait: Duration) -> io::Result<(String, u16, Vec<u8>)>;
     fn close(&self);
+}
+
+/// Apply the SOCKS API's silent-drop rule to an association's checked send.
+pub fn ignore_udp_refusal(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        other => other,
+    }
 }
 
 pub type TunnelFn = fn(&PeerAddr, &Settings) -> Result<Box<dyn DataPlane>, OpenError>;

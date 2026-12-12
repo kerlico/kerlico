@@ -34,6 +34,17 @@ struct Carrier {
     receiving: AtomicBool,
 }
 
+// The reactor can cancel the receiver without polling its future again.
+// Own the cleanup before spawning so even an unpolled task retires its routes.
+struct Receiving(Arc<Carrier>);
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        self.0.receiving.store(false, Ordering::Release);
+        self.0.mux.close();
+    }
+}
+
 impl Sessions {
     pub(crate) fn dial(
         &self,
@@ -64,6 +75,7 @@ impl Sessions {
                 let state = Arc::new(DirectState {
                     pace: copy::Pace::new(),
                     counters: flow.traffic.bind(flow.user, flow.node, flow.exit.tag()),
+                    closed: AtomicBool::new(false),
                 });
                 let install = move || {
                     if !carrier.receiving.load(Ordering::Acquire) {
@@ -76,7 +88,7 @@ impl Sessions {
                             reply: direct.reply,
                             state: state.clone(),
                         }),
-                    );
+                    )?;
                     let write = Write::new(address, carrier, route.id);
                     (direct.install)(Box::new(DirectWrite {
                         write,
@@ -95,7 +107,7 @@ impl Sessions {
                 return result.recv().unwrap_or(Err(OpenError::Transport));
             }
         }
-        let (id, read) = carrier.mux.register(address);
+        let (id, read) = carrier.mux.register(address)?;
         let write = Write::new(address, carrier, id);
         drop(session);
         copy::bridge(stream, write, read, flow)
@@ -142,7 +154,7 @@ impl Sessions {
             receiving: AtomicBool::new(true),
         });
         entries.insert(key, Arc::downgrade(&carrier));
-        runtime.spawn(dispatch(incoming, carrier.clone()));
+        runtime.spawn(dispatch(incoming, Receiving(carrier.clone())));
         Ok(carrier)
     }
 }
@@ -172,7 +184,8 @@ fn runtime() -> io::Result<&'static tokio::runtime::Handle> {
         .map_err(|error| io::Error::new(error.kind(), error.to_string()))
 }
 
-async fn dispatch(socket: tokio::net::UdpSocket, carrier: Arc<Carrier>) {
+async fn dispatch(socket: tokio::net::UdpSocket, receiver: Receiving) {
+    let carrier = &receiver.0;
     // Receivers on the same thread share scratch space. Only queued routes
     // need a separate payload buffer.
     thread_local! {
@@ -214,8 +227,6 @@ async fn dispatch(socket: tokio::net::UdpSocket, carrier: Arc<Carrier>) {
         }
         tokio::task::yield_now().await;
     }
-    carrier.receiving.store(false, Ordering::Release);
-    carrier.mux.close();
 }
 
 struct Write {
@@ -240,21 +251,24 @@ impl Write {
     }
 
     fn send(&self, data: &[u8]) -> io::Result<()> {
-        self.carrier.mux.mark_sent(self.id);
+        if !self.carrier.receiving.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let size = self.carrier.socket.send_to(data, self.address)?;
         if size != data.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
+        self.carrier.mux.mark_sent(self.id);
         Ok(())
     }
 }
 
 impl PipeWrite for Write {
-    fn write_pipe(&mut self, data: &[u8]) -> Result<(), OpenError> {
+    fn write_pipe(&mut self, data: &[u8]) -> Result<usize, OpenError> {
         let deadline = std::time::Instant::now() + IO_WAIT;
         loop {
             match self.send(data) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(data.len()),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -263,7 +277,8 @@ impl PipeWrite for Write {
                 {
                     std::thread::sleep(Duration::from_millis(1))
                 }
-                _ => return Err(OpenError::Transport),
+                Err(error) if kerlico_shared::udp_send_refused(&error) => return Err(OpenError::Again),
+                Err(_) => return Err(OpenError::Transport),
             }
         }
     }
@@ -272,6 +287,13 @@ impl PipeWrite for Write {
 struct DirectState {
     pace: copy::Pace,
     counters: TrafficCounters,
+    closed: AtomicBool,
+}
+
+impl DirectState {
+    fn is_live(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && !self.pace.idle()
+    }
 }
 
 struct DirectRead {
@@ -282,13 +304,19 @@ struct DirectRead {
 
 impl DirectSink for DirectRead {
     fn is_live(&self) -> bool {
-        !self.state.pace.idle()
+        self.state.is_live()
     }
 
     fn deliver(&self, source: Option<SocketAddr>, payload: &[u8]) {
-        if (self.reply)(source.unwrap_or(self.address), payload).is_ok() {
-            self.state.counters.add_downlink(payload.len() as u64);
-            self.state.pace.mark();
+        match (self.reply)(source.unwrap_or(self.address), payload) {
+            Ok(()) => {
+                self.state.counters.add_downlink(payload.len() as u64);
+                self.state.pace.mark();
+            }
+            Err(PlaneFault::Again) => {}
+            Err(PlaneFault::Closed | PlaneFault::Transport) => {
+                self.state.closed.store(true, Ordering::Release);
+            }
         }
     }
 }
@@ -310,19 +338,101 @@ impl DatagramUplink for DirectWrite {
                 self.state.counters.add_uplink(payload.len() as u64);
                 Ok(())
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                Err(PlaneFault::Again)
-            }
+            Err(error) if kerlico_shared::udp_send_refused(&error) => Err(PlaneFault::Again),
             Err(_) => Err(PlaneFault::Transport),
         }
     }
 
     fn is_live(&self) -> bool {
-        self.write.carrier.receiving.load(Ordering::Acquire) && !self.state.pace.idle()
+        self.write.carrier.receiving.load(Ordering::Acquire) && self.state.is_live()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::copy::{PipeRead, ReadEvent};
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn cancelling_the_receiver_before_first_poll_retires_existing_routes() -> io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let _entered = runtime.enter();
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let target = socket.local_addr()?;
+        socket.set_nonblocking(true)?;
+        let incoming = tokio::net::UdpSocket::from_std(socket.try_clone()?)?;
+        let carrier = Arc::new(Carrier {
+            session: Weak::new(),
+            socket,
+            family_v6: false,
+            mux: Mux::new(false, Default::default()),
+            receiving: AtomicBool::new(true),
+        });
+        let (id, mut reader) = carrier.mux.register(target).unwrap();
+        let mut writer = Write::new(target, carrier.clone(), id);
+        drop(dispatch(incoming, Receiving(carrier.clone())));
+        assert!(!carrier.receiving.load(Ordering::Acquire));
+        assert!(matches!(reader.read_pipe(&mut [0]), Err(OpenError::Transport)));
+        assert_eq!(writer.write_pipe(b"late"), Err(OpenError::Transport));
+        assert!(carrier.mux.register(target).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refused_packet_keeps_the_last_successful_route_and_counters() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let target = peer.local_addr().unwrap();
+        let carrier = Arc::new(Carrier {
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            family_v6: false,
+            session: Weak::new(),
+            mux: Mux::new(true, Default::default()),
+            receiving: AtomicBool::new(true),
+        });
+        let (id, mut replies) = carrier.mux.register(target).unwrap();
+        let mut queued = Write::new(target, carrier.clone(), id);
+        let too_large = vec![0; 65_508];
+        assert_eq!(queued.write_pipe(&too_large), Err(OpenError::Again));
+        assert_eq!(queued.write_pipe(b""), Ok(0));
+        let up = std::array::from_fn(|_| Arc::new(AtomicU64::new(0)));
+        let state = Arc::new(DirectState {
+            pace: copy::Pace::new(),
+            counters: TrafficCounters::new(up.clone(), Default::default()),
+            closed: AtomicBool::new(false),
+        });
+        let route = carrier.mux.register_direct(target, Box::new(DirectRead {
+            address: target,
+            reply: Box::new(|_, packet| match packet {
+                b"slow" => Err(PlaneFault::Again),
+                b"closed" => Err(PlaneFault::Closed),
+                _ => Ok(()),
+            }),
+            state: state.clone(),
+        })).unwrap();
+        let direct = DirectWrite {
+            write: Write::new(target, carrier.clone(), route.id),
+            _route: route,
+            state,
+        };
+        assert_eq!(direct.send(&too_large), Err(PlaneFault::Again));
+        let other = "127.0.0.1:1".parse().unwrap();
+        carrier.mux.deliver(&other, Some(other), b"reply");
+        let mut buf = [0; 8];
+        assert!(matches!(replies.read_pipe(&mut buf), Ok(ReadEvent::Datagram(5, _))));
+        assert_eq!(&buf[..5], b"reply");
+        assert_eq!(direct.send(b"next"), Ok(()));
+        assert_eq!(peer.recv(&mut buf).unwrap(), 0);
+        assert_eq!(peer.recv(&mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"next");
+        carrier.mux.deliver(&target, Some(target), b"slow");
+        assert!(direct.is_live());
+        carrier.mux.deliver(&target, Some(target), b"closed");
+        assert_eq!(direct.send(b"late"), Err(PlaneFault::Closed));
+        carrier.mux.deliver(&target, Some(target), b"queued");
+        assert!(matches!(replies.read_pipe(&mut buf), Ok(ReadEvent::Datagram(6, _))));
+        assert_eq!(&buf[..6], b"queued");
+        assert!(up.iter().all(|count| count.load(Ordering::Relaxed) == 4));
     }
 }

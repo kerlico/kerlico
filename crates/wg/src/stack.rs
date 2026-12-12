@@ -316,7 +316,7 @@ impl Stack {
                             }
                             UdpRoute::Pipe(flow) => {
                                 let mut flow = flow.lock().expect("UDP flow");
-                                if !flow.dropped && !flow.closed {
+                                if !flow.dropped && !flow.closed && !flow.failed {
                                     entry.seen = now;
                                     flow.receive_udp(body.payload());
                                     return None;
@@ -454,7 +454,7 @@ impl Stack {
             };
             if let UdpRoute::Pipe(flow) = &entry.route {
                 let mut flow = flow.lock().expect("UDP flow");
-                if flow.dropped || flow.closed {
+                if flow.dropped || flow.closed || flow.failed {
                     flow.close();
                     return false;
                 }
@@ -618,6 +618,19 @@ pub(crate) fn smol(ip: IpAddr) -> IpAddress {
     }
 }
 
+pub(crate) fn max_ip_payload(address: IpAddr) -> usize {
+    // IPv4 counts the header in Total Length. IPv6 counts only its payload.
+    if address.is_ipv4() {
+        65_535 - 20
+    } else {
+        65_535
+    }
+}
+
+pub(crate) fn max_udp_payload(address: IpAddr) -> usize {
+    max_ip_payload(address) - 8
+}
+
 pub(crate) fn header(
     src: IpAddr,
     dst: IpAddr,
@@ -625,7 +638,7 @@ pub(crate) fn header(
     length: usize,
 ) -> Option<(Vec<u8>, usize)> {
     let offset = ip_header_len(src);
-    if src.is_ipv4() != dst.is_ipv4() || (src.is_ipv4() && length > 65_515) {
+    if src.is_ipv4() != dst.is_ipv4() || length > max_ip_payload(src) {
         return None;
     }
     let mut packet = vec![0; length + offset];
@@ -751,6 +764,68 @@ impl Drop for Stack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_udp_routes_discard_queued_packets_and_allow_reuse() -> io::Result<()> {
+        let carrier = "127.0.0.1:1194".parse().unwrap();
+        let client = "10.73.11.2:45000".parse().unwrap();
+        let target = "192.0.2.17:8080".parse().unwrap();
+        let mut stack = Stack::with_limits(1280, 1, 1)?;
+        let request = udp_packet(b"first", client, target).unwrap();
+        let old = stack.receive(PeerId::SINGLE, carrier, &request).unwrap();
+        assert_eq!(old.pipe.write(b"reply")?, 5);
+        stack.remove_peer(PeerId::SINGLE);
+        assert!(old.pipe.is_closed());
+        let mut buf = [0; 16];
+        assert_eq!(old.pipe.read(&mut buf).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(old.pipe.write(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+
+        let aborted = stack.receive(PeerId::SINGLE, carrier, &request).unwrap();
+        aborted.pipe.abort();
+        assert!(aborted.pipe.is_closed());
+        let next = udp_packet(b"new", client, target).unwrap();
+        let fresh = stack.receive(PeerId::SINGLE, carrier, &next).unwrap();
+        assert!(!fresh.pipe.is_closed());
+        assert_eq!(fresh.pipe.read(&mut buf)?, 3);
+        assert_eq!(&buf[..3], b"new");
+        assert!(stack.receive(PeerId::SINGLE, carrier, &next).is_none());
+        stack.poll(|_| panic!("duplicate flow"), |_, _| panic!("stale reply"));
+        drop(stack);
+        assert!(fresh.pipe.is_closed());
+        assert_eq!(fresh.pipe.read(&mut buf).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_udp_respects_ipv4_and_ipv6_payload_limits() -> io::Result<()> {
+        let carrier = "127.0.0.1:1194".parse().unwrap();
+        for (client, target, limit) in [
+            ("10.73.11.2:45000", "192.0.2.17:8080", 65_507),
+            ("[fd00::2]:45000", "[2001:db8::17]:8080", 65_527),
+        ] {
+            let client = client.parse::<SocketAddr>().unwrap();
+            let target = target.parse::<SocketAddr>().unwrap();
+            let mut stack = Stack::new(1280)?;
+            let payload = vec![7; limit];
+            let packet = udp_packet(&payload, client, target).unwrap();
+            let mut fragments = Vec::new();
+            fragment_udp(&packet, client.ip(), target.ip(), 1280, 7, |fragment| {
+                fragments.push(fragment);
+            });
+            let handoff = fragments
+                .into_iter()
+                .rev()
+                .find_map(|fragment| stack.receive_owned(PeerId::SINGLE, carrier, fragment))
+                .expect("reassembled datagram");
+            let mut received = vec![0; limit];
+            assert_eq!(handoff.pipe.read(&mut received)?, limit);
+            assert_eq!(received, payload);
+            assert_eq!(handoff.pipe.write(&payload)?, limit);
+            let error = handoff.pipe.write(&vec![0; limit + 1]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        Ok(())
+    }
 
     #[test]
     fn connected_udp_keeps_the_flow_after_the_handoff_is_released() -> io::Result<()> {

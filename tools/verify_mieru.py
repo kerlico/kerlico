@@ -8,6 +8,7 @@
 import argparse
 import concurrent.futures
 import contextlib
+import errno
 import http.client
 import http.server
 import ipaddress
@@ -15,6 +16,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import socketserver
@@ -117,13 +119,17 @@ def decode_address(read):
     return host, struct.unpack("!H", read(2))[0]
 
 
+def _socks_request(conn, host, target_port, command):
+    conn.sendall(b"\x05\x01\x00")
+    require(exact(conn, 2) == b"\x05\x00", "SOCKS 认证方法不符")
+    conn.sendall(b"\x05" + bytes([command]) + b"\x00" + encode_address(host, target_port))
+
+
 def socks_connect(port, host, target_port, command=1):
     conn = socket.create_connection(("127.0.0.1", port), 5)
     conn.settimeout(IO_BUDGET)
     try:
-        conn.sendall(b"\x05\x01\x00")
-        require(exact(conn, 2) == b"\x05\x00", "SOCKS 认证方法不符")
-        conn.sendall(b"\x05" + bytes([command]) + b"\x00" + encode_address(host, target_port))
+        _socks_request(conn, host, target_port, command)
         header = exact(conn, 3)
         require(header == b"\x05\x00\x00", "SOCKS 命令被拒绝")
         bound = decode_address(lambda n: exact(conn, n))
@@ -131,6 +137,38 @@ def socks_connect(port, host, target_port, command=1):
     except BaseException:
         conn.close()
         raise
+
+
+def expect_socks_rejection(port, host, target_port, command=1, *, timeout=IO_BUDGET, early_connect_timeout=None):
+    """必须先完成本地协商。部分协议在上游认证完成前就报告 CONNECT 成功。"""
+    with socket.create_connection(("127.0.0.1", port), 5) as conn:
+        conn.settimeout(timeout)
+        _socks_request(conn, host, target_port, command)
+        try:
+            first = conn.recv(1)
+        except ConnectionResetError:
+            return
+        if not first:
+            return
+        header = first + exact(conn, 2)
+        require(header[0] == 5 and header[2] == 0 and header[1] <= 8, "无效的 SOCKS 命令回复")
+        decode_address(lambda n: exact(conn, n))
+        if header[1] != 0:
+            return
+        require(command == 1 and early_connect_timeout is not None, "SOCKS 接受了应拒绝的命令")
+        conn.settimeout(early_connect_timeout)
+        try:
+            conn.sendall(b"must-not-reach-echo")
+            require(not conn.recv(1), "错误凭证收到了目标回复")
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
+
+def expect_bad_credentials(port, origin, *, timeout=IO_BUDGET, early_connect_timeout=None):
+    before = origin.count
+    expect_socks_rejection(port, *origin.server_address[:2], timeout=timeout,
+                           early_connect_timeout=early_connect_timeout)
+    require(origin.count == before, "错误凭证到达了回显目标")
 
 
 class ThreadedTCP(socketserver.ThreadingTCPServer):
@@ -149,6 +187,8 @@ class SequentialUDP(socketserver.UDPServer):
 
 class EchoTCP(socketserver.BaseRequestHandler):
     def handle(self):
+        # 负凭据探针也要检出已经拨到目标但没有写入正文的连接。
+        self.server.mark()
         self.request.settimeout(IO_BUDGET)
         state = {"fixture": self.server.label, "peer": list(self.client_address),
                  "read_bytes": 0, "write_bytes": 0, "idle_budget": IO_BUDGET,
@@ -159,7 +199,6 @@ class EchoTCP(socketserver.BaseRequestHandler):
                 if not data:
                     return
                 state["read_bytes"] += len(data)
-                self.server.mark()
                 self.request.sendall(data)
                 state["write_bytes"] += len(data)
         except (OSError, TimeoutError):
@@ -275,6 +314,9 @@ class Fixtures:
     def udp_count(self):
         return sum(s.count for s in [self.udp4, self.udp4b, self.udp6, self.udp_domain6])
 
+    def tcp_count(self):
+        return self.tcp4.count + self.tcp6.count
+
     def tcp_events(self, since):
         records = []
         for server in [self.tcp4, self.tcp6]:
@@ -283,20 +325,31 @@ class Fixtures:
         return records
 
 
-def free_ports(count, kind=socket.SOCK_STREAM, host="127.0.0.1"):
+def free_ports(count, kind=None, host="127.0.0.1"):
+    """Reserve distinct ports for both transports unless the caller specifies one."""
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    sockets = []
-    try:
+    kinds = (socket.SOCK_STREAM, socket.SOCK_DGRAM) if kind is None else (kind,)
+    ports = []
+    with contextlib.ExitStack() as held:
         for _ in range(count):
-            sock = socket.socket(family, kind)
-            if family == socket.AF_INET6:
-                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            sock.bind((host, 0))
-            sockets.append(sock)
-        return [s.getsockname()[1] for s in sockets]
-    finally:
-        for sock in sockets:
-            sock.close()
+            for attempt in range(32):
+                port = 0
+                try:
+                    for protocol in kinds:
+                        sock = held.enter_context(socket.socket(family, protocol))
+                        if family == socket.AF_INET6:
+                            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        sock.bind((host, port))
+                        port = sock.getsockname()[1]
+                except OSError as error:
+                    # Keep the TCP candidate bound until selection finishes so
+                    # the kernel cannot immediately return the same busy port.
+                    if not port or error.errno != errno.EADDRINUSE or attempt == 31:
+                        raise
+                    continue
+                ports.append(port)
+                break
+    return ports
 
 
 def write_json(path, value):
@@ -499,6 +552,14 @@ def tcp_check(socks, targets):
     return {"flows": sorted(records, key=lambda row: row["flow"])}
 
 
+def receive_datagram(sock, endpoint):
+    """Check the real UDP peer independently of any source inside a SOCKS header."""
+    packet, sender = sock.recvfrom(65535)
+    if sender[:2] != endpoint[:2]:
+        raise PacketFailure("UDP 回包来源不符", {"expected": list(endpoint), "sender": list(sender)})
+    return packet
+
+
 def unpack_udp(packet):
     require(packet[:3] == b"\x00\x00\x00", "UDP SOCKS 头部不符")
     cursor = 3
@@ -512,6 +573,12 @@ def unpack_udp(packet):
 
     source = decode_address(read)
     return source, packet[cursor:]
+
+
+def udp_source_matches(source, host, port):
+    # 域名既可按原样返回，也可由对端解析到任一已绑定的回环地址。
+    hosts = ("localhost", "127.0.0.1", "::1") if host == "localhost" else (host,)
+    return source[0] in hosts and source[1] == port
 
 
 def udp_check(socks, fixtures, negatives=False, soak_seconds=0):
@@ -543,7 +610,7 @@ def udp_check(socks, fixtures, negatives=False, soak_seconds=0):
             except Exception as error:
                 evidence["error"] = str(error)
                 raise PacketFailure("UDP 收发或解码失败", evidence) from error
-            if sender[1] != bound[1] or source[1] != port or got != payload:
+            if sender != bound or not udp_source_matches(source, host, port) or got != payload:
                 raise PacketFailure("UDP 内容、来源或边界不符", evidence)
         stats = {"udp_packets": index, "udp_seconds": time.monotonic() - started}
         # 连发多个不同包后才读取，不能让字节流适配器仅靠一问一答通过。
@@ -554,13 +621,15 @@ def udp_check(socks, fixtures, negatives=False, soak_seconds=0):
         arrived = []
 
         def arrive():
-            source, got = unpack_udp(udp.recvfrom(65535)[0])
-            arrived.append({"length": len(got), "source": list(source), "prefix": got[:24].hex()})
-            return source, got
+            wire, sender = udp.recvfrom(65535)
+            source, got = unpack_udp(wire)
+            arrived.append({"length": len(got), "source": list(source), "sender": list(sender),
+                            "prefix": got[:24].hex()})
+            return source, got, sender
 
         for index, payload in enumerate(pending):
-            source, got = arrive()
-            if source[1] != port or got != payload:
+            source, got, sender = arrive()
+            if sender != bound or not udp_source_matches(source, host, port) or got != payload:
                 # 先收齐其余的包，证据给出实际到达顺序，区分乱序与丢包。
                 udp.settimeout(1)
                 with contextlib.suppress(socket.timeout, Failure):
@@ -578,7 +647,8 @@ def udp_check(socks, fixtures, negatives=False, soak_seconds=0):
             time.sleep(0.3)
             require(fixtures.udp_count() == before, "非法 UDP 包到达了目标")
             udp.sendto(b"\x00\x00\x00" + encode_address(host, port) + b"still-live", bound)
-            require(unpack_udp(udp.recvfrom(65535)[0])[1] == b"still-live", "非法 UDP 包破坏了关联")
+            source, payload = unpack_udp(receive_datagram(udp, bound))
+            require(udp_source_matches(source, host, port) and payload == b"still-live", "非法 UDP 包破坏了关联")
         # TCP 控制连接 EOF 必须撤销 UDP 转发并关闭对应监听。
         control.close()
         time.sleep(0.25)
@@ -600,6 +670,25 @@ def read_http_response(conn):
     response.begin()
     body = response.read()
     return response.status, body
+
+
+def expect_http_rejection(conn):
+    # A proxy can reject by closing immediately. Once it sends any bytes,
+    # require a complete status line even if the TCP stream is fragmented.
+    response = bytearray()
+    while b"\n" not in response:
+        require(len(response) < 8192, "HTTP 应答状态行超限")
+        try:
+            part = conn.recv(8192 - len(response))
+        except ConnectionResetError:
+            part = b""
+        if not part:
+            require(not response, "HTTP 应答状态行不完整")
+            return
+        response.extend(part)
+    line = response.partition(b"\n")[0]
+    require(re.fullmatch(rb"HTTP/1\.[01] 4[0-9]{2}(?: [^\r\n]*)?\r", line),
+            "非法 HTTP 请求未获得完整的 4xx 状态行")
 
 
 def http_check(http, fixtures, negatives=False):
@@ -648,11 +737,7 @@ def http_check(http, fixtures, negatives=False):
             with socket.create_connection(("127.0.0.1", http), 5) as conn:
                 conn.settimeout(4)
                 conn.sendall(request)
-                try:
-                    data = conn.recv(4096)
-                except ConnectionResetError:
-                    data = b""
-                require(not data or (data.startswith(b"HTTP/") and data.split(b" ", 2)[1].startswith(b"4")), "非法 HTTP 被接受")
+                expect_http_rejection(conn)
         require(sum(server.count for _, server in origins) == before, "非法 HTTP 到达了源站")
 
 
@@ -689,13 +774,18 @@ def official_to_rust(args, folder, row, fixtures, negative=False):
             raise PacketFailure("官方探测失败，请查看 official-probe.log", records[-1] if records else {"error": "无 JSON 证据"})
         require(any(r.get("status") == "pass" and r.get("upstream_sha") == SHA for r in records), "官方探测缺少成功记录")
         if negative:
+            before = fixtures.tcp_count()
             bad = command[:-2] + ["--timeout", "3s", "--password", "wrong-test-password"]
             result = subprocess.run(bad, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=6)
             (folder / "official-negative.log").write_bytes(result.stdout)
             require(result.returncode != 0, "官方客户端的错误凭证被接受")
             records = [json.loads(line) for line in result.stdout.decode().splitlines() if line.startswith("{")]
-            require(any(r.get("status") == "fail" and r.get("stage") in ("tcp-dial", "tcp-bytes") for r in records), "错误凭证未到达认证路径")
+            require(any(r.get("status") == "fail" and r.get("upstream_sha") == SHA and
+                        r.get("stage") in ("tcp-dial", "tcp-bytes") for r in records), "错误凭证未到达认证路径")
         server.ensure_alive()
+    if negative:
+        # A failed concurrent probe can still have opened one or more streams.
+        require(fixtures.tcp_count() == before, "官方客户端的错误凭证到达了回显目标")
     require(not server.forced_kill, "Rust 服务端未按时退出")
     assert_released([(port, kind)], args.node_host)
 
@@ -729,19 +819,11 @@ def rust_to_official(args, folder, row, fixtures, negative=False):
         if negative:
             settings["password"] = "wrong-test-password"
             write_json(path, config)
-            before = fixtures.tcp4.count
             with managed([args.client_bin, "--mieru-proxy", str(path)], folder, "rust-negative") as client:
                 wait_for(client, lambda: ports_ready([socks, http]))
-                denied = False
-                try:
-                    conn, _ = socks_connect(socks, "127.0.0.1", fixtures.tcp4.server_address[1])
-                    with conn:
-                        conn.settimeout(3)
-                        conn.sendall(b"must-not-reach-echo")
-                        denied = not conn.recv(64)
-                except (Failure, OSError):
-                    denied = True
-                require(denied and fixtures.tcp4.count == before, "Rust 客户端错误凭证到达了回显目标")
+                expect_bad_credentials(socks, fixtures.tcp4, early_connect_timeout=3)
+                client.ensure_alive()
+                official.ensure_alive()
     require(not official.forced_kill, "官方服务端未正常停止")
     assert_released([(upstream, kind)], args.node_host)
 

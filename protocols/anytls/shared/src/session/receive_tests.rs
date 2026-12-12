@@ -87,7 +87,7 @@ fn a_new_receive_owner_preserves_the_previous_owners_queued_prefix() {
     f.queued_records();
     {
         let mut slot = f.stream.session.rx.lock().unwrap();
-        let mut direct = Direct::reader(1, 32);
+        let mut direct = Direct::reader(&f.stream.core, 32);
         assert!(pump(&f.stream.session, slot.as_mut().unwrap(), &mut direct).unwrap());
         assert_eq!(direct.count, 0);
     }
@@ -111,7 +111,7 @@ fn a_resumed_plaintext_frame_stays_intact_when_the_socket_is_readable() {
     let mut next = Vec::new();
     frame::push_data(&mut next, 1, b"latest!");
     f.peer.write_all(&next).unwrap();
-    let mut direct = Direct::reader(1, 32);
+    let mut direct = Direct::reader(&f.stream.core, 32);
     assert!(pump(inner, side, &mut direct).unwrap());
     assert_eq!(direct.count, 1);
     assert_eq!(&side.reader.buf[direct.ranges[0].clone()], b"earlier");

@@ -382,7 +382,9 @@ pub struct ClientAssoc {
 impl ClientAssoc {
     /// `uot.LazyConn`: the first packet carries the request, whose destination is that packet's.
     pub fn send_to(&self, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
-        let len = u16::try_from(payload.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "datagram too large"))?;
+        // Reject before consuming the lazy UoT request on either landing path.
+        validate_target(host, port).map_err(|_| io::ErrorKind::WouldBlock)?;
+        let len = u16::try_from(payload.len()).map_err(|_| io::ErrorKind::WouldBlock)?;
         let target = Target::new(host, port);
         let mut packet = Vec::with_capacity(2 * target.encoded_len() + 3 + payload.len());
         let mut state = self.state.lock().expect("assoc");
@@ -393,7 +395,12 @@ impl ClientAssoc {
         target.encode(Family::Uot, &mut packet)?;
         packet.extend_from_slice(&len.to_be_bytes());
         packet.extend_from_slice(payload);
-        self.stream.write(&packet)?;
+        if let Err(error) = self.stream.write(&packet) {
+            // A PSH prefix may already be on the wire. Never append a new UoT
+            // packet to a frame whose boundary is now unknown.
+            self.stream.close();
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, error));
+        }
         state.requested = true;
         Ok(())
     }
@@ -460,7 +467,10 @@ impl Stream for ClientStream {
 }
 
 impl Association for ClientAssoc {
-    fn send_to(&self, _source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+    fn send_to(&self, source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+        kerlico_shared::ignore_udp_refusal(self.try_send_to(source, host, port, payload))
+    }
+    fn try_send_to(&self, _source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
         ClientAssoc::send_to(self, host, port, payload)
     }
 
@@ -670,6 +680,36 @@ mod tests {
         assert!(upstream(&peer, &settings).is_ok());
         settings.insert_text("tfo", "true");
         assert!(upstream(&peer, &settings).is_err());
+    }
+
+    #[test]
+    fn refused_datagrams_preserve_the_lazy_request_and_association() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, source) = listener.accept().unwrap();
+        let link = kerlico_anytls::tls::Established::plaintext(socket);
+        let session = Session::client(link, SchemeCell::new(Scheme::default_scheme()), "", &[0; 32]).unwrap();
+        let assoc = ClientAssoc {
+            stream: session.open_stream().unwrap(),
+            state: Mutex::new(AssocState { requested: false }),
+            rx: Mutex::new(Vec::new()),
+        };
+        let send = |host, port, data: &[u8]| Association::try_send_to(&assoc, source, host, port, data);
+        let oversized = vec![0; 65536];
+        Association::send_to(&assoc, source, "host.invalid", 53, &oversized).unwrap();
+        for refusal in [
+            send("", 53, b"x"),
+            send("host.invalid", 0, b"x"),
+            send("host.invalid", 53, &oversized),
+            assoc.send_to("host.invalid", 53, &oversized),
+        ] {
+            assert_eq!(refusal.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        assert!(!assoc.state.lock().unwrap().requested);
+        send("::1", 53, b"").unwrap();
+        assert!(assoc.state.lock().unwrap().requested);
+        send("127.0.0.1", 53, b"next").unwrap();
+        session.close();
     }
 
     #[test]

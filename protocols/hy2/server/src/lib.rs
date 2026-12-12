@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use kerlico_hy2::masquerade::{HysteriaMasquerade, MasqueradeSocket, MasqueradeTarget};
@@ -22,15 +22,52 @@ const POLL: Duration = Duration::from_millis(200);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_UDP_FLOWS: usize = 1024;
 
-type Users = Arc<RwLock<HashMap<UserEmail, Vec<u8>>>>;
+type Users = Arc<RwLock<HashMap<UserEmail, Account>>>;
+
+struct Account {
+    password: Vec<u8>,
+    // Only the current entry owns this token. Removing and re-adding the
+    // same email and password must not revive an old QUIC connection.
+    generation: Arc<()>,
+}
+
+#[derive(Clone)]
+struct Identity {
+    email: UserEmail,
+    generation: Weak<()>,
+}
+
+impl Identity {
+    fn authenticate(users: &Users, password: &[u8]) -> Option<Self> {
+        users
+            .read()
+            .expect("Hy2 users")
+            .iter()
+            .find(|(_, account)| bool::from(password.ct_eq(&account.password)))
+            .map(|(email, account)| Self {
+                email: email.clone(),
+                generation: Arc::downgrade(&account.generation),
+            })
+    }
+
+    fn is_current(&self) -> bool {
+        self.generation.strong_count() != 0
+    }
+}
+
+struct Pending {
+    generation: Weak<()>,
+    target: Option<Weak<UdpActivity>>,
+    handoff: Handoff,
+}
 
 struct Node {
     endpoint: quinn::Endpoint,
     users: Users,
-    incoming: mpsc::Receiver<Handoff>,
+    incoming: mpsc::Receiver<Pending>,
 }
 
-type Incoming = dispatch::Notifying<mpsc::Sender<Handoff>>;
+type Incoming = dispatch::Notifying<mpsc::Sender<Pending>>;
 
 impl Drop for Node {
     fn drop(&mut self) {
@@ -48,10 +85,18 @@ impl Accept for Node {
             return Err(OpenError::Settings);
         }
         let mut users = self.users.write().expect("Hy2 users");
-        if users.values().any(|other| other == value.as_bytes()) || users.contains_key(email) {
+        if users.values().any(|other| other.password == value.as_bytes())
+            || users.contains_key(email)
+        {
             return Err(OpenError::Settings);
         }
-        users.insert(email.clone(), value.as_bytes().to_vec());
+        users.insert(
+            email.clone(),
+            Account {
+                password: value.as_bytes().to_vec(),
+                generation: Arc::new(()),
+            },
+        );
         Ok(())
     }
 
@@ -65,10 +110,20 @@ impl Accept for Node {
     }
 
     fn accept(&mut self) -> Result<Handoff, OpenError> {
-        self.incoming.try_recv().map_err(|error| match error {
-            mpsc::error::TryRecvError::Empty => OpenError::Again,
-            mpsc::error::TryRecvError::Disconnected => OpenError::Transport,
-        })
+        loop {
+            let pending = self.incoming.try_recv().map_err(|error| match error {
+                mpsc::error::TryRecvError::Empty => OpenError::Again,
+                mpsc::error::TryRecvError::Disconnected => OpenError::Transport,
+            })?;
+            // A removal can race with the producer or with time in this queue.
+            if pending.generation.strong_count() != 0
+                && pending.target.as_ref().is_none_or(|target| {
+                    target.upgrade().is_some_and(|activity| activity.is_recent(Instant::now()))
+                })
+            {
+                return Ok(pending.handoff);
+            }
+        }
     }
 }
 
@@ -197,15 +252,8 @@ pub fn listen(
     let udp_ready = ready.clone();
     let udp_tag = tag.clone();
     let config = Arc::new(quic::Server {
-        authenticate: Arc::new(move |password| {
-            credentials
-                .read()
-                .expect("Hy2 users")
-                .iter()
-                .find(|(_, value)| bool::from(password.ct_eq(value)))
-                .map(|(email, _)| email.clone())
-        }),
-        on_authenticated: Arc::new(move |conn, user: &UserEmail, peer_rate| {
+        authenticate: Arc::new(move |password| Identity::authenticate(&credentials, password)),
+        on_authenticated: Arc::new(move |conn, user: &Identity, peer_rate| {
             let peer_rate = if rate == ReceiveRate::Auto {
                 ReceiveRate::Auto
             } else {
@@ -247,7 +295,7 @@ pub fn listen(
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = attempt.await {
-                        config.serve(conn, tx).await;
+                        config.serve_checked(conn, tx, Identity::is_current).await;
                     }
                 });
             }
@@ -259,7 +307,10 @@ pub fn listen(
     }))
 }
 
-async fn serve_tcp(mut stream: quic::Tcp<UserEmail>, node: NodeTag, ready: Incoming) {
+async fn serve_tcp(mut stream: quic::Tcp<Identity>, node: NodeTag, ready: Incoming) {
+    if !stream.user.is_current() {
+        return;
+    }
     let address =
         match tokio::time::timeout(quic::HANDSHAKE_TIMEOUT, tcp::read_request(&mut stream.recv))
             .await
@@ -277,9 +328,12 @@ async fn serve_tcp(mut stream: quic::Tcp<UserEmail>, node: NodeTag, ready: Incom
     let Ok(dest) = Destination::new(host, port, Transport::Tcp) else {
         return;
     };
+    if !stream.user.is_current() {
+        return;
+    }
     let mut handoff = Handoff::new(
         node,
-        stream.user,
+        stream.user.email,
         dest,
         Box::new(TcpFlow {
             pipe: Some(quic::Duplex::new(stream.recv, stream.send)),
@@ -287,7 +341,12 @@ async fn serve_tcp(mut stream: quic::Tcp<UserEmail>, node: NodeTag, ready: Incom
         }),
     );
     handoff.set_peer(stream.peer);
-    let _ = ready.queued(ready.sender().send(handoff).await);
+    let pending = Pending {
+        generation: stream.user.generation,
+        target: None,
+        handoff,
+    };
+    let _ = ready.queued(ready.sender().send(pending).await);
 }
 
 struct TcpFlow {
@@ -323,8 +382,7 @@ impl InboundStream for TcpFlow {
     }
     fn write_to_user(&self, data: &[u8]) -> Result<usize, PlaneFault> {
         self.pipe.as_ref().ok_or(PlaneFault::Closed)?
-            .write(data, SEND_TIMEOUT)
-            .map(|_| data.len())
+            .write_some(data, SEND_TIMEOUT)
             .map_err(map_io)
     }
 }
@@ -340,18 +398,42 @@ struct UdpReply {
     connection: quinn::Connection,
     session: u32,
     packet: Arc<AtomicU16>,
-    activity: Arc<Mutex<Instant>>,
+    activity: Weak<UdpActivity>,
+}
+
+struct UdpActivity {
+    last: Mutex<Instant>,
+    idle: Duration,
+}
+
+impl UdpActivity {
+    fn is_recent(&self, now: Instant) -> bool {
+        let last = *self.last.lock().expect("Hy2 UDP activity");
+        now.saturating_duration_since(last) < self.idle
+    }
+
+    fn record(&self, now: Instant) {
+        let mut last = self.last.lock().expect("Hy2 UDP activity");
+        // A reply and its request can finish publishing in either order.
+        *last = (*last).max(now);
+    }
 }
 
 impl InboundStream for UdpFlow {
+    fn check_datagram(&self) -> Result<(), PlaneFault> {
+        self.reply.active().map(|_| ())
+    }
+
     fn direct_datagram(&self) -> Option<DirectDatagram> {
         let queue = self.inbound.clone();
         let direct = self.direct.clone();
         let reply = self.reply.clone();
+        let target = self.reply.clone();
         Some(DirectDatagram {
             install: Box::new(move |uplink| {
                 let mut direct = direct.lock().expect("Hy2 UDP route");
                 let mut queue = queue.lock().expect("Hy2 UDP receive");
+                target.active()?;
                 if queue.is_closed() {
                     return Err(PlaneFault::Closed);
                 }
@@ -379,6 +461,7 @@ impl InboundStream for UdpFlow {
                 .ok_or(io::Error::from(io::ErrorKind::BrokenPipe))
         })
         .map_err(map_io)?;
+        self.check_datagram()?;
         let out = data.get_mut(..packet.len()).ok_or(PlaneFault::Transport)?;
         out.copy_from_slice(&packet);
         Ok(out.len())
@@ -392,18 +475,29 @@ impl InboundStream for UdpFlow {
 }
 
 impl UdpReply {
+    fn active(&self) -> Result<Arc<UdpActivity>, PlaneFault> {
+        self.activity
+            .upgrade()
+            .filter(|activity| activity.is_recent(Instant::now()))
+            .ok_or(PlaneFault::Closed)
+    }
+
     fn send(&self, source: &str, data: &[u8]) -> Result<usize, PlaneFault> {
-        *self.activity.lock().expect("Hy2 UDP activity") = Instant::now();
-        quic::send_datagram(&self.connection, self.session, &self.packet, source, data)
-            .map(|_| data.len())
-            .map_err(map_io)
+        let activity = self.active()?;
+        if !quic::try_send_datagram(&self.connection, self.session, &self.packet, source, data)
+            .map_err(map_io)?
+        {
+            return Err(PlaneFault::Again);
+        }
+        activity.record(Instant::now());
+        Ok(data.len())
     }
 }
 
 struct UdpPipe {
     sender: mpsc::Sender<Vec<u8>>,
     direct: Arc<Mutex<Option<Box<dyn DatagramUplink>>>>,
-    activity: Arc<Mutex<Instant>>,
+    activity: Arc<UdpActivity>,
 }
 
 impl UdpPipe {
@@ -415,22 +509,28 @@ impl UdpPipe {
     }
 
     fn send<'a>(&self, payload: Cow<'a, [u8]>, now: Instant) -> Result<(), Cow<'a, [u8]>> {
+        // The timer can run several seconds after the actual idle deadline.
+        // A packet arriving in that gap needs a fresh target and account check.
+        if !self.activity.is_recent(now) {
+            return Err(payload);
+        }
         let direct = self.direct.lock().expect("Hy2 UDP route");
         match direct.as_deref() {
             Some(uplink) => match uplink.send(&payload) {
-                Ok(()) | Err(PlaneFault::Again) => {}
+                Ok(()) => {}
+                Err(PlaneFault::Again) => return Ok(()),
                 Err(_) => return Err(payload),
             },
             None => {
                 // Skip copying a packet when the setup or fallback queue is full.
                 match self.sender.try_reserve() {
                     Ok(permit) => permit.send(payload.into_owned()),
-                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
                     Err(mpsc::error::TrySendError::Closed(_)) => return Err(payload),
                 }
             }
         }
-        *self.activity.lock().expect("Hy2 UDP activity") = now;
+        self.activity.record(now);
         Ok(())
     }
 }
@@ -455,7 +555,7 @@ impl UdpSession {
 
 async fn serve_udp(
     connection: quinn::Connection,
-    user: UserEmail,
+    user: Identity,
     tag: NodeTag,
     ready: Incoming,
     idle: Duration,
@@ -468,7 +568,7 @@ async fn serve_udp(
         tokio::select! {
             _ = tick.tick() => sessions.retain(|_, session| {
                 let before = session.targets.len();
-                session.targets.retain(|_, flow| flow.is_live() && flow.activity.lock().expect("Hy2 UDP activity").elapsed() < idle);
+                session.targets.retain(|_, flow| flow.is_live() && flow.activity.is_recent(Instant::now()));
                 flow_count -= before - session.targets.len();
                 !session.targets.is_empty()
             }),
@@ -489,27 +589,34 @@ async fn serve_udp(
                         Err(payload) => payload,
                     };
                 }
-                if flow_count >= MAX_UDP_FLOWS && existing.is_none() { continue; }
+                // An already handed-off target keeps its flow. Opening a new
+                // target or replacing a closed one requires a current account.
+                if !user.is_current() || (flow_count >= MAX_UDP_FLOWS && existing.is_none()) { continue; }
                 let (host, port) = split_address(&address).expect("parsed Hy2 destination");
                 let Ok(destination) = Destination::new(host, port, Transport::Udp) else { continue; };
                 let (sender, inbound) = mpsc::channel(64);
                 let _ = sender.try_send(payload.into_owned());
-                let activity = Arc::new(Mutex::new(now));
+                let activity = Arc::new(UdpActivity { last: Mutex::new(now), idle });
                 let direct = Arc::new(Mutex::new(None));
                 let address = address.into_owned();
                 let group = sessions.entry(session).or_insert_with(UdpSession::new);
-                let mut handoff = Handoff::new(tag.clone(), user.clone(), destination, Box::new(UdpFlow {
+                let mut handoff = Handoff::new(tag.clone(), user.email.clone(), destination, Box::new(UdpFlow {
                     inbound: Arc::new(Mutex::new(inbound)),
                     direct: direct.clone(),
                     address: address.clone(),
                     reply: Arc::new(UdpReply {
                         connection: connection.clone(), session,
-                        packet: group.packet.clone(), activity: activity.clone(),
+                        packet: group.packet.clone(), activity: Arc::downgrade(&activity),
                     }),
                 }));
                 handoff.set_peer(connection.remote_address());
                 handoff.set_datagram_session(group.group.clone());
-                if ready.queued(ready.sender().try_send(handoff)).is_ok() {
+                let pending = Pending {
+                    generation: user.generation.clone(),
+                    target: Some(Arc::downgrade(&activity)),
+                    handoff,
+                };
+                if ready.queued(ready.sender().try_send(pending)).is_ok() {
                     if group.targets.insert(address, UdpPipe { sender, direct, activity }).is_none() {
                         flow_count += 1;
                     }
@@ -528,5 +635,126 @@ fn map_io(error: io::Error) -> PlaneFault {
         | io::ErrorKind::BrokenPipe
         | io::ErrorKind::ConnectionReset => PlaneFault::Closed,
         _ => PlaneFault::Transport,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stream;
+
+    impl InboundStream for Stream {
+        fn read_from_user(&self, _: &mut [u8]) -> Result<usize, PlaneFault> {
+            Err(PlaneFault::Again)
+        }
+
+        fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn full_udp_queue_drops_only_one_packet_without_extending_the_deadline() {
+        let start = Instant::now();
+        let idle = Duration::from_secs(10);
+        let (sender, mut inbound) = mpsc::channel(1);
+        let flow = UdpPipe {
+            sender,
+            direct: Arc::new(Mutex::new(None)),
+            activity: Arc::new(UdpActivity { last: Mutex::new(start), idle }),
+        };
+        flow.send(Cow::Borrowed(b"first"), start).unwrap();
+        flow.send(Cow::Borrowed(b"full"), start + Duration::from_secs(9)).unwrap();
+        assert_eq!(inbound.try_recv().unwrap(), b"first");
+        // Even if the cleanup tick has not run, the caller must authenticate
+        // again before opening a new target. No late packet reaches this queue.
+        let late = flow.send(Cow::Borrowed(b"late"), start + idle).unwrap_err();
+        assert_eq!(late.as_ref(), b"late");
+        assert!(inbound.try_recv().is_err());
+    }
+
+    #[test]
+    fn refused_direct_udp_does_not_renew_or_remove_the_route() {
+        struct Direct(AtomicBool);
+
+        impl DatagramUplink for Direct {
+            fn send(&self, _: &[u8]) -> Result<(), PlaneFault> {
+                if self.0.swap(false, Ordering::Relaxed) {
+                    Err(PlaneFault::Again)
+                } else {
+                    Ok(())
+                }
+            }
+            fn is_live(&self) -> bool { true }
+        }
+
+        let start = Instant::now();
+        let idle = Duration::from_secs(10);
+        let flow = UdpPipe {
+            sender: mpsc::channel(1).0,
+            direct: Arc::new(Mutex::new(Some(Box::new(Direct(AtomicBool::new(true)))))),
+            activity: Arc::new(UdpActivity { last: Mutex::new(start), idle }),
+        };
+        flow.send(Cow::Borrowed(b"blocked"), start + Duration::from_secs(1)).unwrap();
+        assert!(!flow.activity.is_recent(start + idle));
+        assert!(flow.is_live());
+        flow.send(Cow::Borrowed(b""), start + Duration::from_secs(2)).unwrap();
+        assert!(flow.activity.is_recent(start + idle));
+        flow.activity.record(start + Duration::from_secs(1));
+        assert!(flow.activity.is_recent(start + idle + Duration::from_secs(1)));
+        assert!(flow.send(Cow::Borrowed(b"late"), start + idle + Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn removing_and_readding_an_account_does_not_revive_queued_tcp_or_udp() {
+        let (send, incoming) = mpsc::channel(8);
+        let socket = quic::listen_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut node = Node {
+            endpoint: quic::endpoint(socket, quinn::EndpointConfig::default(), None, None).unwrap(),
+            users: Users::default(),
+            incoming,
+        };
+        let email = UserEmail::parse("alice").unwrap();
+        let mut settings = Settings::default();
+        settings.insert_text("password", "example");
+        let enqueue = |user: &Identity, transport, port, target| {
+            let handoff = Handoff::new(
+                NodeTag::parse("hy2").unwrap(),
+                user.email.clone(),
+                Destination::new("target.test", port, transport).unwrap(),
+                Box::new(Stream),
+            );
+            assert!(send.try_send(Pending {
+                generation: user.generation.clone(),
+                target,
+                handoff,
+            }).is_ok());
+        };
+
+        node.add_user(&email, &settings).unwrap();
+        let old = Identity::authenticate(&node.users, b"example").unwrap();
+        enqueue(&old, Transport::Tcp, 80, None);
+        let accepted = node.accept().unwrap();
+        enqueue(&old, Transport::Tcp, 81, None);
+        enqueue(&old, Transport::Udp, 53, None);
+        node.remove_user(&email).unwrap();
+        assert!(!old.is_current());
+        assert!(Identity::authenticate(&node.users, b"example").is_none());
+        node.add_user(&email, &settings).unwrap();
+        let new = Identity::authenticate(&node.users, b"example").unwrap();
+        assert!(new.is_current());
+        assert!(!old.is_current());
+        let expired = Arc::new(UdpActivity { last: Mutex::new(Instant::now()), idle: Duration::ZERO });
+        let active = Arc::new(UdpActivity {
+            last: Mutex::new(Instant::now()),
+            idle: Duration::from_secs(60),
+        });
+        enqueue(&new, Transport::Udp, 54, Some(Weak::new()));
+        enqueue(&new, Transport::Udp, 55, Some(Arc::downgrade(&expired)));
+        enqueue(&new, Transport::Udp, 5353, Some(Arc::downgrade(&active)));
+        assert_eq!(node.accept().unwrap().destination().port(), 5353);
+        assert!(matches!(node.accept(), Err(OpenError::Again)));
+        assert_eq!(accepted.stream().write_to_user(b"still open"), Ok(10));
     }
 }

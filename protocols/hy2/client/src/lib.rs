@@ -314,8 +314,8 @@ fn open_datagram(
     Ok(socket)
 }
 
-impl Upstream for Client {
-    fn open_stream(&self, host: &str, port: u16) -> io::Result<Box<dyn Stream>> {
+impl Client {
+    fn open_tcp(&self, host: &str, port: u16) -> io::Result<Box<TcpFlow>> {
         let frame = tcp::request(&format_address(host, port)?)?;
         let connection = self.connection()?;
         let (send, recv) = quic::block(quic::HANDSHAKE_TIMEOUT, async {
@@ -331,6 +331,12 @@ impl Upstream for Client {
             pipe: quic::Duplex::new(recv, send),
             _connection: connection,
         }))
+    }
+}
+
+impl Upstream for Client {
+    fn open_stream(&self, host: &str, port: u16) -> io::Result<Box<dyn Stream>> {
+        Ok(self.open_tcp(host, port)?)
     }
 
     fn associate(&self) -> io::Result<Box<dyn Association>> {
@@ -403,7 +409,10 @@ struct UdpFlow {
 }
 
 impl Association for UdpFlow {
-    fn send_to(
+    fn send_to(&self, source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+        kerlico_shared::ignore_udp_refusal(self.try_send_to(source, host, port, payload))
+    }
+    fn try_send_to(
         &self,
         _source: SocketAddr,
         host: &str,
@@ -413,9 +422,7 @@ impl Association for UdpFlow {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let Ok(address) = format_address(host, port) else {
-            return Ok(());
-        };
+        let address = format_address(host, port).map_err(|_| io::ErrorKind::WouldBlock)?;
         quic::send_datagram(
             &self.connection.quic,
             self.id,
@@ -522,7 +529,7 @@ pub fn land(
     let flow = match destination.transport() {
         Transport::Tcp => LandFlow::Tcp(
             client
-                .open_stream(destination.host(), destination.port())
+                .open_tcp(destination.host(), destination.port())
                 .map_err(|_| OpenError::Transport)?,
         ),
         Transport::Udp => LandFlow::Udp(
@@ -541,7 +548,7 @@ struct Land {
     _client: Arc<Client>,
 }
 enum LandFlow {
-    Tcp(Box<dyn Stream>),
+    Tcp(Box<TcpFlow>),
     Udp(Box<dyn Association>, Destination),
 }
 
@@ -565,15 +572,16 @@ impl InboundStream for Land {
     }
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
         match &self.flow {
-            LandFlow::Tcp(stream) => stream.write_all(buf),
-            LandFlow::Udp(udp, dest) => udp.send_to(
-                SocketAddr::from(([0, 0, 0, 0], 0)),
-                dest.host(),
-                dest.port(),
-                buf,
-            ),
+            LandFlow::Tcp(stream) => stream.pipe.write_some(buf, SEND_TIMEOUT),
+            LandFlow::Udp(udp, dest) => udp
+                .try_send_to(
+                    SocketAddr::from(([0, 0, 0, 0], 0)),
+                    dest.host(),
+                    dest.port(),
+                    buf,
+                )
+                .map(|_| buf.len()),
         }
-        .map(|_| buf.len())
         .map_err(map_io)
     }
 }

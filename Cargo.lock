@@ -1996,6 +1996,7 @@ dependencies = [
  "kerlico-openvpn",
  "kerlico-outbound",
  "kerlico-shared",
+ "rcgen",
  "tun-rs",
 ]
 
@@ -2009,6 +2010,7 @@ dependencies = [
  "kerlico-shared",
  "kerlico-wg",
  "libc",
+ "rcgen",
  "rustls",
  "socket2 0.6.5",
 ]

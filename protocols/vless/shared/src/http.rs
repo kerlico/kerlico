@@ -1691,6 +1691,11 @@ impl<R, W: Write> SharedConnection<R, W> {
     /// Writes the queue to the wire. `wait` returns once everything queued by now has left;
     /// without it the call only makes sure the queue is being written.
     fn flush(&self, wait: bool) -> io::Result<()> {
+        self.flush_for(wait, None)
+    }
+
+    fn flush_for(&self, wait: bool, timeout: Option<Duration>) -> io::Result<()> {
+        let deadline = timeout.map(|wait| Instant::now() + wait);
         let mut state = self.state.lock().expect("HTTP/2 state");
         let until = wait.then(|| state.queued_end());
         if !state.threaded {
@@ -1705,8 +1710,15 @@ impl<R, W: Write> SharedConnection<R, W> {
         };
         while state.flushed < until {
             state.check_connection()?;
+            let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            if remaining == Some(Duration::ZERO) {
+                return Err(io::Error::new(ErrorKind::TimedOut, "HTTP/2 request flush"));
+            }
             state.flush_waiters += 1;
-            state = self.written.wait(state).expect("HTTP/2 state");
+            state = match remaining {
+                Some(wait) => self.written.wait_timeout(state, wait).expect("HTTP/2 state").0,
+                None => self.written.wait(state).expect("HTTP/2 state"),
+            };
             state.flush_waiters -= 1;
         }
         Ok(())
@@ -2333,8 +2345,22 @@ impl<W: Write + Send + 'static> H2Conn<W> {
 
     /// Like `request`, but a peer at its concurrent-stream limit gives `None` at once instead of a wait.
     pub fn try_request(&self, request: &H2Request<'_>, end: bool, wait: bool) -> io::Result<Option<H2Stream<W>>> {
+        let stream = self.try_request_inner(request, end, None)?;
+        if let Some(stream) = &stream {
+            if wait { stream.wait_response()?; }
+        }
+        Ok(stream)
+    }
+
+    /// Open without waiting for response headers. The caller can register the
+    /// stream for cancellation before it waits for the peer's response.
+    pub fn try_request_for(&self, request: &H2Request<'_>, end: bool, timeout: Duration) -> io::Result<Option<H2Stream<W>>> {
+        self.try_request_inner(request, end, Some(timeout))
+    }
+
+    fn try_request_inner(&self, request: &H2Request<'_>, end: bool, timeout: Option<Duration>) -> io::Result<Option<H2Stream<W>>> {
         let headers = request.header_list();
-        let opened = self.shared.drive(Waiter::Connection, |state| {
+        let opened = self.shared.drive_for(Waiter::Connection, timeout, |state| {
             state.check_goaway()?;
             if !state.settings_received {
                 return Ok(None);
@@ -2349,10 +2375,7 @@ impl<W: Write + Send + 'static> H2Conn<W> {
             shared: Arc::clone(&self.shared),
             grpc: false,
         };
-        self.shared.flush(true)?;
-        if wait {
-            self.shared.drive(Waiter::Reader(id), |state| state.status(id))?;
-        }
+        self.shared.flush_for(true, timeout)?;
         Ok(Some(stream))
     }
 
@@ -2398,15 +2421,28 @@ impl<W: Write + Send + 'static> H2Stream<W> {
         self.grpc = true;
     }
 
-    pub(crate) fn cancel(&self) {
+    /// Interrupt only this stream's waiters. Other streams keep their windows
+    /// and the connection continues to process control frames.
+    pub fn cancel(&self) {
         let mut state = self.shared.state.lock().expect("HTTP/2 state");
+        if state.streams.get(&self.id).is_none_or(|slot| slot.reset.is_some() || (slot.sent_end && slot.received_end)) {
+            return;
+        }
         state.reset(self.id, CANCEL, true);
         self.shared.notify(state, &mut Vec::new());
         let _ = self.shared.flush(false);
     }
 
-    pub(crate) fn read_for(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    pub fn read_for(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         self.shared.read(self.id, buf, Some(timeout))
+    }
+
+    pub fn wait_response(&self) -> io::Result<()> {
+        self.shared.drive(Waiter::Reader(self.id), |state| state.status(self.id))
+    }
+
+    pub fn wait_response_for(&self, timeout: Duration) -> io::Result<()> {
+        self.shared.drive_for(Waiter::Reader(self.id), Some(timeout), |state| state.status(self.id))
     }
 
     /// Writes `head` and then `body` as one run of bytes; returns how many of them were taken.
@@ -2461,16 +2497,24 @@ impl<W: Write + Send + 'static> H2Stream<W> {
         self.shared.write(self.id, buf, false, None)
     }
 
-    pub fn finish(&self, mut buf: &[u8]) -> io::Result<()> {
+    pub fn finish(&self, buf: &[u8]) -> io::Result<()> {
+        self.finish_inner(buf, None)
+    }
+
+    pub fn finish_for(&self, buf: &[u8], timeout: Duration) -> io::Result<()> {
+        self.finish_inner(buf, Some(timeout))
+    }
+
+    fn finish_inner(&self, mut buf: &[u8], timeout: Option<Duration>) -> io::Result<()> {
         loop {
-            let len = self.shared.write(self.id, buf, true, None)?;
+            let len = self.shared.write(self.id, buf, true, timeout)?;
             if len == buf.len() {
                 break;
             }
             buf = &buf[len..];
         }
-        self.shared.flush(true)?;
-        self.shared.drive(Waiter::Reader(self.id), |state| {
+        self.shared.flush_for(true, timeout)?;
+        self.shared.drive_for(Waiter::Reader(self.id), timeout, |state| {
             if state.server { state.check_connection()?; Ok(Some(())) }
             else { state.status(self.id) }
         })

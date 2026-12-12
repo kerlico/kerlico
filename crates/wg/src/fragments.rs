@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use smoltcp::wire::IpProtocol;
 
+use crate::stack::max_ip_payload;
 use crate::PeerId;
 
 const MAX_PENDING: usize = 128;
 const MAX_PARTS: usize = 128;
-const MAX_BYTES: usize = 65_535 - 20;
 const EXPIRES: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
@@ -54,7 +54,7 @@ impl Reassembly {
             id: frame.id,
         };
         let end = frame.offset.checked_add(data.len())?;
-        if data.is_empty() || end > MAX_BYTES || (frame.more && data.len() % 8 != 0) {
+        if data.is_empty() || end > max_ip_payload(src) || (frame.more && data.len() % 8 != 0) {
             self.0.remove(&key);
             return None;
         }

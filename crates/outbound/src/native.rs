@@ -9,6 +9,7 @@ use kerlico_shared::{Association, ConnectBound, InboundStream, NodeTag, OpenErro
 
 use crate::association_session::AssociationSessions;
 use crate::copy::{self, PipeRead, PipeWrite, ReadEvent};
+use kerlico_shared::udp_send_refused;
 use crate::{DialTarget, Exit};
 
 /// Whether this host has a usable default route for each family.
@@ -66,6 +67,8 @@ pub trait PacketDevice: Send + Sync {
 pub trait BytePipe: Send + Sync {
     fn read_pipe(&self, buf: &mut [u8]) -> Result<usize, OpenError>;
     fn write_pipe(&self, buf: &[u8]) -> Result<usize, OpenError>;
+    /// Queue FIN after all accepted TCP bytes. False means no half-close support.
+    fn finish_write(&self) -> Result<bool, OpenError> { Ok(false) }
     fn local_addr(&self) -> Option<SocketAddr> { None }
 }
 
@@ -138,7 +141,9 @@ pub fn dial_native(
             if let Some(inbound) = stream.take_async_tcp().map_err(|_| OpenError::Transport)? {
                 return crate::async_copy::dispatch(tcp, inbound, traffic.bind(user, node, exit.tag()), detached);
             }
-            tcp.set_read_timeout(Some(Duration::from_millis(200)))
+            let poll = Some(Duration::from_millis(200));
+            tcp.set_read_timeout(poll)
+                .and_then(|()| tcp.set_write_timeout(poll))
                 .map_err(|_| OpenError::Transport)?;
             let read = tcp.try_clone().map_err(|_| OpenError::Transport)?;
             copy::bridge(
@@ -175,9 +180,10 @@ pub fn dial_native(
                 };
                 return stream.attach_datagrams(Box::new(relay)).map_err(|_| OpenError::Transport);
             }
-            socket
-                .set_read_timeout(Some(Duration::from_millis(200)))
-                .ok();
+            let poll = Some(crate::datagram_mux::IO_WAIT);
+            socket.set_read_timeout(poll)
+                .and_then(|()| socket.set_write_timeout(poll))
+                .map_err(|_| OpenError::Transport)?;
             let read = socket.try_clone().map_err(|_| OpenError::Transport)?;
             copy::bridge(
                 stream.as_ref(),
@@ -236,7 +242,6 @@ fn split_pipe(pipe: Box<dyn BytePipe + Send>, transport: Transport) -> (WarpRead
         },
         WarpWrite {
             pipe: shared,
-            transport,
         },
     )
 }
@@ -256,26 +261,30 @@ pub fn exchange_warp(
     request: &[u8],
 ) -> Result<Vec<u8>, OpenError> {
     let device = slot.get()?;
-    let mut pipe = if tcp {
+    let pipe = if tcp {
         device.connect_tcp(peer)?
     } else {
         device.connect_udp(peer)?
     };
+    let pipe = pipe.as_ref();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
     if tcp {
-        let len = (request.len() as u16).to_be_bytes();
-        write_pipe(&mut pipe, &len)?;
-    }
-    write_pipe(&mut pipe, request)?;
-    if tcp {
+        let len = u16::try_from(request.len()).map_err(|_| OpenError::Settings)?;
+        write_pipe(pipe, &len.to_be_bytes(), deadline)?;
+        write_pipe(pipe, request, deadline)?;
         let mut len_buf = [0u8; 2];
-        read_exact_pipe(&mut pipe, &mut len_buf)?;
+        read_exact_pipe(pipe, &mut len_buf, deadline)?;
         let n = u16::from_be_bytes(len_buf) as usize;
         let mut body = vec![0u8; n];
-        read_exact_pipe(&mut pipe, &mut body)?;
+        read_exact_pipe(pipe, &mut body, deadline)?;
         Ok(body)
     } else {
-        let mut buf = vec![0u8; 2048];
-        let n = read_once_pipe(&mut pipe, &mut buf)?;
+        if retry_pipe(deadline, || pipe.write_pipe(request))? != request.len() {
+            return Err(OpenError::Transport);
+        }
+        let mut buf = vec![0u8; u16::MAX as usize];
+        let n = retry_pipe(deadline, || pipe.read_pipe(&mut buf))?;
+        if n > buf.len() { return Err(OpenError::Transport); }
         buf.truncate(n);
         Ok(buf)
     }
@@ -289,18 +298,25 @@ fn exchange_udp(peer: SocketAddr, request: &[u8]) -> Result<Vec<u8>, OpenError> 
     })
     .map_err(|_| OpenError::Transport)?;
     socket.connect(peer).map_err(|_| OpenError::Transport)?;
-    socket.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    socket.send(request).map_err(|_| OpenError::Transport)?;
-    let mut buf = [0u8; 2048];
+    let timeout = Some(Duration::from_secs(3));
+    socket.set_read_timeout(timeout).map_err(|_| OpenError::Transport)?;
+    socket.set_write_timeout(timeout).map_err(|_| OpenError::Transport)?;
+    if socket.send(request).map_err(|_| OpenError::Transport)? != request.len() {
+        return Err(OpenError::Transport);
+    }
+    let mut buf = vec![0u8; u16::MAX as usize];
     let n = socket.recv(&mut buf).map_err(|_| OpenError::Transport)?;
-    Ok(buf[..n].to_vec())
+    buf.truncate(n);
+    Ok(buf)
 }
 
 fn exchange_tcp(peer: SocketAddr, request: &[u8]) -> Result<Vec<u8>, OpenError> {
     let mut tcp = TcpStream::connect_timeout(&peer, Duration::from_secs(3))
         .map_err(|_| OpenError::Transport)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    let len = (request.len() as u16).to_be_bytes();
+    let timeout = Some(Duration::from_secs(3));
+    tcp.set_read_timeout(timeout).map_err(|_| OpenError::Transport)?;
+    tcp.set_write_timeout(timeout).map_err(|_| OpenError::Transport)?;
+    let len = u16::try_from(request.len()).map_err(|_| OpenError::Settings)?.to_be_bytes();
     tcp.write_all(&len).map_err(|_| OpenError::Transport)?;
     tcp.write_all(request).map_err(|_| OpenError::Transport)?;
     let mut len_buf = [0u8; 2];
@@ -313,26 +329,20 @@ fn exchange_tcp(peer: SocketAddr, request: &[u8]) -> Result<Vec<u8>, OpenError> 
     Ok(body)
 }
 
-fn write_pipe(pipe: &mut Box<dyn BytePipe + Send>, mut bytes: &[u8]) -> Result<(), OpenError> {
-    let start = std::time::Instant::now();
+fn write_pipe(pipe: &dyn BytePipe, mut bytes: &[u8], deadline: std::time::Instant) -> Result<(), OpenError> {
     while !bytes.is_empty() {
-        match pipe.write_pipe(bytes) {
-            Ok(0) => return Err(OpenError::Transport),
-            Ok(n) => bytes = &bytes[n..],
-            Err(OpenError::Again) if start.elapsed() < Duration::from_secs(3) => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(_) => return Err(OpenError::Transport),
-        }
+        let n = retry_pipe(deadline, || pipe.write_pipe(bytes))?;
+        if n == 0 || n > bytes.len() { return Err(OpenError::Transport); }
+        bytes = &bytes[n..];
     }
     Ok(())
 }
 
-fn read_exact_pipe(pipe: &mut Box<dyn BytePipe + Send>, buf: &mut [u8]) -> Result<(), OpenError> {
+fn read_exact_pipe(pipe: &dyn BytePipe, buf: &mut [u8], deadline: std::time::Instant) -> Result<(), OpenError> {
     let mut filled = 0;
     while filled < buf.len() {
-        let n = read_once_pipe(pipe, &mut buf[filled..])?;
-        if n == 0 {
+        let n = retry_pipe(deadline, || pipe.read_pipe(&mut buf[filled..]))?;
+        if n == 0 || n > buf.len() - filled {
             return Err(OpenError::Transport);
         }
         filled += n;
@@ -340,17 +350,20 @@ fn read_exact_pipe(pipe: &mut Box<dyn BytePipe + Send>, buf: &mut [u8]) -> Resul
     Ok(())
 }
 
-fn read_once_pipe(pipe: &mut Box<dyn BytePipe + Send>, buf: &mut [u8]) -> Result<usize, OpenError> {
-    let start = std::time::Instant::now();
-    loop {
-        match pipe.read_pipe(buf) {
+fn retry_pipe(
+    deadline: std::time::Instant,
+    mut attempt: impl FnMut() -> Result<usize, OpenError>,
+) -> Result<usize, OpenError> {
+    while std::time::Instant::now() < deadline {
+        match attempt() {
             Ok(n) => return Ok(n),
-            Err(OpenError::Again) if start.elapsed() < Duration::from_secs(3) => {
+            Err(OpenError::Again) => {
                 std::thread::sleep(Duration::from_millis(2));
             }
             Err(_) => return Err(OpenError::Transport),
         }
     }
+    Err(OpenError::Transport)
 }
 
 fn pick(target: &DialTarget, exit: Exit) -> Result<SocketAddr, OpenError> {
@@ -391,12 +404,11 @@ impl PipeWrite for TcpWrite {
     #[cfg(target_os = "linux")]
     fn native_tcp(&self) -> Option<&TcpStream> { Some(&self.0) }
 
-    fn write_pipe(&mut self, buf: &[u8]) -> Result<(), OpenError> {
-        self.0.write_all(buf).map_err(|_| OpenError::Transport)
+    fn write_pipe(&mut self, buf: &[u8]) -> Result<usize, OpenError> {
+        self.write_pipe_vectored(&[std::io::IoSlice::new(buf)])
     }
-    fn write_pipe_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> Result<(), OpenError> {
-        if bufs.len() == 1 { return self.write_pipe(&bufs[0]); }
-        write_all_vectored(&mut self.0, bufs).map_err(|_| OpenError::Transport)
+    fn write_pipe_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> Result<usize, OpenError> {
+        write_tcp_once(&mut self.0, bufs)
     }
     fn finish(&mut self) -> Result<(), OpenError> {
         self.0
@@ -405,35 +417,16 @@ impl PipeWrite for TcpWrite {
     }
 }
 
-fn write_all_vectored(writer: &mut impl Write, mut parts: &[std::io::IoSlice<'_>]) -> std::io::Result<()> {
-    // A fixed stack batch also bounds callers larger than the OS IOV limit.
-    let mut offset = 0;
-    while !parts.is_empty() {
-        let mut slices = [std::io::IoSlice::new(&[]); 64];
-        let count = parts.len().min(slices.len());
-        slices[0] = std::io::IoSlice::new(&parts[0][offset..]);
-        for (out, bytes) in slices[1..count].iter_mut().zip(&parts[1..count]) {
-            *out = std::io::IoSlice::new(bytes);
-        }
-        let mut written = match writer.write_vectored(&slices[..count]) {
-            Ok(0) if slices[..count].iter().all(|part| part.is_empty()) => {
-                parts = &parts[count..];
-                offset = 0;
-                continue;
-            }
-            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(n) => n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        while !parts.is_empty() && written >= parts[0].len() - offset {
-            written -= parts[0].len() - offset;
-            parts = &parts[1..];
-            offset = 0;
-        }
-        offset += written;
-    }
-    Ok(())
+fn write_tcp_once(writer: &mut impl Write, parts: &[std::io::IoSlice<'_>]) -> Result<usize, OpenError> {
+    use std::io::ErrorKind;
+    let result = match parts {
+        [buf] => writer.write(buf),
+        _ => writer.write_vectored(parts),
+    };
+    result.map_err(|error| match error.kind() {
+        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => OpenError::Again,
+        _ => OpenError::Transport,
+    })
 }
 
 #[cfg(test)]
@@ -442,14 +435,20 @@ mod vectored_tests {
     use std::io::{self, IoSlice};
 
     #[test]
-    fn partial_writes_and_interrupts_preserve_every_region() {
+    fn partial_writes_interrupts_and_timeouts_preserve_every_region() {
         struct Sink { bytes: Vec<u8>, calls: usize }
         impl Write for Sink {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> { panic!("expected vector write") }
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.write_vectored(&[IoSlice::new(buf)]) }
             fn flush(&mut self) -> io::Result<()> { Ok(()) }
             fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
                 self.calls += 1;
-                if self.calls % 3 == 0 { return Err(io::ErrorKind::Interrupted.into()); }
+                match self.calls {
+                    1 => assert!(parts.len() > 1),
+                    2 => return Err(io::ErrorKind::Interrupted.into()),
+                    3 => return Err(io::ErrorKind::WouldBlock.into()),
+                    4 => return Err(io::ErrorKind::TimedOut.into()),
+                    _ => {}
+                }
                 let bytes: Vec<_> = parts.iter().flat_map(|part| part.iter().copied()).take(7).collect();
                 self.bytes.extend_from_slice(&bytes);
                 Ok(bytes.len())
@@ -458,11 +457,14 @@ mod vectored_tests {
         let regions: Vec<Vec<u8>> = (0..130).map(|i| vec![i as u8; i % 5]).collect();
         let parts: Vec<_> = regions.iter().map(|part| IoSlice::new(part)).collect();
         let mut sink = Sink { bytes: Vec::new(), calls: 0 };
-        write_all_vectored(&mut sink, &parts).unwrap();
+        let mut counted = 0;
+        let pace = copy::Pace::new();
+        copy::write_tcp(&parts, &pace, |bufs| write_tcp_once(&mut sink, bufs), |n| counted += n).unwrap();
         assert_eq!(sink.bytes, regions.concat());
+        assert_eq!(counted, sink.bytes.len() as u64);
         assert!(sink.calls > 3);
-        let error = write_all_vectored(&mut &mut [0u8; 0][..], &[IoSlice::new(b"lost")]).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        let error = copy::write_tcp(&[IoSlice::new(b"lost")], &pace, |_| Ok(0), |_| unreachable!()).unwrap_err();
+        assert_eq!(error, OpenError::Transport);
     }
 }
 
@@ -483,8 +485,6 @@ struct ConnectedUdp {
 #[cfg(target_os = "linux")]
 impl ConnectedUdp {
     fn send(&mut self, requests: &mut std::collections::VecDeque<Vec<u8>>) -> std::io::Result<()> {
-        use std::io::ErrorKind;
-
         let mut sent = 0;
         let mut status = Ok(());
         while let Some(first) = requests.front() {
@@ -500,14 +500,14 @@ impl ConnectedUdp {
                             requests.drain(..count);
                             continue;
                         }
-                        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                            requests.drain(..count);
-                            continue;
-                        }
                         Err(error) if matches!(error.raw_os_error(), Some(
                             libc::EINVAL | libc::EMSGSIZE | libc::EIO | libc::ENOPROTOOPT
                             | libc::EOPNOTSUPP | libc::EPERM | libc::ENOSYS
                         )) => self.gso = false,
+                        Err(error) if udp_send_refused(&error) => {
+                            requests.drain(..count);
+                            continue;
+                        }
                         Err(error) => {
                             status = Err(error);
                             break;
@@ -518,7 +518,7 @@ impl ConnectedUdp {
             let packet = requests.pop_front().expect("first UDP packet");
             match self.socket.send(&packet) {
                 Ok(n) => sent += n as u64,
-                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(error) if udp_send_refused(&error) => {}
                 Err(error) => {
                     status = Err(error);
                     break;
@@ -693,9 +693,8 @@ impl PipeRead for UdpRead {
     fn read_pipe(&mut self, buf: &mut [u8]) -> Result<ReadEvent, OpenError> {
         match self.0.recv(buf) {
             Ok(n) => Ok(ReadEvent::Data(n)),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            Err(error) if matches!(error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) =>
             {
                 Err(OpenError::Again)
             }
@@ -707,17 +706,58 @@ impl PipeRead for UdpRead {
 struct UdpWrite(UdpSocket);
 
 impl PipeWrite for UdpWrite {
-    fn write_pipe(&mut self, buf: &[u8]) -> Result<(), OpenError> {
-        self.0
-            .send(buf)
-            .and_then(|n| {
-                if n == buf.len() {
-                    Ok(())
-                } else {
-                    Err(std::io::ErrorKind::WriteZero.into())
-                }
-            })
-            .map_err(|_| OpenError::Transport)
+    fn write_pipe(&mut self, buf: &[u8]) -> Result<usize, OpenError> {
+        self.0.send(buf).map_err(|error| {
+            if udp_send_refused(&error) { OpenError::Again } else { OpenError::Transport }
+        })
+    }
+}
+
+#[cfg(test)]
+mod udp_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_ipv4_packet_does_not_end_the_flow() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(peer.local_addr().unwrap()).unwrap();
+        let mut pipe = UdpWrite(sender);
+        assert_eq!(pipe.write_pipe(&vec![0; 65_508]), Err(OpenError::Again));
+        assert_eq!(pipe.write_pipe(b""), Ok(0));
+        assert_eq!(pipe.write_pipe(b"next"), Ok(4));
+        let mut data = [0; 8];
+        assert_eq!(peer.recv(&mut data).unwrap(), 0);
+        assert_eq!(peer.recv(&mut data).unwrap(), 4);
+        assert_eq!(&data[..4], b"next");
+        assert!(!udp_send_refused(&std::io::ErrorKind::ConnectionRefused.into()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connected_batch_keeps_the_tail_after_a_refused_packet() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(peer.local_addr().unwrap()).unwrap();
+        let up = std::array::from_fn(|_| Arc::new(AtomicU64::new(0)));
+        let mut relay = ConnectedUdp {
+            socket,
+            counters: kerlico_shared::TrafficCounters::new(up.clone(), Default::default()),
+            gso: true,
+            batch_receive: true,
+            tried_burst_buffer: false,
+        };
+        let mut packets = [vec![0; 65_508], vec![], b"next".to_vec()].into();
+        relay.send(&mut packets).unwrap();
+        assert!(packets.is_empty());
+        let mut data = [0; 8];
+        assert_eq!(peer.recv(&mut data).unwrap(), 0);
+        assert_eq!(peer.recv(&mut data).unwrap(), 4);
+        assert_eq!(&data[..4], b"next");
+        assert!(up.iter().all(|count| count.load(Ordering::Relaxed) == 4));
     }
 }
 
@@ -739,26 +779,82 @@ impl PipeRead for WarpRead {
 
 struct WarpWrite {
     pipe: Arc<dyn BytePipe + Send>,
-    transport: Transport,
 }
 
 impl PipeWrite for WarpWrite {
-    fn write_pipe(&mut self, buf: &[u8]) -> Result<(), OpenError> {
-        if self.transport == Transport::Udp {
-            return if self.pipe.write_pipe(buf)? == buf.len() {
-                Ok(())
-            } else {
-                Err(OpenError::Transport)
-            };
-        }
-        let mut sent = 0;
-        while sent < buf.len() {
-            let n = self.pipe.write_pipe(&buf[sent..])?;
-            if n == 0 {
-                return Err(OpenError::Transport);
-            }
-            sent += n;
-        }
-        Ok(())
+    fn write_pipe(&mut self, buf: &[u8]) -> Result<usize, OpenError> {
+        self.pipe.write_pipe(buf)
     }
+
+    fn finish(&mut self) -> Result<(), OpenError> {
+        self.pipe.finish_write().map(|_| ())
+    }
+}
+
+#[test]
+fn dns_exchange_never_splits_a_warp_datagram() {
+    #[derive(Clone, Default)]
+    struct Short(Arc<Mutex<Vec<usize>>>);
+    impl PacketDevice for Short {
+        fn connect_tcp(&self, _: SocketAddr) -> Result<Box<dyn BytePipe + Send>, OpenError> {
+            unreachable!()
+        }
+        fn connect_udp(&self, _: SocketAddr) -> Result<Box<dyn BytePipe + Send>, OpenError> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+    impl BytePipe for Short {
+        fn write_pipe(&self, bytes: &[u8]) -> Result<usize, OpenError> {
+            self.0.lock().unwrap().push(bytes.len());
+            Ok(bytes.len().min(2))
+        }
+        fn read_pipe(&self, buf: &mut [u8]) -> Result<usize, OpenError> {
+            let n = buf.len().min(4096);
+            buf[..n].fill(9);
+            Ok(n)
+        }
+    }
+    let device = Short::default();
+    let slot = WarpSlot::empty();
+    slot.install(Arc::new(device.clone()));
+    let addr = "127.0.0.1:53".parse().unwrap();
+    assert!(matches!(exchange_warp(&slot, addr, false, b"query"), Err(OpenError::Transport)));
+    let reply = exchange_warp(&slot, addr, false, b"ok").unwrap();
+    assert_eq!(reply.len(), 4096);
+    assert_eq!(*device.0.lock().unwrap(), [5, 2]);
+}
+
+#[test]
+fn warp_write_fin_keeps_the_response_readable() {
+    struct EchoAfterFin {
+        data: Mutex<Vec<u8>>,
+        finished: std::sync::atomic::AtomicBool,
+    }
+    impl BytePipe for EchoAfterFin {
+        fn write_pipe(&self, buf: &[u8]) -> Result<usize, OpenError> {
+            self.data.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn finish_write(&self) -> Result<bool, OpenError> {
+            self.finished.store(true, std::sync::atomic::Ordering::Release);
+            Ok(true)
+        }
+        fn read_pipe(&self, buf: &mut [u8]) -> Result<usize, OpenError> {
+            if !self.finished.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(OpenError::Again);
+            }
+            let data = std::mem::take(&mut *self.data.lock().unwrap());
+            buf[..data.len()].copy_from_slice(&data);
+            Ok(data.len())
+        }
+    }
+    let pipe = EchoAfterFin { data: Mutex::default(), finished: false.into() };
+    let (mut read, mut write) = split_pipe(Box::new(pipe), Transport::Tcp);
+    let mut reply = [0; 4];
+    assert_eq!(write.write_pipe(b"ping"), Ok(4));
+    assert!(matches!(read.read_pipe(&mut reply), Err(OpenError::Again)));
+    write.finish().unwrap();
+    assert!(matches!(read.read_pipe(&mut reply), Ok(ReadEvent::Data(4))));
+    assert_eq!(&reply, b"ping");
+    assert!(matches!(read.read_pipe(&mut reply), Ok(ReadEvent::Eof)));
 }

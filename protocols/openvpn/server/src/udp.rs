@@ -2,19 +2,20 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use kerlico_openvpn::SocketWake;
-use kerlico_openvpn::{Carrier, MAX_FRAME, POLL};
+use kerlico_openvpn::{Carrier, DatagramHeader, MAX_FRAME, POLL};
 #[cfg(target_os = "linux")]
 use kerlico_openvpn::SocketRegistration;
 
 use super::{Config, Peer, MAX_SESSIONS};
 
 const UDP_INBOX_LIMIT: usize = 64;
+const RESET_GRACE: Duration = Duration::from_millis(500);
 
 pub(super) type Datagram<'a> = (SocketAddr, &'a [u8]);
 
@@ -63,6 +64,7 @@ pub(super) fn run(
         wake: Arc::new(wake),
     };
     let mut sessions = HashMap::<SocketAddr, DatagramSession>::new();
+    let mut handshakes = HashMap::<SocketAddr, Handshake>::new();
     let mut frames = Receiver::new();
     let mut epoch = 0u64;
     let mut timer = Instant::now() + POLL;
@@ -86,10 +88,8 @@ pub(super) fn run(
             registry.take_datagram_peers(&mut ready_peers);
             for addr in &ready_peers {
                 if let Some(entry) = sessions.get_mut(addr) {
-                    if let DatagramState::Active(peer) = &mut entry.state {
-                        if !peer.live() || peer.drive(&config, Some((&[], false)), true).is_err() {
-                            sessions.remove(addr);
-                        }
+                    if !entry.drive(&config, &[], true) {
+                        sessions.remove(addr);
                     }
                 }
             }
@@ -100,39 +100,36 @@ pub(super) fn run(
                 wait.socket_wake.note_receive_batch(batch.len() >= linux::SLOTS / 2);
                 for packets in batch.chunk_by(|a, b| a.0 == b.0) {
                     let addr = packets[0].0;
-                    if let Some(entry) = sessions.get_mut(&addr) {
-                        if entry.drive(&config, packets) {
-                            continue;
+                    let has_room = sessions.len() + handshakes.len() < MAX_SESSIONS;
+                    let active = sessions.get_mut(&addr);
+                    if let Some(slot) = handshakes.get(&addr) {
+                        if let Handshake::Pending(inbox) = slot {
+                            inbox.push(packets, active.as_deref());
                         }
+                    } else if handshakes.len() < MAX_SESSIONS && (active.is_some() || has_room) {
+                        // At most one candidate per address. Never evict an
+                        // active peer on the strength of an unauthenticated reset.
+                        if let Some(remote) = new_reset(packets, active.as_deref()) {
+                            epoch = epoch.wrapping_add(1);
+                            let inbox = Arc::new(UdpInbox::new(epoch, remote));
+                            inbox.push(packets, active.as_deref());
+                            if start_datagram_handshake(
+                                &socket,
+                                &config,
+                                &signal,
+                                addr,
+                                inbox.clone(),
+                                #[cfg(target_os = "linux")]
+                                registration.clone(),
+                            )
+                            .is_ok()
+                            {
+                                handshakes.insert(addr, Handshake::Pending(inbox));
+                            }
+                        }
+                    }
+                    if active.is_some_and(|entry| !entry.drive(&config, packets, false)) {
                         sessions.remove(&addr);
-                    }
-                    if sessions.len() >= MAX_SESSIONS {
-                        continue;
-                    }
-                    let Some(reset) = packets
-                        .iter()
-                        .position(|(_, frame)| kerlico_openvpn::is_initial_reset(frame))
-                    else {
-                        continue;
-                    };
-                    epoch = epoch.wrapping_add(1);
-                    if let Ok(inbox) = start_datagram_handshake(
-                        &socket,
-                        &config,
-                        &signal,
-                        addr,
-                        epoch,
-                        &packets[reset..],
-                        #[cfg(target_os = "linux")]
-                        registration.clone(),
-                    ) {
-                        sessions.insert(
-                            addr,
-                            DatagramSession {
-                                epoch,
-                                state: DatagramState::Handshake(inbox),
-                            },
-                        );
                     }
                 }
             });
@@ -145,36 +142,52 @@ pub(super) fn run(
         let mut processed = 0;
         for event in events.try_iter().take(2 * MAX_SESSIONS) {
             processed += 1;
-            handle_datagram_event(&mut sessions, &config, event);
+            handle_datagram_event(&mut sessions, &mut handshakes, &config, event);
         }
         events_pending = processed == 2 * MAX_SESSIONS;
         let now = Instant::now();
         if now >= timer {
-            sessions.retain(|_, session| session.drive(&config, &[]));
+            sessions.retain(|_, session| session.drive(&config, &[], false));
+            handshakes.retain(|_, slot| !slot.expired(now));
             timer = now + POLL;
         }
     }
     config.stopped.store(true, Ordering::Release);
 }
 
-struct DatagramSession {
-    epoch: u64,
-    state: DatagramState,
+enum Handshake {
+    Pending(Arc<UdpInbox>),
+    Failed(Instant),
 }
 
-enum DatagramState {
-    Handshake(Arc<UdpInbox>),
-    Active(Box<Peer>),
+impl Handshake {
+    fn expired(&self, now: Instant) -> bool {
+        matches!(self, Self::Failed(started) if now.duration_since(*started) >= RESET_GRACE)
+    }
+}
+
+struct DatagramSession {
+    epoch: u64,
+    remote: [u8; 8],
+    previous: Option<[u8; 8]>,
+    peer: Box<Peer>,
+}
+
+fn new_reset(packets: &[Datagram<'_>], active: Option<&DatagramSession>) -> Option<[u8; 8]> {
+    packets.iter().find_map(|(_, frame)| {
+        let DatagramHeader::Reset(remote) = DatagramHeader::parse(frame)? else {
+            return None;
+        };
+        if active.is_some_and(|peer| peer.remote == remote || peer.previous == Some(remote)) {
+            return None;
+        }
+        Some(remote)
+    })
 }
 
 impl DatagramSession {
-    fn drive(&mut self, config: &Config, packets: &[Datagram<'_>]) -> bool {
-        match &mut self.state {
-            DatagramState::Handshake(inbox) => inbox.push(packets),
-            DatagramState::Active(peer) => {
-                peer.live() && peer.drive(config, Some((packets, false)), false).is_ok()
-            }
-        }
+    fn drive(&mut self, config: &Config, packets: &[Datagram<'_>], native_event: bool) -> bool {
+        self.peer.live() && self.peer.drive(config, Some((packets, false)), native_event).is_ok()
     }
 }
 
@@ -202,17 +215,14 @@ fn start_datagram_handshake(
     config: &Arc<Config>,
     signal: &DatagramSignal,
     addr: SocketAddr,
-    epoch: u64,
-    first: &[Datagram<'_>],
+    inbox: Arc<UdpInbox>,
     #[cfg(target_os = "linux")] registration: Option<SocketRegistration>,
-) -> io::Result<Arc<UdpInbox>> {
-    let inbox = Arc::new(UdpInbox::default());
-    inbox.push(first);
+) -> io::Result<()> {
+    let epoch = inbox.epoch;
     let carrier = UdpPeer {
         socket: socket.clone(),
         addr,
         inbox: inbox.clone(),
-        pending: VecDeque::new(),
         #[cfg(target_os = "linux")]
         gso: true,
     };
@@ -230,6 +240,7 @@ fn start_datagram_handshake(
             };
             let peer = Peer::establish(
                 Box::new(carrier), addr, &config, wake,
+                Some(&inbox.peer_id),
                 #[cfg(target_os = "linux")]
                 registration,
             )
@@ -237,31 +248,41 @@ fn start_datagram_handshake(
                 .map(Box::new);
             signal.send(DatagramEvent::Handshake(addr, epoch, peer));
         })?;
-    Ok(inbox)
+    Ok(())
 }
 
 fn handle_datagram_event(
     sessions: &mut HashMap<SocketAddr, DatagramSession>,
+    handshakes: &mut HashMap<SocketAddr, Handshake>,
     config: &Config,
     event: DatagramEvent,
 ) {
     match event {
         DatagramEvent::Handshake(addr, epoch, peer) => {
-            let Some(entry) = sessions.get_mut(&addr).filter(|entry| entry.epoch == epoch) else {
+            let Some(Handshake::Pending(inbox)) = handshakes.get(&addr) else {
                 return;
             };
+            if inbox.epoch != epoch {
+                return;
+            }
+            let remote = inbox.remote;
+            let started = inbox.started;
             if let Some(mut peer) = peer {
-                if peer.live() && peer.drive(config, Some((&[], true)), false).is_ok() {
-                    entry.state = DatagramState::Active(peer);
+                if peer.activate() && peer.drive(config, Some((&[], true)), false).is_ok() {
+                    handshakes.remove(&addr);
+                    let previous = sessions.get(&addr).map(|entry| entry.remote);
+                    sessions.insert(addr, DatagramSession { epoch, remote, previous, peer });
                     return;
                 }
             }
-            sessions.remove(&addr);
+            // Keep only a timestamp after failure so a rapid succession of
+            // bad TLS flights cannot create a worker for every reset.
+            handshakes.insert(addr, Handshake::Failed(started));
         }
         DatagramEvent::Egress(addr, epoch, queued) => {
             queued.store(false, Ordering::Release);
             if let Some(entry) = sessions.get_mut(&addr).filter(|entry| entry.epoch == epoch) {
-                if !entry.drive(config, &[]) {
+                if !entry.drive(config, &[], false) {
                     sessions.remove(&addr);
                 }
             }
@@ -269,8 +290,11 @@ fn handle_datagram_event(
     }
 }
 
-#[derive(Default)]
 struct UdpInbox {
+    epoch: u64,
+    remote: [u8; 8],
+    started: Instant,
+    peer_id: AtomicU32,
     input: Mutex<UdpInput>,
     ready: Condvar,
 }
@@ -279,37 +303,90 @@ struct UdpInbox {
 struct UdpInput {
     frames: VecDeque<Vec<u8>>,
     waiting: bool,
+    confirmed: bool,
+    competing_reset: bool,
     closed: bool,
 }
 
+impl UdpInput {
+    fn needs_frame(&self) -> bool {
+        self.frames.is_empty() && !self.closed && !self.competing_reset
+    }
+}
+
 impl UdpInbox {
-    fn push(&self, packets: &[Datagram<'_>]) -> bool {
+    fn new(epoch: u64, remote: [u8; 8]) -> Self {
+        Self {
+            epoch,
+            remote,
+            started: Instant::now(),
+            peer_id: AtomicU32::new(u32::MAX),
+            input: Mutex::default(),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn accepts(&self, frame: &[u8]) -> bool {
+        match DatagramHeader::parse(frame) {
+            Some(DatagramHeader::Reset(id) | DatagramHeader::Control(id)) => id == self.remote,
+            Some(DatagramHeader::Data(id)) => id == self.peer_id.load(Ordering::Acquire),
+            None => false,
+        }
+    }
+
+    fn push(&self, packets: &[Datagram<'_>], active: Option<&DatagramSession>) {
+        let mut frames = packets
+            .iter()
+            .filter(|(_, frame)| self.accepts(frame))
+            .peekable();
+        let empty = frames.peek().is_none();
+        if empty && (self.started.elapsed() < RESET_GRACE || new_reset(packets, active).is_none()) {
+            return;
+        }
         let mut input = self.input.lock().expect("OpenVPN UDP input");
         if input.closed {
-            return false;
+            return;
+        }
+        if empty {
+            // The worker may already be validating the ACK. Let it decide
+            // whether to yield once it has processed all queued frames.
+            if !input.confirmed {
+                input.competing_reset = true;
+                self.ready.notify_one();
+            }
+            return;
         }
         let space = UDP_INBOX_LIMIT - input.frames.len();
-        let waiting = input.waiting && input.frames.is_empty() && !packets.is_empty();
+        let waiting = input.waiting && input.frames.is_empty();
         input
             .frames
-            .extend(packets.iter().take(space).map(|(_, frame)| frame.to_vec()));
+            .extend(frames.take(space).map(|(_, frame)| frame.to_vec()));
         if waiting {
             self.ready.notify_one();
         }
-        true
     }
 
-    fn take(&self, pending: &mut VecDeque<Vec<u8>>, wait: bool) {
+    fn confirm_reset(&self) {
         let mut input = self.input.lock().expect("OpenVPN UDP input");
-        if wait && input.frames.is_empty() {
+        input.confirmed = true;
+        input.competing_reset = false;
+    }
+
+    fn take(&self, wait: bool) -> io::Result<Option<Vec<u8>>> {
+        let mut input = self.input.lock().expect("OpenVPN UDP input");
+        if wait && input.needs_frame() {
             input.waiting = true;
             (input, _) = self
                 .ready
-                .wait_timeout_while(input, POLL, |input| input.frames.is_empty())
+                .wait_timeout_while(input, POLL, |input| input.needs_frame())
                 .expect("OpenVPN UDP input");
             input.waiting = false;
         }
-        std::mem::swap(pending, &mut input.frames);
+        if input.closed || (input.competing_reset && input.frames.is_empty()) {
+            input.closed = true;
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(input.frames.pop_front())
     }
 }
 
@@ -317,7 +394,6 @@ struct UdpPeer {
     socket: Arc<UdpSocket>,
     addr: SocketAddr,
     inbox: Arc<UdpInbox>,
-    pending: VecDeque<Vec<u8>>,
     #[cfg(target_os = "linux")]
     gso: bool,
 }
@@ -338,6 +414,9 @@ impl Drop for UdpPeer {
 }
 
 impl Carrier for UdpPeer {
+    fn confirm_reset(&mut self) {
+        self.inbox.confirm_reset();
+    }
     fn datagrams(&self) -> bool {
         true
     }
@@ -354,16 +433,10 @@ impl Carrier for UdpPeer {
         })
     }
     fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
-        if self.pending.is_empty() {
-            self.inbox.take(&mut self.pending, true);
-        }
-        Ok(self.pending.pop_front())
+        self.inbox.take(true)
     }
     fn receive_ready(&mut self) -> io::Result<Option<Vec<u8>>> {
-        if self.pending.is_empty() {
-            self.inbox.take(&mut self.pending, false);
-        }
-        Ok(self.pending.pop_front())
+        self.inbox.take(false)
     }
 }
 
@@ -371,6 +444,104 @@ struct Receiver {
     single: [u8; MAX_FRAME + 1],
     #[cfg(target_os = "linux")]
     batch: Option<linux::Batch>,
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    #[test]
+    fn handshake_inbox_filters_ids_and_limits_queued_frames() -> io::Result<()> {
+        let addr: SocketAddr = "127.0.0.1:1194".parse().unwrap();
+        let inbox = UdpInbox::new(1, [1; 8]);
+        let mut reset = [0; 14];
+        reset[0] = 7 << 3;
+        reset[1..9].fill(1);
+        let mut foreign = reset;
+        foreign[1] = 2;
+        let data = [9 << 3, 0, 0, 3];
+        let other = [9 << 3, 0, 0, 4];
+        inbox.push(&[(addr, &foreign), (addr, &data), (addr, &reset)], None);
+        assert_eq!(inbox.take(false)?.unwrap(), reset);
+        assert!(inbox.take(false)?.is_none());
+        inbox.peer_id.store(3, Ordering::Release);
+        inbox.push(&[(addr, &other), (addr, &data)], None);
+        assert_eq!(inbox.take(false)?.unwrap(), data);
+        assert!(inbox.take(false)?.is_none());
+
+        // Processing one frame frees a single slot, even when the worker
+        // starts reading from a full inbox and another batch arrives.
+        inbox.push(&[(addr, &reset[..]); UDP_INBOX_LIMIT + 1], None);
+        assert_eq!(inbox.take(true)?.unwrap(), reset);
+        inbox.push(&[(addr, &data[..]); UDP_INBOX_LIMIT], None);
+        for _ in 1..UDP_INBOX_LIMIT {
+            assert_eq!(inbox.take(false)?.unwrap(), reset);
+        }
+        assert_eq!(inbox.take(false)?.unwrap(), data);
+        assert!(inbox.take(false)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn competing_reset_waits_for_queued_and_in_flight_ack() -> io::Result<()> {
+        let addr: SocketAddr = "127.0.0.1:1194".parse().unwrap();
+        let mut ack = [0; 22];
+        ack[0] = 5 << 3;
+        ack[1..9].fill(1);
+        ack[9] = 1;
+        ack[14..].fill(2);
+        let mut reset = [0; 14];
+        reset[0] = 7 << 3;
+        for queued in [false, true] {
+            let mut inbox = UdpInbox::new(1, [1; 8]);
+            inbox.started -= RESET_GRACE;
+            inbox.push(&[(addr, &ack)], None);
+            if queued {
+                inbox.push(&[(addr, &reset)], None);
+            }
+            assert_eq!(inbox.take(true)?.unwrap(), ack);
+            if !queued {
+                inbox.push(&[(addr, &reset)], None);
+            }
+            // The control channel confirms only after validating the ACK.
+            inbox.confirm_reset();
+            assert!(inbox.take(false)?.is_none());
+            inbox.push(&[(addr, &ack)], None);
+            assert_eq!(inbox.take(false)?.unwrap(), ack);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_unanswered_challenge_yields_to_another_reset() {
+        let addr: SocketAddr = "127.0.0.1:1194".parse().unwrap();
+        let mut reset = [0; 14];
+        reset[0] = 7 << 3;
+        for confirmed in [false, true] {
+            let mut inbox = UdpInbox::new(1, [1; 8]);
+            if confirmed {
+                inbox.confirm_reset();
+            }
+            inbox.push(&[(addr, &reset)], None);
+            assert!(inbox.take(false).unwrap().is_none());
+            inbox.started -= RESET_GRACE;
+            inbox.push(&[(addr, &reset)], None);
+            let result = inbox.take(false);
+            if confirmed {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_handshake_limits_worker_restarts_from_the_same_address() {
+        let start = Instant::now();
+        let slot = Handshake::Failed(start);
+        assert!(!slot.expired(start));
+        assert!(slot.expired(start + RESET_GRACE));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

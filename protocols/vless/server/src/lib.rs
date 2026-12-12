@@ -13,7 +13,7 @@ use kerlico_shared::{
     Transport, UserEmail,
 };
 use kerlico_vless::{
-    decode_reality_key, decode_short_id, decode_udp, encode_response, encode_udp, grpc_path, host_matches, normalize_path, parse_id, reality_reader, reality_writer_at, server_key, AppReader, AppWriter, EncReader, EncWriter, RealityDuplex,
+    decode_reality_key, decode_short_id, decode_udp, encode_response, grpc_path, host_matches, normalize_path, parse_id, reality_reader, reality_writer_at, server_key, AppReader, AppWriter, EncReader, EncWriter, RealityDuplex,
     Command, Request, Response,
     GrpcConnection, GrpcStream, HttpIo, Session, XhttpBodyWriter, ChunkPair,
     decode_mux, MuxFrame, MuxUplink, DATA, END, KEEP, KEEPALIVE, NEW, HTTP2_PREFACE,
@@ -316,6 +316,7 @@ impl RealityTarget {
         match &self.origin {
             RealityOrigin::Tcp { host, port } => Some(Ready {
                 email: UserEmail::parse("fallback").ok()?,
+                active: None,
                 destination: Destination::new(host.clone(), *port, Transport::Tcp).ok()?,
                 peer,
                 read,
@@ -687,6 +688,14 @@ impl Users {
     }
 
     fn allows(&self, peer: SocketAddr) -> bool { self.allow_plain || kerlico_vless::private_peer(peer.ip()) }
+
+    fn revoke(&self, account: &Account) {
+        // Serialize with XUDP attachment. A carrier authenticated just before
+        // removal cannot reinsert a session after its user's keys are cleared.
+        let mut table = self.xudp.lock().expect("xudp");
+        account.active.store(false, std::sync::atomic::Ordering::Release);
+        table.sessions.retain(|(email, _), _| *email != account.email);
+    }
 }
 
 impl std::ops::Deref for Users {
@@ -703,6 +712,8 @@ struct Account {
 
 struct Ready {
     email: UserEmail,
+    // Unauthenticated fallback traffic has no account lifetime.
+    active: Option<Arc<std::sync::atomic::AtomicBool>>,
     destination: Destination,
     peer: SocketAddr,
     read: Link,
@@ -1812,7 +1823,7 @@ impl Accept for VlessInbound {
             return Err(OpenError::Settings);
         }
         accounts.retain(|_, current| {
-            if &current.email == email { current.active.store(false, std::sync::atomic::Ordering::Release); false }
+            if &current.email == email { self.accounts.revoke(current); false }
             else { true }
         });
         accounts.insert(
@@ -1836,36 +1847,39 @@ impl Accept for VlessInbound {
         let Some(key) = key else {
             return Err(OpenError::Settings);
         };
-        if let Some(account) = accounts.remove(&key) { account.active.store(false, std::sync::atomic::Ordering::Release); }
+        if let Some(account) = accounts.remove(&key) { self.accounts.revoke(&account); }
         Ok(())
     }
 
     fn accept(&mut self) -> Result<Handoff, OpenError> {
-        match self.ready_rx.try_recv() {
-            Ok(ready) => {
-                let mut read = ready.read;
-                let mut write = ready.write;
-                read.set_timeout(Duration::from_millis(200));
-                write.set_timeout(Duration::from_millis(200));
-                let udp_destination = ready.destination.transport() == Transport::Udp;
-                let datagrams = if let Link::Mux(lane) = &read { lane.datagrams.clone() } else { None };
-                let mut handoff = Handoff::new(
-                    self.tag.clone(),
-                    ready.email,
-                    ready.destination,
-                    Box::new(Stream::new(read, write, ready.udp, ready.prefix)),
-                );
-                if ready.udp || udp_destination {
-                    handoff.set_peer(ready.peer);
-                }
-                if let Some(datagrams) = datagrams {
-                    handoff.set_datagram_session(datagrams);
-                }
-                Ok(handoff)
+        let mut ready = loop {
+            match self.ready_rx.try_recv() {
+                Ok(ready) if ready.active.as_ref().is_some_and(|active| {
+                    !active.load(std::sync::atomic::Ordering::Acquire)
+                }) => continue,
+                Ok(ready) if matches!(&ready.read, Link::Mux(lane) if lane.datagram && lane.ended()) => continue,
+                Ok(ready) => break ready,
+                Err(TryRecvError::Empty) => return Err(OpenError::Again),
+                Err(TryRecvError::Disconnected) => return Err(OpenError::Transport),
             }
-            Err(TryRecvError::Empty) => Err(OpenError::Again),
-            Err(TryRecvError::Disconnected) => Err(OpenError::Transport),
+        };
+        ready.read.set_timeout(Duration::from_millis(200));
+        ready.write.set_timeout(Duration::from_millis(200));
+        let udp_destination = ready.destination.transport() == Transport::Udp;
+        let datagrams = if let Link::Mux(lane) = &ready.read { lane.datagrams.clone() } else { None };
+        let mut handoff = Handoff::new(
+            self.tag.clone(),
+            ready.email,
+            ready.destination,
+            Box::new(Stream::new(ready.read, ready.write, ready.udp, ready.prefix)),
+        );
+        if ready.udp || udp_destination {
+            handoff.set_peer(ready.peer);
         }
+        if let Some(datagrams) = datagrams {
+            handoff.set_datagram_session(datagrams);
+        }
+        Ok(handoff)
     }
 }
 
@@ -2386,6 +2400,12 @@ type MuxOut = Arc<MuxUplink>;
 
 /// How long a Mux carrier's reader and writer wait before checking whether the carrier ended.
 const MUX_POLL: Duration = Duration::from_millis(200);
+const MUX_IDLE: Duration = Duration::from_secs(300);
+
+fn mux_idle(last_read: Instant, writer: &MuxUplink, now: Instant) -> bool {
+    now.saturating_duration_since(last_read) >= MUX_IDLE
+        && writer.last_write().is_none_or(|sent| now.saturating_duration_since(sent) >= MUX_IDLE)
+}
 
 /// How long Xray's `XUDPManager` keeps an XUDP session that lost its carrier.
 const XUDP_DETACHED: Duration = Duration::from_secs(60);
@@ -2463,14 +2483,21 @@ impl XudpTable {
 /// Returns the XUDP session for `key`, bound to `route` on this carrier. A known session
 /// leaves its earlier carrier and keeps its lanes and the outbound flows behind them. An
 /// expired session under the key is replaced.
-fn attach_xudp(xudp: &XudpSessions, key: XudpKey, destination: Destination, route: Route) -> Arc<Mutex<MuxSession>> {
+fn attach_xudp(
+    xudp: &XudpSessions,
+    active: &std::sync::atomic::AtomicBool,
+    key: XudpKey,
+    destination: Destination,
+    route: Route,
+) -> Option<Arc<Mutex<MuxSession>>> {
     let mut table = xudp.lock().expect("xudp");
+    if !active.load(std::sync::atomic::Ordering::Acquire) { return None; }
     table.sweep();
     let reusable = table.sessions.get(&key).filter(|session| session.lock().expect("mux").reusable()).cloned();
     let Some(session) = reusable else {
         let session = MuxSession::new(destination, route, Some(key.1));
         table.sessions.insert(key, session.clone());
-        return session;
+        return Some(session);
     };
     let mut found = session.lock().expect("mux");
     found.destination = destination;
@@ -2481,7 +2508,7 @@ fn attach_xudp(xudp: &XudpSessions, key: XudpKey, destination: Destination, rout
     if let Route::Attached(id, writer) = previous {
         writer.end(id, false);
     }
-    session
+    Some(session)
 }
 
 fn mux_destination(address: Option<kerlico_vless::Addr>, port: u16, udp: bool) -> Option<Destination> {
@@ -2525,6 +2552,7 @@ fn release_mux_session(id: u16, session: &Mutex<MuxSession>, writer: &MuxOut) {
 struct FlowOwner {
     email: UserEmail,
     peer: SocketAddr,
+    active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The sessions a Mux carrier may open. A Vision account's Mux carries only UDP, and only the
@@ -2537,7 +2565,7 @@ enum MuxScope {
 }
 
 fn demux(mut read: Link, mut write: Link, owner: FlowOwner, mut pending: Vec<u8>, ready_tx: &dispatch::Sender<Ready>, xudp: &XudpSessions, scope: MuxScope) {
-    let FlowOwner { email, peer } = owner;
+    let FlowOwner { email, peer, active } = owner;
     read.set_timeout(MUX_POLL);
     write.set_timeout(MUX_POLL);
     let writer: MuxOut = Arc::default();
@@ -2565,7 +2593,7 @@ fn demux(mut read: Link, mut write: Link, owner: FlowOwner, mut pending: Vec<u8>
                 Err(kerlico_vless::HeaderError::Short) => {
                     let n = match read.read(&mut tmp) {
                         Ok(n) => n,
-                        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) && last.elapsed() < Duration::from_secs(300) => {
+                        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) && !mux_idle(last, &writer, Instant::now()) => {
                             break MuxFrame { id: 0, status: KEEPALIVE, option: 0, network: 0, port: 0, address: None, payload: Vec::new(), global_id: None };
                         },
                         Err(_) => return,
@@ -2584,18 +2612,30 @@ fn demux(mut read: Link, mut write: Link, owner: FlowOwner, mut pending: Vec<u8>
         }
         if frame.status == NEW {
             if sessions.contains_key(&frame.id) || (scope == MuxScope::Xudp && frame.id != 0) { return; }
+            if !active.load(std::sync::atomic::Ordering::Acquire) {
+                writer.end(frame.id, true);
+                continue;
+            }
             let udp = frame.network == 2;
             if scope != MuxScope::Any && !udp { return; }
             let Some(destination) = mux_destination(frame.address.clone(), frame.port, udp) else { return; };
             let route = Route::Attached(frame.id, writer.clone());
             let session = match frame.global_id {
-                Some(global_id) => attach_xudp(xudp, (email.clone(), global_id), destination, route),
+                Some(global_id) => {
+                    let Some(session) = attach_xudp(xudp, &active, (email.clone(), global_id), destination, route) else {
+                        writer.end(frame.id, true);
+                        continue;
+                    };
+                    session
+                }
                 None => MuxSession::new(destination, route, None),
             };
             sessions.insert(frame.id, session);
         } else if frame.status != KEEP { return; }
         let Some(session) = sessions.get(&frame.id) else { continue; };
         let mut session = session.lock().expect("mux");
+        // A second carrier can take over while this reader waits for a frame.
+        if !session.route.lock().expect("mux").is(frame.id, &writer) { continue; }
         session.last = Instant::now();
         let udp = session.destination.transport() == Transport::Udp;
         let destination = if frame.status == KEEP && frame.address.is_some() {
@@ -2610,28 +2650,38 @@ fn demux(mut read: Link, mut write: Link, owner: FlowOwner, mut pending: Vec<u8>
             continue;
         }
         if !udp && frame.status != NEW { continue; }
+        if !active.load(std::sync::atomic::Ordering::Acquire) { continue; }
         let lane = Arc::new(MuxLane {
-            plain: Mutex::new(if udp { VecDeque::new() } else { frame.payload.clone().into() }),
-            packets: Mutex::new(if udp && !frame.payload.is_empty() { VecDeque::from([frame.payload]) } else { VecDeque::new() }),
+            plain: Mutex::default(), packets: Mutex::default(),
             datagram: udp, cv: Condvar::new(), closed: Mutex::new(false),
             datagrams: session.datagrams.clone(),
             reply_target: udp.then(|| (mux_address(&destination), destination.port())),
             route: session.route.clone(),
             resumable: session.global_id.is_some(),
         });
+        if !frame.payload.is_empty() { lane.enqueue(frame.payload); }
         session.lanes.insert(key, Arc::downgrade(&lane));
         session.lanes.retain(|_, lane| lane.strong_count() > 0);
         drop(session);
-        if ready_tx.send(Ready { email: email.clone(), destination, peer, read: Link::Mux(lane.clone()), write: Link::Mux(lane), udp: false, prefix: Vec::new() }).is_err() { return; }
+        if ready_tx.send(Ready {
+            email: email.clone(), active: Some(active.clone()), destination, peer,
+            read: Link::Mux(lane.clone()), write: Link::Mux(lane), udp: false, prefix: Vec::new(),
+        }).is_err() { return; }
     }
     })();
     for (&id, session) in &sessions { release_mux_session(id, session, &writer); }
     writer.close();
 }
 
+#[derive(Default)]
+struct MuxDatagrams {
+    packets: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
 struct MuxLane {
-    plain: Mutex<std::collections::VecDeque<u8>>,
-    packets: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    plain: Mutex<VecDeque<u8>>,
+    packets: Mutex<MuxDatagrams>,
     datagram: bool,
     datagrams: Option<Arc<DatagramSession>>,
     cv: Condvar,
@@ -2661,12 +2711,11 @@ impl MuxLane {
 
     fn enqueue(self: &Arc<Self>, payload: Vec<u8>) {
         if self.datagram {
-            let mut packets = self.packets.lock().expect("mux");
-            while packets.len() >= 256 || packets.iter().map(Vec::len).sum::<usize>() + payload.len() > 1024 * 1024 {
-                if Arc::strong_count(self) == 1 || self.ended() { return; }
-                packets = self.cv.wait_timeout(packets, Duration::from_millis(200)).expect("mux").0;
-            }
-            packets.push_back(payload);
+            // The carrier has just one reader, shared with TCP and other targets.
+            let mut queue = self.packets.lock().expect("mux");
+            if queue.packets.len() >= 256 || queue.bytes + payload.len() > 1024 * 1024 { return; }
+            queue.bytes += payload.len();
+            queue.packets.push_back(payload);
         } else {
             let mut plain = self.plain.lock().expect("mux");
             while plain.len() + payload.len() > 1024 * 1024 {
@@ -2680,21 +2729,22 @@ impl MuxLane {
     fn pull(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.datagram {
             loop {
-                let mut packets = self.packets.lock().expect("mux");
-                if let Some(packet) = packets.pop_front() {
+                let mut queue = self.packets.lock().expect("mux");
+                if self.ended() {
+                    return Ok(0);
+                }
+                if let Some(packet) = queue.packets.front() {
                     if packet.len() > buf.len() { return Err(std::io::Error::other("mux datagram buffer too small")); }
-                    let n = packet.len().min(buf.len());
-                    buf[..n].copy_from_slice(&packet[..n]);
-                    if n < packet.len() {
-                        packets.push_front(packet[n..].to_vec());
-                    }
-                    self.cv.notify_all();
+                    let n = packet.len();
+                    buf[..n].copy_from_slice(packet);
+                    queue.packets.pop_front();
+                    queue.bytes -= n;
                     return Ok(n);
                 }
                 if self.ended() {
                     return Ok(0);
                 }
-                let (guard, timeout) = self.cv.wait_timeout(packets, Duration::from_millis(200)).expect("mux");
+                let (guard, timeout) = self.cv.wait_timeout(queue, Duration::from_millis(200)).expect("mux");
                 drop(guard);
                 if timeout.timed_out() { return Err(std::io::ErrorKind::WouldBlock.into()); }
             }
@@ -2723,14 +2773,18 @@ impl MuxLane {
     }
 
     fn push_to(&self, buf: &[u8], target: Option<&(kerlico_vless::Addr, u16)>) -> std::io::Result<usize> {
+        self.try_push_to(buf, target).map(|sent| sent.unwrap_or(buf.len()))
+    }
+
+    fn try_push_to(&self, buf: &[u8], target: Option<&(kerlico_vless::Addr, u16)>) -> std::io::Result<Option<usize>> {
         if self.ended() {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
         if self.datagram && !kerlico_vless::UdpFraming::Mux.carries(buf) {
-            return Ok(buf.len());
+            return Ok(None);
         }
         let buf = &buf[..buf.len().min(u16::MAX as usize)];
-        let Some((id, writer)) = self.carrier() else { return Ok(buf.len()) };
+        let Some((id, writer)) = self.carrier() else { return Ok(None) };
         let frame = MuxFrame {
             id,
             status: KEEP,
@@ -2742,8 +2796,8 @@ impl MuxLane {
             global_id: None,
         };
         match writer.send(&frame) {
-            Err(_) if self.resumable => Ok(buf.len()),
-            sent => sent.map(|()| buf.len()),
+            Err(_) if self.resumable => Ok(None),
+            sent => sent.map(|()| Some(buf.len())),
         }
     }
 }
@@ -3033,7 +3087,7 @@ fn open_reverse_portal(portal: Arc<Portal>, host: &str, port: u16, tcp: bool, pa
         }).ok_or(OpenError::Again)?
     };
     let lane = Arc::new(MuxLane {
-        plain: Mutex::new(VecDeque::new()), packets: Mutex::new(VecDeque::new()),
+        plain: Mutex::default(), packets: Mutex::default(),
         datagram: !tcp, datagrams: None, cv: Condvar::new(), closed: Mutex::new(false), reply_target: None,
         route: Arc::new(Mutex::new(Route::Attached(id, portal.uplink.clone()))), resumable: false,
     });
@@ -3103,6 +3157,7 @@ fn fall_back(read: Link, write: Link, mut prefix: Vec<u8>, dest: &FallbackSet, a
     let email = UserEmail::parse("fallback").ok()?;
     Some(Ready {
         email,
+        active: None,
         destination,
         peer,
         read,
@@ -3272,7 +3327,7 @@ fn handshake(
             (true, true) => MuxScope::Udp,
             (true, false) => MuxScope::Xudp,
         };
-        demux(read, write, FlowOwner { email, peer: arrival.peer }, prefix, ready_tx, &accounts.xudp, scope);
+        demux(read, write, FlowOwner { email, peer: arrival.peer, active }, prefix, ready_tx, &accounts.xudp, scope);
         return None;
     }
     let host = match request.address {
@@ -3282,7 +3337,7 @@ fn handshake(
     };
     let udp = request.command == Command::Udp;
     let destination = Destination::new(host, request.port, if udp { Transport::Udp } else { Transport::Tcp }).ok()?;
-    Some(Ready { email, destination, peer: arrival.peer, read, write, udp, prefix })
+    Some(Ready { email, active: Some(active), destination, peer: arrival.peer, read, write, udp, prefix })
 }
 
 fn read_request(socket: &mut Link, prelude: Vec<u8>) -> Result<(Request, Vec<u8>, Vec<u8>), Vec<u8>> {
@@ -3323,12 +3378,27 @@ struct Stream {
 /// Framing for a standalone UDP command. Mux owns its own frame state.
 struct DatagramFrames {
     pending: Mutex<Vec<u8>>,
-    unsent: Mutex<Vec<u8>>,
 }
 
 impl InboundStream for Stream {
+    fn finish_to_user(&self) -> Result<bool, PlaneFault> {
+        if self.plain_udp.is_some() { return Ok(false); }
+        let mut link = self.write.lock().expect("write");
+        if !link.is_tcp() { return Ok(false); }
+        // Even an empty response needs its VLESS header before the TCP FIN.
+        let socket = link.clone_tcp().ok_or(PlaneFault::Transport)?;
+        socket.shutdown(std::net::Shutdown::Write).map_err(map_io)?;
+        Ok(true)
+    }
+
     fn take_async_tcp(&mut self) -> Result<Option<kerlico_shared::AsyncTcp>, PlaneFault> {
         async_native::take(self)
+    }
+    fn check_datagram(&self) -> Result<(), PlaneFault> {
+        match &*self.read.lock().expect("read") {
+            Link::Mux(lane) if lane.datagram && lane.ended() => Err(PlaneFault::Closed),
+            _ => Ok(()),
+        }
     }
     fn read_from_user(&self, buf: &mut [u8]) -> Result<usize, PlaneFault> {
         if let Some(frames) = &self.plain_udp {
@@ -3342,44 +3412,27 @@ impl InboundStream for Stream {
     }
 
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
-        let Some(frames) = &self.plain_udp else {
-            let mut socket = self.write.lock().expect("write");
+        let mut socket = self.write.lock().expect("write");
+        if self.plain_udp.is_none() {
             // A Mux UDP lane writes an empty datagram as zero bytes.
             return match socket.write(buf) {
                 Ok(0) if !buf.is_empty() => Err(PlaneFault::Closed),
                 Ok(n) => Ok(n),
                 Err(error) => Err(map_io(error)),
             };
-        };
-        if self.finish_unsent(frames)? {
-            return Ok(buf.len());
         }
-        if !kerlico_vless::UdpFraming::Plain.carries(buf) {
-            return Ok(buf.len());
-        }
-        let payload = encode_udp(buf).map_err(|_| PlaneFault::Transport)?;
-        let mut rest = payload;
-        self.write_vec(&mut rest)?;
-        if !rest.is_empty() {
-            *frames.unsent.lock().expect("unsent") = rest;
-            return Err(PlaneFault::Again);
-        }
-        Ok(buf.len())
+        kerlico_vless::write_udp(&mut *socket, buf).map_err(|error| {
+            *socket = Link::Closed;
+            map_io(error)
+        })
     }
 
     fn write_datagram_to_user(&self, buf: &[u8], source: SocketAddr) -> Result<usize, PlaneFault> {
-        let socket = self.write.lock().expect("write");
-        if let Link::Mux(lane) = &*socket {
-            if lane.datagrams.is_some() {
-                let address = match source.ip() {
-                    std::net::IpAddr::V4(ip) => kerlico_vless::Addr::V4(ip),
-                    std::net::IpAddr::V6(ip) => kerlico_vless::Addr::V6(ip),
-                };
-                return lane.push_to(buf, Some(&(address, source.port()))).map_err(map_io);
-            }
-        }
-        drop(socket);
-        self.write_to_user(buf)
+        self.send_datagram(buf, Some(source)).map(|sent| sent.unwrap_or(buf.len()))
+    }
+
+    fn forward_datagram(&self, buf: &[u8], source: Option<SocketAddr>) -> Result<usize, PlaneFault> {
+        self.send_datagram(buf, source)?.ok_or(PlaneFault::Again)
     }
 
     fn raw_read(&self) -> Option<TcpStream> {
@@ -3403,11 +3456,26 @@ impl InboundStream for Stream {
 }
 
 impl Stream {
+    fn send_datagram(&self, buf: &[u8], source: Option<SocketAddr>) -> Result<Option<usize>, PlaneFault> {
+        if self.plain_udp.is_some() && !kerlico_vless::UdpFraming::Plain.carries(buf) { return Ok(None); }
+        let socket = self.write.lock().expect("write");
+        if let Link::Mux(lane) = &*socket {
+            let target = source.filter(|_| lane.datagrams.is_some()).map(|source| {
+                let address = match source.ip() {
+                    std::net::IpAddr::V4(ip) => kerlico_vless::Addr::V4(ip),
+                    std::net::IpAddr::V6(ip) => kerlico_vless::Addr::V6(ip),
+                };
+                (address, source.port())
+            });
+            return lane.try_push_to(buf, target.as_ref().or(lane.reply_target.as_ref())).map_err(map_io);
+        }
+        drop(socket);
+        self.write_to_user(buf).map(Some)
+    }
     fn new(read: Link, write: Link, plain_udp: bool, prefix: Vec<u8>) -> Self {
         let (read, plain_udp) = if plain_udp {
             (read, Some(DatagramFrames {
                 pending: Mutex::new(prefix),
-                unsent: Mutex::new(Vec::new()),
             }))
         } else if !prefix.is_empty() {
             (Link::Prefix(Box::new(read), prefix.into()), None)
@@ -3435,41 +3503,6 @@ impl Stream {
         // Check before clone_tcp, which may flush the initial response.
         if !link.is_tcp() { return None; }
         link.clone_tcp()
-    }
-
-    fn finish_unsent(&self, frames: &DatagramFrames) -> Result<bool, PlaneFault> {
-        let mut unsent = frames.unsent.lock().expect("unsent");
-        if unsent.is_empty() {
-            return Ok(false);
-        }
-        let mut rest = std::mem::take(&mut *unsent);
-        drop(unsent);
-        self.write_vec(&mut rest)?;
-        if rest.is_empty() {
-            return Ok(true);
-        }
-        *frames.unsent.lock().expect("unsent") = rest;
-        Err(PlaneFault::Again)
-    }
-
-    fn write_vec(&self, rest: &mut Vec<u8>) -> Result<(), PlaneFault> {
-        let mut socket = self.write.lock().expect("write");
-        while !rest.is_empty() {
-            match socket.write(rest) {
-                Ok(0) => return Err(PlaneFault::Closed),
-                Ok(n) => {
-                    rest.drain(..n);
-                }
-                Err(error) => {
-                    let fault = map_io(error);
-                    if fault == PlaneFault::Again {
-                        return Ok(());
-                    }
-                    return Err(fault);
-                }
-            }
-        }
-        Ok(())
     }
 
     fn read_packet(&self, frames: &DatagramFrames, buf: &mut [u8]) -> Result<usize, PlaneFault> {
@@ -3608,6 +3641,25 @@ mod tests {
             }
             client.join().unwrap();
         }
+    }
+
+    #[test]
+    fn raw_response_fin_preserves_pending_header_and_later_upload() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let stream = Stream::new(Link::Tcp(tcp.try_clone().unwrap()),
+            Link::Response(Box::new(Link::Tcp(tcp)), vec![0, 0]), false, Vec::new());
+        assert_eq!(stream.finish_to_user(), Ok(true));
+        let mut header = Vec::new();
+        peer.read_to_end(&mut header).unwrap();
+        assert_eq!(header, [0, 0]);
+        peer.write_all(b"x").unwrap();
+        let mut tail = [0];
+        assert_eq!(stream.read_from_user(&mut tail), Ok(1));
+        assert_eq!(tail, *b"x");
     }
 
     #[test]
@@ -5935,6 +5987,16 @@ mod tests {
         assert!(matches!(inbound.accept(), Err(OpenError::Again)), "taking over the session opens no second flow");
         let end = read_frame(&mut first);
         assert_eq!((end.id, end.status), (3, END), "the earlier carrier learns its session left");
+        let mut frames = kerlico_vless::encode_mux(&MuxFrame {
+            id: 3, status: KEEP, option: DATA, payload: b"stale".to_vec(), ..MuxFrame::default()
+        });
+        frames.extend(kerlico_vless::encode_mux(&kerlico_vless::session_frame(5, true, 80, "barrier.test", b"ok")));
+        first.inner_mut().write_all(&frames).unwrap();
+        assert_eq!(wait_handoff(&mut *inbound).destination().host(), "barrier.test");
+        second.inner_mut().write_all(&kerlico_vless::encode_mux(&MuxFrame {
+            id: 9, status: KEEP, option: DATA, payload: b"current".to_vec(), ..MuxFrame::default()
+        })).unwrap();
+        assert_eq!(read_datagram(&*stream), Ok(b"current".to_vec()), "a superseded carrier cannot inject a late packet");
         assert_eq!(stream.write_to_user(b"back").unwrap(), 4);
         let reply = read_frame(&mut second);
         assert_eq!((reply.id, reply.payload), (9, b"back".to_vec()), "replies follow the new carrier and session id");
@@ -5949,6 +6011,91 @@ mod tests {
         assert_eq!(stream.write_to_user(b"again").unwrap(), 5);
         let reply = read_frame(&mut third);
         assert_eq!((reply.id, reply.payload), (4, b"again".to_vec()));
+    }
+
+    #[test]
+    fn a_download_keeps_an_otherwise_idle_mux_carrier_alive() {
+        let writer = MuxUplink::default();
+        let read = Instant::now() - MUX_IDLE;
+        writer.send(&MuxFrame { id: 7, status: KEEP, option: DATA, payload: vec![1], ..MuxFrame::default() }).unwrap();
+        assert!(mux_idle(read, &writer, Instant::now()), "queued data makes no progress");
+        writer.close();
+        let mut wire = Vec::new();
+        writer.run(&mut wire);
+        let sent = writer.last_write().unwrap();
+        assert_eq!(decode_mux(&wire).unwrap().0.payload, [1]);
+        assert!(!mux_idle(read, &writer, sent + MUX_IDLE - Duration::from_millis(1)));
+        assert!(mux_idle(read, &writer, sent + MUX_IDLE));
+        assert!(!mux_idle(sent + MUX_IDLE, &writer, sent + MUX_IDLE));
+    }
+
+    #[test]
+    fn full_udp_target_keeps_the_carrier_readable() {
+        let (mut inbound, port) = xudp_inbound();
+        let mut carrier = xudp_carrier(port, ALICE, 3, None, b"first");
+        let stream = wait_handoff(&mut *inbound).stream();
+        let packet = |payload: &[u8]| kerlico_vless::encode_mux(&MuxFrame {
+            id: 3, status: KEEP, option: DATA, payload: payload.to_vec(), ..MuxFrame::default()
+        });
+        let mut frames = packet(b"queued").repeat(255);
+        frames.extend(packet(b"overflow"));
+        frames.extend(kerlico_vless::encode_mux(&kerlico_vless::session_frame(5, true, 80, "after.test", b"next")));
+        carrier.inner_mut().write_all(&frames).unwrap();
+        let other = wait_handoff(&mut *inbound);
+        assert_eq!(other.destination().host(), "after.test");
+        assert_eq!(read_datagram(&*other.stream()), Ok(b"next".to_vec()));
+        assert_eq!(read_datagram(&*stream), Ok(b"first".to_vec()));
+        for _ in 0..255 { assert_eq!(read_datagram(&*stream), Ok(b"queued".to_vec())); }
+        carrier.inner_mut().write_all(&packet(b"tail")).unwrap();
+        assert_eq!(read_datagram(&*stream), Ok(b"tail".to_vec()));
+    }
+
+    #[test]
+    fn mux_udp_budget_returns_only_after_reading_a_whole_packet() {
+        let sessions = XudpSessions::default();
+        let (_session, lane) = detached_xudp(&sessions, 1, Instant::now());
+        for _ in 0..128 { lane.enqueue(vec![1; 8192]); }
+        assert!(lane.pull(&mut [0; 8]).is_err());
+        lane.enqueue(vec![2]);
+        let mut packet = [0; 8192];
+        assert_eq!(lane.pull(&mut packet).unwrap(), 8192);
+        lane.enqueue(vec![3]);
+        for _ in 1..128 { assert_eq!(lane.pull(&mut packet).unwrap(), 8192); }
+        assert_eq!(lane.pull(&mut packet).unwrap(), 1);
+        assert_eq!(packet[0], 3);
+    }
+
+    #[test]
+    fn mux_end_invalidates_outstanding_udp_but_preserves_resumable_xudp() {
+        for global_id in [None, Some(0x5eed)] {
+            let (mut inbound, port) = xudp_inbound();
+            let mut carrier = xudp_carrier(port, ALICE, 3, global_id, b"one");
+            let mut sniffed = wait_handoff(&mut *inbound);
+            assert_eq!(sniffed.read_into_prefix(&mut [0; 8]), Ok(3));
+            for port in [20091, 20092] {
+                let packet = MuxFrame {
+                    id: 3, status: KEEP, option: DATA, network: 2, port,
+                    address: Some(Addr::V4(Ipv4Addr::LOCALHOST)),
+                    payload: b"two".to_vec(), global_id: None,
+                };
+                carrier.inner_mut().write_all(&kerlico_vless::encode_mux(&packet)).unwrap();
+            }
+            let end = MuxFrame { id: 3, status: END, ..MuxFrame::default() };
+            carrier.inner_mut().write_all(&kerlico_vless::encode_mux(&end)).unwrap();
+            // END is acknowledged only after the lane has closed or detached.
+            let ack = read_frame(&mut carrier);
+            assert_eq!((ack.id, ack.status), (3, END));
+            let stream = sniffed.stream();
+            if global_id.is_some() {
+                assert_eq!(read_datagram(&*stream), Ok(b"one".to_vec()));
+                assert_eq!(read_datagram(&*stream), Ok(b"two".to_vec()));
+                assert_eq!(inbound.accept().unwrap().destination().port(), 20092);
+            } else {
+                assert_eq!(read_datagram(&*stream), Err(PlaneFault::Closed));
+                assert_eq!(read_datagram(&*stream), Err(PlaneFault::Closed));
+                assert!(matches!(inbound.accept(), Err(OpenError::Again)));
+            }
+        }
     }
 
     #[test]
@@ -6035,6 +6182,56 @@ mod tests {
         assert_eq!(read_datagram(&*alice.stream()), Ok(b"alice".to_vec()));
     }
 
+    #[test]
+    fn revoked_mux_keeps_only_previously_accepted_targets() {
+        let (mut inbound, port) = xudp_inbound();
+        let mut socket = xudp_carrier(port, ALICE, 3, Some(0x5eed), b"one");
+        let stream = wait_handoff(&mut *inbound).stream();
+        assert_eq!(read_datagram(&*stream), Ok(b"one".to_vec()));
+        let mut send = |id, status, port, payload: &[u8]| {
+            let frame = MuxFrame {
+                id, status, option: DATA, network: 2, port,
+                address: Some(Addr::V4(Ipv4Addr::LOCALHOST)),
+                payload: payload.to_vec(), global_id: None,
+            };
+            socket.inner_mut().write_all(&kerlico_vless::encode_mux(&frame)).unwrap();
+        };
+        // Receiving the following packet on the accepted target confirms
+        // that the preceding target has already reached the accept queue.
+        send(3, KEEP, 20092, b"queued");
+        send(3, KEEP, 20091, b"before");
+        assert_eq!(read_datagram(&*stream), Ok(b"before".to_vec()));
+
+        let email = UserEmail::parse("alice").unwrap();
+        inbound.remove_user(&email).unwrap();
+        let mut account = Settings::default();
+        account.insert_text("id", ALICE);
+        inbound.add_user(&email, &account).unwrap();
+        send(3, KEEP, 20093, b"new target");
+        send(5, NEW, 20094, b"new session");
+        send(3, KEEP, 20091, b"after");
+        assert_eq!(read_datagram(&*stream), Ok(b"after".to_vec()));
+        assert!(matches!(inbound.accept(), Err(OpenError::Again)));
+    }
+
+    #[test]
+    fn replacing_a_user_separates_xudp_even_with_the_same_global_id() {
+        let (mut inbound, port) = xudp_inbound();
+        let mut first = xudp_carrier(port, ALICE, 3, Some(0x5eed), b"old");
+        let old = wait_handoff(&mut *inbound).stream();
+        assert_eq!(read_datagram(&*old), Ok(b"old".to_vec()));
+        let mut account = Settings::default();
+        account.insert_text("id", "replacement");
+        inbound.add_user(&UserEmail::parse("alice").unwrap(), &account).unwrap();
+        let mut second = xudp_carrier(port, "replacement", 9, Some(0x5eed), b"new");
+        let fresh = wait_handoff(&mut *inbound).stream();
+        assert_eq!(read_datagram(&*fresh), Ok(b"new".to_vec()));
+        assert_eq!(fresh.write_to_user(b"second"), Ok(6));
+        assert_eq!(read_frame(&mut second).payload, b"second");
+        assert_eq!(old.write_to_user(b"first"), Ok(5));
+        assert_eq!(read_frame(&mut first).payload, b"first");
+    }
+
     fn xudp_key(global_id: u64) -> XudpKey {
         (UserEmail::parse("alice").unwrap(), NonZeroU64::new(global_id).unwrap())
     }
@@ -6043,7 +6240,8 @@ mod tests {
     /// until it has waited a minute.
     fn detached_xudp(xudp: &XudpSessions, global_id: u64, since: Instant) -> (Arc<Mutex<MuxSession>>, Arc<MuxLane>) {
         let destination = Destination::new("127.0.0.1", 53, Transport::Udp).unwrap();
-        let session = attach_xudp(xudp, xudp_key(global_id), destination, Route::Detached(since));
+        let active = std::sync::atomic::AtomicBool::new(true);
+        let session = attach_xudp(xudp, &active, xudp_key(global_id), destination, Route::Detached(since)).unwrap();
         let route = session.lock().unwrap().route.clone();
         let lane = Arc::new(MuxLane {
             plain: Mutex::default(), packets: Mutex::default(), datagram: true, cv: Condvar::new(),

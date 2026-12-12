@@ -11,6 +11,21 @@ pub(crate) struct Plan {
 }
 impl Plan {
     pub fn parse(host: &str, port: u16, settings: &Settings) -> Result<Self, OpenError> {
+        if settings.keys().any(|key| {
+            !matches!(
+                key,
+                "username"
+                    | "password"
+                    | "transport"
+                    | "portRange"
+                    | "mtu"
+                    | "multiplexing"
+                    | "handshakeMode"
+                    | "lowEntropyMode"
+            )
+        }) {
+            return Err(OpenError::Settings);
+        }
         if host.is_empty()
             || host.len() > 255
             || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())

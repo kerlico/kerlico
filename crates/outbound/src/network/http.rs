@@ -22,7 +22,7 @@ fn exchange_with_tls(
     connection: NetworkConnection,
     tls: Option<Arc<rustls::ClientConfig>>,
 ) -> io::Result<HttpResponse> {
-    std::thread::spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -33,7 +33,7 @@ fn exchange_with_tls(
                     io::Error::new(io::ErrorKind::TimedOut, "HTTP metadata request timed out")
                 })?
         })
-    })
+    })?
     .join()
     .map_err(|_| io::Error::other("HTTP metadata worker panicked"))?
 }

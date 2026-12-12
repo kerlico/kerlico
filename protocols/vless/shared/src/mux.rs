@@ -61,6 +61,7 @@ pub struct MuxUplink {
 struct Uplink {
     frames: VecDeque<Vec<u8>>,
     bytes: usize,
+    last_write: Option<Instant>,
     /// Takes no more frames; the writer drains what is queued and stops.
     closed: bool,
 }
@@ -124,6 +125,12 @@ impl MuxUplink {
         self.queue.lock().expect("mux uplink").closed
     }
 
+    /// Last progress on the carrier itself. Merely queuing a frame or
+    /// retrying a stalled write must not keep an idle carrier alive.
+    pub fn last_write(&self) -> Option<Instant> {
+        self.queue.lock().expect("mux uplink").last_write
+    }
+
     /// The carrier's writer thread. Writes the queued frames to `link` in order until the uplink
     /// is closed and drained or a write fails, and leaves the uplink closed.
     pub fn run(&self, mut link: impl io::Write) {
@@ -158,7 +165,10 @@ impl MuxUplink {
         while !frame.is_empty() {
             match link.write(frame) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => frame = &frame[n..],
+                Ok(n) => {
+                    self.queue.lock().expect("mux uplink").last_write = Some(Instant::now());
+                    frame = &frame[n..];
+                }
                 Err(error) if retry(&error) => {}
                 Err(error) => return Err(error),
             }
@@ -321,6 +331,14 @@ pub fn encode_mux(frame: &MuxFrame) -> Vec<u8> {
 }
 
 pub fn decode_mux(buf: &[u8]) -> Result<(MuxFrame, usize), HeaderError> {
+    let (mut frame, header, len) = decode_mux_header(buf)?;
+    let used = header + len;
+    frame.payload = buf.get(header..used).ok_or(HeaderError::Short)?.to_vec();
+    Ok((frame, used))
+}
+
+/// Metadata including the optional payload length, without requiring payload bytes.
+pub(crate) fn decode_mux_header(buf: &[u8]) -> Result<(MuxFrame, usize, usize), HeaderError> {
     if buf.len() < 2 {
         return Err(HeaderError::Short);
     }
@@ -359,22 +377,18 @@ pub fn decode_mux(buf: &[u8]) -> Result<(MuxFrame, usize), HeaderError> {
         }
     }
     let mut consumed = 2 + meta_len;
-    let mut payload = Vec::new();
+    let mut len = 0;
     if option & DATA != 0 {
         if buf.len() < consumed + 2 {
             return Err(HeaderError::Short);
         }
-        let len = u16::from_be_bytes([buf[consumed], buf[consumed + 1]]) as usize;
+        len = u16::from_be_bytes([buf[consumed], buf[consumed + 1]]) as usize;
         consumed += 2;
-        if buf.len() < consumed + len {
-            return Err(HeaderError::Short);
-        }
-        payload = buf[consumed..consumed + len].to_vec();
-        consumed += len;
     }
     Ok((
-        MuxFrame { id, status, option, network, port, address, payload, global_id },
+        MuxFrame { id, status, option, network, port, address, payload: Vec::new(), global_id },
         consumed,
+        len,
     ))
 }
 
@@ -540,6 +554,22 @@ mod tests {
 
     fn keep(id: u16, len: usize) -> MuxFrame {
         MuxFrame { id, status: KEEP, option: DATA, payload: vec![7; len], ..MuxFrame::default() }
+    }
+
+    #[test]
+    fn uplink_idle_clock_tracks_partial_progress_but_not_stalled_writes() {
+        let uplink = MuxUplink::default();
+        uplink.send(&keep(1, 12)).unwrap();
+        assert!(uplink.last_write().is_none());
+        let mut buf = [0; 2];
+        let start = Instant::now();
+        let result = uplink.write_frame(&mut &mut buf[..], b"hello");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        let progress = uplink.last_write().unwrap();
+        assert!(progress >= start);
+        assert_eq!(&buf, b"he");
+        assert!(uplink.write_frame(&mut &mut buf[..0], b"llo").is_err());
+        assert_eq!(uplink.last_write(), Some(progress));
     }
 
     #[test]

@@ -331,6 +331,12 @@ impl Inner {
         }
     }
 
+    fn reader_left(&self) {
+        if self.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.wake_background();
+        }
+    }
+
     /// The receive side was let go: if a stream reader is waiting for it, wake one so it reads.
     fn wake_follower(&self) {
         if self.followers.load(Ordering::Acquire) == 0 {
@@ -350,13 +356,21 @@ impl Inner {
     /// Queues one item. `sync` waits for a turn in the queue bound and returns once the socket
     /// took the bytes; otherwise the bytes are left for the current writer or the helper.
     fn submit(self: &Arc<Self>, item: Out<'_>, sync: bool) -> io::Result<()> {
-        if self.native.is_some() { return native::submit(self, item, sync); }
+        self.submit_for(item, sync, None)
+    }
+
+    fn send_data(self: &Arc<Self>, core: &Arc<Core>, data: &[u8]) -> io::Result<()> {
+        self.submit_for(Out::Frames { cmd: CMD_PSH, sid: core.sid, data }, true, Some(core))
+    }
+
+    fn submit_for(self: &Arc<Self>, item: Out<'_>, sync: bool, core: Option<&Arc<Core>>) -> io::Result<()> {
+        if self.native.is_some() { return native::submit(self, item, sync, core); }
         let mut tx = self.lock_tx();
         if tx.dead.is_some() {
             return Err(closed_error());
         }
         if sync {
-            tx = self.wait_room(tx)?;
+            tx = self.wait_room(tx, core)?;
         }
         let grown = match tx.put(item, &self.padding, &self.kernel) {
             Ok(grown) => grown,
@@ -418,7 +432,10 @@ impl Inner {
     }
 
     /// Waits, in arrival order, until the queued bytes are under the bound.
-    fn wait_room<'a>(&'a self, mut tx: MutexGuard<'a, Tx>) -> io::Result<MutexGuard<'a, Tx>> {
+    fn wait_room<'a>(&'a self, mut tx: MutexGuard<'a, Tx>, core: Option<&Arc<Core>>) -> io::Result<MutexGuard<'a, Tx>> {
+        if core.is_some_and(|core| core.is_closed()) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let has_room = |tx: &Tx| tx.pending() == 0 || tx.pending() < tx.rate.limit();
         let queued = tx.waiters.iter().any(|waiter| waiter.end.is_none());
         if !queued && has_room(&tx) {
@@ -432,6 +449,11 @@ impl Inner {
             if tx.dead.is_some() {
                 remove_waiter(&mut tx, ticket);
                 return Err(closed_error());
+            }
+            if core.is_some_and(|core| core.is_closed()) {
+                remove_waiter(&mut tx, ticket);
+                wake_room(&mut tx);
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
             let first = tx.waiters.iter().find(|waiter| waiter.end.is_none()).map(|waiter| waiter.ticket);
             if first == Some(ticket) && has_room(&tx) {
@@ -659,7 +681,7 @@ struct Rx {
     next_task_reader: u64,
 }
 
-struct Core {
+pub(crate) struct Core {
     sid: u32,
     rx: Mutex<Rx>,
     data_cv: Condvar,
@@ -700,6 +722,7 @@ impl Core {
     /// The far side closed the stream, or the session ended (mihomo `closeLocally`).
     fn finish(&self, error: Option<String>) {
         self.remote_closed.store(true, Ordering::Release);
+        self.release_writers();
         let legs = {
             let mut rx = self.rx.lock().expect("rx");
             rx.eof = true;
@@ -707,7 +730,7 @@ impl Core {
                 rx.error = error;
             }
             self.data_cv.notify_all();
-            self.space_cv.notify_all();
+            self.release_space(&mut rx);
             for (_, waker) in rx.task_readers.drain(..) { waker.wake(); }
             match std::mem::replace(&mut rx.parse, Parse::Data) {
                 Parse::Uot(uot) => uot.legs.into_values().collect(),
@@ -721,10 +744,35 @@ impl Core {
         self.run_hook();
     }
 
+    fn is_closed(&self) -> bool {
+        self.local_closed.load(Ordering::Acquire) || self.remote_closed.load(Ordering::Acquire)
+    }
+
+    fn release_writers(&self) {
+        let Some(inner) = self.session.upgrade() else { return; };
+        if inner.closed.load(Ordering::Acquire) {
+            return; // Closing the session already wakes every writer.
+        }
+        if inner.native.is_some() {
+            native::release_writers(&inner, self);
+        } else {
+            let tx = inner.lock_tx();
+            for waiter in tx.waiters.iter().filter(|waiter| waiter.end.is_none()) {
+                waiter.cv.notify_one();
+            }
+        }
+    }
+
     /// The stream's reader starts counting as one of the session's readers.
     fn start_reading(&self, inner: &Inner) {
-        if self.reader.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            inner.readers.fetch_add(1, Ordering::AcqRel);
+        if self.reader.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        // Publish the count before the stream can release it. A concurrent
+        // FIN or a second reader can win the transition while we increment.
+        inner.readers.fetch_add(1, Ordering::AcqRel);
+        if self.reader.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            inner.reader_left();
         }
     }
 
@@ -736,8 +784,21 @@ impl Core {
             return;
         }
         if let Some(inner) = self.session.upgrade() {
-            if inner.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
-                inner.wake_background();
+            inner.reader_left();
+        }
+    }
+
+    /// Closing a stream also releases a PSH suspended on its full queue.
+    /// Both the idle task and a different stream's reader can be waiting.
+    fn release_space(&self, rx: &mut Rx) {
+        if rx.reader_waiting {
+            rx.reader_waiting = false;
+            self.space_cv.notify_all();
+            if let Some(inner) = self.session.upgrade() {
+                if let Some(native) = &inner.native {
+                    native.read_notify.notify_one();
+                    native.space_notify.notify_waiters();
+                }
             }
         }
     }
@@ -837,19 +898,21 @@ impl Stream {
         let deadline = Instant::now() + wait;
         let session = &self.session;
         loop {
-            {
-                let mut rx = self.core.rx.lock().expect("rx");
-                if let Some(result) = self.take(&mut rx, target.buffer()) {
-                    drop(rx);
-                    if let Ok(n) = result { target.buffered(n); }
-                    return result;
-                }
+            // Keep the queue locked until we try (never wait for) the socket.
+            // Otherwise its previous owner could queue our data or FIN and
+            // leave us blocking on a fresh read with that result already here.
+            let mut rx = self.core.rx.lock().expect("rx");
+            if let Some(result) = self.take(&mut rx, target.buffer()) {
+                drop(rx);
+                if let Ok(n) = result { target.buffered(n); }
+                return result;
             }
             let now = Instant::now();
             if now >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             if let Ok(mut side_slot) = session.rx.try_lock() {
+                drop(rx);
                 let side = side_slot.as_mut().expect("synchronous receive owner");
                 if side.ended {
                     drop(side_slot);
@@ -861,7 +924,7 @@ impl Stream {
                     }
                     return Err(closed_error());
                 }
-                let mut direct = Direct::reader(self.core.sid, target.buffer().len());
+                let mut direct = Direct::reader(&self.core, target.buffer().len());
                 let alive = pump(session, side, &mut direct);
                 let ended = !matches!(alive, Ok(true));
                 // Parsing and decryption have finished for this batch. Holding
@@ -887,17 +950,14 @@ impl Stream {
                 }
                 continue;
             }
-            // Someone else holds the socket: wait for it to hand over data or the socket.
-            let mut rx = self.core.rx.lock().expect("rx");
-            if let Some(result) = self.take(&mut rx, target.buffer()) {
-                drop(rx);
-                if let Ok(n) = result { target.buffered(n); }
-                return result;
-            }
+            // Recheck after registering, in case the owner released the socket
+            // without delivering any bytes between try_lock and registration.
             session.followers.fetch_add(1, Ordering::AcqRel);
             rx.app_waiting = true;
-            let slice = (deadline - now).min(Duration::from_millis(20));
-            rx = self.core.data_cv.wait_timeout(rx, slice).expect("rx").0;
+            if session.rx.try_lock().is_err() {
+                let slice = (deadline - now).min(Duration::from_millis(20));
+                rx = self.core.data_cv.wait_timeout(rx, slice).expect("rx").0;
+            }
             rx.app_waiting = false;
             session.followers.fetch_sub(1, Ordering::AcqRel);
         }
@@ -907,14 +967,7 @@ impl Stream {
     fn take(&self, rx: &mut Rx, buf: &mut [u8]) -> Option<io::Result<usize>> {
         if !rx.queue.is_empty() {
             let n = rx.queue.pop(buf);
-            if rx.reader_waiting {
-                rx.reader_waiting = false;
-                self.core.space_cv.notify_one();
-                if let Some(native) = &self.session.native {
-                    native.read_notify.notify_one();
-                    native.space_notify.notify_waiters();
-                }
-            }
+            self.core.release_space(rx);
             return Some(Ok(n));
         }
         if let Some(error) = &rx.error {
@@ -932,7 +985,7 @@ impl Stream {
     /// Sends `data` as PSH frames and returns once the socket took them. A FIN from the peer ends
     /// writing too: AnyTLS has no half-close.
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
-        if self.core.local_closed.load(Ordering::Acquire) || self.core.remote_closed.load(Ordering::Acquire) {
+        if self.core.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if data.is_empty() {
@@ -945,11 +998,11 @@ impl Stream {
             (tx.send_padding, tx.rate.limit() as usize)
         };
         if padding {
-            return self.session.submit(Out::Frames { cmd: CMD_PSH, sid: self.core.sid, data }, true);
+            return self.session.send_data(&self.core, data);
         }
         let piece = (limit / MAX_DATA).max(1) * MAX_DATA;
         for chunk in data.chunks(piece) {
-            self.session.submit(Out::Frames { cmd: CMD_PSH, sid: self.core.sid, data: chunk }, true)?;
+            self.session.send_data(&self.core, chunk)?;
         }
         Ok(())
     }
@@ -959,11 +1012,12 @@ impl Stream {
         if self.core.local_closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.core.release_writers();
         let legs = {
             let mut rx = self.core.rx.lock().expect("rx");
             rx.queue.clear();
             self.core.data_cv.notify_all();
-            self.core.space_cv.notify_all();
+            self.core.release_space(&mut rx);
             for (_, waker) in rx.task_readers.drain(..) { waker.wake(); }
             match std::mem::replace(&mut rx.parse, Parse::Data) {
                 Parse::Uot(uot) => uot.legs.into_values().collect(),
@@ -973,7 +1027,15 @@ impl Stream {
         for leg in legs {
             leg.close();
         }
-        let removed = self.session.streams.lock().expect("streams").remove(&self.core.sid).is_some();
+        let removed = {
+            let mut streams = self.session.streams.lock().expect("streams");
+            if streams.get(&self.core.sid).is_some_and(|core| Arc::ptr_eq(core, &self.core)) {
+                streams.remove(&self.core.sid);
+                true
+            } else {
+                false
+            }
+        };
         if removed && !self.core.remote_closed.load(Ordering::Acquire) {
             let _ = self.session.submit(Out::Frames { cmd: CMD_FIN, sid: self.core.sid, data: &[] }, false);
         }
@@ -1113,13 +1175,22 @@ impl Leg {
         packet.extend_from_slice(&len.to_be_bytes());
         packet.extend_from_slice(payload);
         // Tx emits all PSH frames of a datagram together, even if there are replies on other legs.
-        self.session.submit(Out::Frames { cmd: CMD_PSH, sid: self.stream.sid, data: &packet }, true)
+        self.session.send_data(&self.stream, &packet)
     }
 }
 
 impl Drop for Leg {
     fn drop(&mut self) {
         self.core.close();
+        // A long-lived UoT stream can visit many destinations. Release the
+        // queue with its owner, without removing a replacement for this key.
+        let mut rx = self.stream.rx.lock().expect("rx");
+        if let Parse::Uot(uot) = &mut rx.parse {
+            let key = Target::new(self.core.target.host.to_ascii_lowercase(), self.core.target.port);
+            if uot.legs.get(&key).is_some_and(|leg| Arc::ptr_eq(leg, &self.core)) {
+                uot.legs.remove(&key);
+            }
+        }
     }
 }
 
@@ -1279,7 +1350,7 @@ const DIRECT_PARTS: usize = 64;
 mod receive_tests;
 
 struct Direct {
-    sid: Option<u32>,
+    owner: Option<Arc<Core>>,
     delivered: bool,
     ranges: [std::ops::Range<usize>; DIRECT_PARTS],
     count: usize,
@@ -1294,13 +1365,13 @@ struct Direct {
 impl Direct {
     fn none() -> Self {
         Self {
-            sid: None, delivered: false, ranges: std::array::from_fn(|_| 0..0),
+            owner: None, delivered: false, ranges: std::array::from_fn(|_| 0..0),
             count: 0, bytes: 0, limit: 0, queued: false, blocked: false, needs_read: false, consumed: 0,
         }
     }
 
-    fn reader(sid: u32, limit: usize) -> Self {
-        Self { sid: Some(sid), limit, ..Self::none() }
+    fn reader(core: &Arc<Core>, limit: usize) -> Self {
+        Self { owner: Some(Arc::clone(core)), limit, ..Self::none() }
     }
 
     fn capture(&mut self, offset: Option<usize>, len: usize) -> usize {
@@ -1601,6 +1672,8 @@ impl Parser {
             inner.submit(Out::Frames { cmd: CMD_ALERT, sid: 0, data: b"client did not send its settings" }, false)?;
             return Ok(Next::StopAfterFlush);
         }
+        // A local close can retire the cached stream without a peer FIN.
+        self.last = None;
         let mut streams = inner.streams.lock().expect("streams");
         streams.entry(sid).or_insert_with(|| Arc::new(Core::new(sid, Parse::Addr(Vec::new()), Arc::downgrade(inner))));
         Ok(Next::Go)
@@ -1653,10 +1726,11 @@ impl Parser {
             }
         }
         let core = &self.last.as_ref().expect("stream").1;
-        if core.local_closed.load(Ordering::Acquire) {
+        if core.local_closed.load(Ordering::Acquire) || core.remote_closed.load(Ordering::Acquire) {
             return true;
         }
-        let own = direct.sid == Some(sid);
+        // FIN, SYN and the replacement stream's PSH can share a record.
+        let own = direct.owner.as_ref().is_some_and(|owner| Arc::ptr_eq(owner, core));
         let mut rx = core.rx.lock().expect("rx");
         if matches!(rx.parse, Parse::Data) {
             // Another receive owner may have queued an older prefix between
@@ -1669,10 +1743,20 @@ impl Parser {
         }
         let server = self.server.as_ref().expect("server");
         let parse = std::mem::replace(&mut rx.parse, Parse::Data);
-        let (parse, rest, close) = server_parse(inner, core, server, parse, chunk);
+        let mut ready = Openings::default();
+        let (parse, rest, close) = server_parse(parse, chunk, &mut ready);
         rx.parse = parse;
-        if close {
+        if rest.is_empty() {
             drop(rx);
+        } else {
+            direct.queued |= own;
+            direct.delivered |= own;
+            assert!(push_data(inner, core, rx, &rest, own), "newly addressed stream has room");
+        }
+        // An inbound can immediately drop a refused stream. Both Stream and
+        // Leg need the receive lock to unregister, so release it before dispatch.
+        ready.dispatch(inner, core, server);
+        if close {
             let core = Arc::clone(core);
             self.last = None;
             // An address mihomo cannot read ends the stream with FIN.
@@ -1681,12 +1765,6 @@ impl Parser {
                 let _ = inner.submit(Out::Frames { cmd: CMD_FIN, sid, data: &[] }, false);
             }
             core_finish_local(&core);
-            return true;
-        }
-        if !rest.is_empty() {
-            direct.queued |= own;
-            direct.delivered |= own;
-            assert!(push_data(inner, core, rx, &rest, own), "newly addressed stream has room");
         }
         true
     }
@@ -1701,7 +1779,7 @@ fn core_finish_local(core: &Arc<Core>) {
 /// thread delivering them is that stream's own reader (`own`).
 fn push_data(inner: &Inner, core: &Core, mut rx: MutexGuard<'_, Rx>, chunk: &[u8], own: bool) -> bool {
     loop {
-        if core.local_closed.load(Ordering::Acquire) || inner.closed.load(Ordering::Acquire) {
+        if core.local_closed.load(Ordering::Acquire) || rx.eof || inner.closed.load(Ordering::Acquire) {
             return true;
         }
         if own || rx.queue.is_empty() || rx.queue.len() + chunk.len() <= STREAM_RX_LIMIT {
@@ -1720,9 +1798,43 @@ fn push_data(inner: &Inner, core: &Core, mut rx: MutexGuard<'_, Rx>, chunk: &[u8
     true
 }
 
+#[derive(Default)]
+struct Openings {
+    synack: bool,
+    tcp: Option<Target>,
+    udp: Vec<(Arc<LegCore>, Option<Arc<DatagramSession>>)>,
+}
+
+impl Openings {
+    fn dispatch(self, inner: &Arc<Inner>, core: &Arc<Core>, server: &Server) {
+        // mihomo answers before the outbound is dialed.
+        if self.synack && inner.peer_version.load(Ordering::Acquire) >= 2 {
+            let _ = inner.submit(Out::Frames { cmd: CMD_SYNACK, sid: core.sid, data: &[] }, false);
+        }
+        if let Some(target) = self.tcp {
+            server.inbound.open(Opened {
+                user: server.user,
+                peer: server.peer,
+                target,
+                flow: Flow::Tcp(Stream { core: Arc::clone(core), session: Arc::clone(inner) }),
+            });
+        }
+        for (leg, datagrams) in self.udp {
+            server.inbound.open(Opened {
+                user: server.user,
+                peer: server.peer,
+                target: leg.target.clone(),
+                flow: Flow::Udp(Leg {
+                    core: leg, stream: Arc::clone(core), session: Arc::clone(inner), datagrams,
+                }),
+            });
+        }
+    }
+}
+
 /// Server side of a stream before it carries plain data: the address, then for UoT the request
 /// and the packets. Returns the next state, bytes for the application, and whether to close.
-fn server_parse(inner: &Arc<Inner>, core: &Arc<Core>, server: &Server, parse: Parse, chunk: &[u8]) -> (Parse, Vec<u8>, bool) {
+fn server_parse(parse: Parse, chunk: &[u8], ready: &mut Openings) -> (Parse, Vec<u8>, bool) {
     match parse {
         Parse::Data => (Parse::Data, chunk.to_vec(), false),
         Parse::Addr(mut acc) => {
@@ -1732,22 +1844,14 @@ fn server_parse(inner: &Arc<Inner>, core: &Arc<Core>, server: &Server, parse: Pa
                 Err(_) => (Parse::Data, Vec::new(), true),
                 Ok(Some((target, used))) => {
                     let rest = acc[used..].to_vec();
-                    // mihomo answers before the outbound is dialed.
-                    if inner.peer_version.load(Ordering::Acquire) >= 2 {
-                        let _ = inner.submit(Out::Frames { cmd: CMD_SYNACK, sid: core.sid, data: &[] }, false);
-                    }
+                    ready.synack = true;
                     if target.host == UOT_V2 {
-                        server_parse(inner, core, server, Parse::UotRequest(Vec::new()), &rest)
+                        server_parse(Parse::UotRequest(Vec::new()), &rest, ready)
                     } else if target.host == UOT_V1 {
                         let uot = Uot::new(None);
-                        server_parse(inner, core, server, Parse::Uot(Box::new(uot)), &rest)
+                        server_parse(Parse::Uot(Box::new(uot)), &rest, ready)
                     } else {
-                        server.inbound.open(Opened {
-                            user: server.user,
-                            peer: server.peer,
-                            target,
-                            flow: Flow::Tcp(Stream { core: Arc::clone(core), session: Arc::clone(inner) }),
-                        });
+                        ready.tcp = Some(target);
                         (Parse::Data, rest, false)
                     }
                 }
@@ -1765,34 +1869,32 @@ fn server_parse(inner: &Arc<Inner>, core: &Arc<Core>, server: &Server, parse: Pa
                     let connect = (acc[0] != 0).then_some(target);
                     let rest = acc[1 + used..].to_vec();
                     let uot = Uot::new(connect);
-                    server_parse(inner, core, server, Parse::Uot(Box::new(uot)), &rest)
+                    server_parse(Parse::Uot(Box::new(uot)), &rest, ready)
                 }
             }
         }
         Parse::Uot(mut uot) => {
             let ok = if uot.tail.is_empty() {
-                let used = uot_packets(inner, core, server, &mut uot, chunk);
+                let used = uot_packets(&mut uot, chunk, ready);
                 used.map(|used| uot.tail.extend_from_slice(&chunk[used..]))
             } else {
                 let mut tail = std::mem::take(&mut uot.tail);
                 tail.extend_from_slice(chunk);
-                let used = uot_packets(inner, core, server, &mut uot, &tail);
+                let used = uot_packets(&mut uot, &tail, ready);
                 used.map(|used| {
                     tail.copy_within(used.., 0);
                     tail.truncate(tail.len() - used);
                     uot.tail = tail;
                 })
             };
-            match ok {
-                Some(()) => (Parse::Uot(uot), Vec::new(), false),
-                None => (Parse::Data, Vec::new(), true),
-            }
+            // Keep the legs reachable so finish() also wakes them on a bad address.
+            (Parse::Uot(uot), Vec::new(), ok.is_none())
         }
     }
 }
 
 /// Hands out every whole packet in `bytes`; returns how many bytes were used, `None` on a bad address.
-fn uot_packets(inner: &Arc<Inner>, core: &Arc<Core>, server: &Server, uot: &mut Uot, bytes: &[u8]) -> Option<usize> {
+fn uot_packets(uot: &mut Uot, bytes: &[u8], ready: &mut Openings) -> Option<usize> {
     let mut used = 0;
     loop {
         let rest = &bytes[used..];
@@ -1816,25 +1918,164 @@ fn uot_packets(inner: &Arc<Inner>, core: &Arc<Core>, server: &Server, uot: &mut 
             Some(leg) if !leg.is_closed() => Arc::clone(leg),
             _ => {
                 let leg = Arc::new(LegCore {
-                    target: target.clone(),
+                    target,
                     connect: uot.connect.is_some(),
                     rx: Mutex::new(LegRx { queue: ByteQueue::new(), closed: false, waiting: false }),
                     cv: Condvar::new(),
                 });
                 uot.legs.insert(key, Arc::clone(&leg));
-                server.inbound.open(Opened {
-                    user: server.user,
-                    peer: server.peer,
-                    target,
-                    flow: Flow::Udp(Leg {
-                        core: Arc::clone(&leg), stream: Arc::clone(core), session: Arc::clone(inner),
-                        datagrams: uot.datagrams.clone(),
-                    }),
-                });
+                ready.udp.push((Arc::clone(&leg), uot.datagrams.clone()));
                 leg
             }
         };
         leg.push(payload);
         used += addr_len + 2 + len;
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct Listener {
+        tx: mpsc::Sender<Opened>,
+        reject_tcp: bool,
+    }
+
+    impl Inbound for Listener {
+        fn authenticate(&self, _: &[u8; 32]) -> bool { true }
+
+        fn open(&self, opened: Opened) {
+            if let Flow::Tcp(stream) = &opened.flow {
+                // Reject immediately. If the lock is still held, pass ownership
+                // out instead, so a regression fails the test without hanging it.
+                if self.reject_tcp && stream.core.rx.try_lock().is_ok() { return; }
+            }
+            self.tx.send(opened).unwrap();
+        }
+    }
+
+    fn fixture(reject_tcp: bool) -> (Arc<Inner>, TcpStream, Parser, mpsc::Receiver<Opened>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, peer) = listener.accept().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = Server { inbound: Arc::new(Listener { tx, reject_tcp }), peer, user: [0; 32] };
+        let padding = SchemeCell::new(crate::padding::Scheme::default_scheme());
+        let inner = Arc::new(Inner::new(Role::Server, Established::plaintext(socket), padding,
+            Parser::new(Role::Server, Some(server))).unwrap());
+        let mut parser = inner.rx.lock().unwrap().take().unwrap().parser;
+        parser.auth = None;
+        parser.settings_seen = true;
+        parser.syn(&inner, 1).unwrap();
+        (inner, other, parser, rx)
+    }
+
+    #[test]
+    fn inbound_can_reject_tcp_from_the_open_callback() {
+        let (inner, _peer, mut parser, rx) = fixture(true);
+        let mut bytes = Vec::new();
+        Target::new("example.test", 80).encode(Family::Socks, &mut bytes).unwrap();
+        bytes.extend_from_slice(b"prefix");
+        assert!(parser.deliver(&inner, 1, &bytes, &mut Direct::none(), None));
+        assert!(rx.try_recv().is_err(), "open callback still held the receive lock");
+        assert!(inner.streams.lock().unwrap().is_empty());
+        parser.syn(&inner, 1).unwrap();
+        assert!(parser.deliver(&inner, 1, &bytes, &mut Direct::none(), None));
+        assert!(inner.streams.lock().unwrap().is_empty(), "a stale cache swallowed the next SYN");
+    }
+
+    #[test]
+    fn fin_and_reused_id_in_one_record_keep_the_two_streams_isolated() {
+        let (inner, _peer, mut parser, rx) = fixture(false);
+        let mut address = Vec::new();
+        Target::new("example.test", 80).encode(Family::Socks, &mut address).unwrap();
+        assert!(parser.deliver(&inner, 1, &address, &mut Direct::none(), None));
+        let Flow::Tcp(old) = rx.try_recv().unwrap().flow else { panic!("expected TCP") };
+        let mut direct = Direct::reader(&old.core, 64);
+        let mut batch = Vec::new();
+        frame::push_data(&mut batch, 1, b"old");
+        frame::push_frame(&mut batch, CMD_FIN, 1, &[]);
+        frame::push_frame(&mut batch, CMD_SYN, 1, &[]);
+        frame::push_data(&mut batch, 1, &address);
+        frame::push_data(&mut batch, 1, b"new");
+        parser.feed(&inner, &batch, &mut direct, Some(0)).unwrap();
+        let Flow::Tcp(new) = rx.try_recv().unwrap().flow else { panic!("expected TCP") };
+        assert_eq!(direct.count, 1);
+        assert_eq!(&batch[direct.ranges[0].clone()], b"old");
+        let mut data = [0; 3];
+        assert_eq!(old.read_for(&mut data, Duration::from_secs(1)).unwrap(), 0);
+        assert_eq!(old.write(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        drop(old);
+        assert!(Arc::ptr_eq(&inner.streams.lock().unwrap()[&1], &new.core));
+        assert_eq!(new.read_for(&mut data, Duration::from_secs(1)).unwrap(), data.len());
+        assert_eq!(&data, b"new");
+    }
+
+    #[test]
+    fn closing_a_full_stream_wakes_the_receiver_and_resumes_the_next_frame() {
+        let (inner, _peer, mut parser, rx) = fixture(false);
+        let mut address = Vec::new();
+        Target::new("example.test", 80).encode(Family::Socks, &mut address).unwrap();
+        assert!(parser.deliver(&inner, 1, &address, &mut Direct::none(), None));
+        let Flow::Tcp(first) = rx.try_recv().unwrap().flow else { panic!("expected TCP") };
+        first.core.rx.lock().unwrap().queue.push(&vec![7; STREAM_RX_LIMIT]);
+        let mut batch = Vec::new();
+        frame::push_data(&mut batch, 1, b"blocked");
+        frame::push_frame(&mut batch, CMD_SYN, 2, &[]);
+        frame::push_data(&mut batch, 2, &address);
+        frame::push_data(&mut batch, 2, b"ok");
+        let mut space = Box::pin(inner.native.as_ref().unwrap().space_notify.notified());
+        assert!(!space.as_mut().enable());
+        let mut direct = Direct::none();
+        parser.feed(&inner, &batch, &mut direct, Some(0)).unwrap();
+        assert!(direct.blocked);
+        let offset = direct.consumed;
+        first.close();
+        assert!(space.as_mut().enable(), "receive owner still waiting for queue space");
+        parser.feed(&inner, &batch[offset..], &mut direct, Some(offset)).unwrap();
+        assert!(!direct.blocked);
+        let Flow::Tcp(second) = rx.try_recv().unwrap().flow else { panic!("expected TCP") };
+        let mut data = [0; 2];
+        assert_eq!(second.read_for(&mut data, Duration::from_secs(1)).unwrap(), data.len());
+        assert_eq!(&data, b"ok");
+    }
+
+    #[test]
+    fn uot_releases_departed_legs_and_drains_queued_packets_on_error() {
+        let (inner, _peer, mut parser, rx) = fixture(false);
+        let mut header = Vec::new();
+        Target::new(UOT_V1, 0).encode(Family::Socks, &mut header).unwrap();
+        assert!(parser.deliver(&inner, 1, &header, &mut Direct::none(), None));
+        let mut open = |port| {
+            let mut bytes = Vec::new();
+            Target::new("Mixed.Test", port).encode(Family::Uot, &mut bytes).unwrap();
+            bytes.extend_from_slice(&[0, 1, 42]);
+            assert!(parser.deliver(&inner, 1, &bytes, &mut Direct::none(), None));
+            let Flow::Udp(leg) = rx.try_recv().unwrap().flow else { panic!("expected UoT") };
+            leg
+        };
+        for port in 1..=16 {
+            let leg = open(port);
+            let core = Arc::downgrade(&leg.core);
+            drop(leg);
+            assert!(core.upgrade().is_none());
+        }
+        let first = open(1);
+        first.core.close();
+        let replacement = open(1);
+        drop(first);
+        {
+            let state = replacement.stream.rx.lock().unwrap();
+            let Parse::Uot(uot) = &state.parse else { panic!("expected UoT") };
+            assert_eq!(uot.legs.len(), 1);
+            assert!(Arc::ptr_eq(&uot.legs[&Target::new("mixed.test", 1)], &replacement.core));
+        }
+        assert!(parser.deliver(&inner, 1, &[0xff], &mut Direct::none(), None));
+        let mut data = [0];
+        assert_eq!(replacement.recv_for(&mut data, Duration::ZERO).unwrap(), 1);
+        assert_eq!(data, [42]);
+        assert_eq!(replacement.recv_for(&mut data, Duration::ZERO).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 }

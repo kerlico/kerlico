@@ -57,6 +57,7 @@ pub struct Proxy {
     shutdown: Mutex<()>,
 }
 
+#[derive(Default)]
 struct State {
     closed: AtomicBool,
     failed: AtomicBool,
@@ -67,7 +68,26 @@ struct State {
     wake: Condvar,
 }
 
+// The worker owns its shutdown registration even before the OS starts it.
+// A rejected spawn drops the closure and releases the duplicate socket.
+struct Registration {
+    state: Arc<State>,
+    id: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.state.sockets.lock().unwrap().remove(&self.id);
+    }
+}
+
 impl State {
+    fn register(self: &Arc<Self>, stream: &TcpStream) -> io::Result<Registration> {
+        let socket = stream.try_clone()?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.sockets.lock().unwrap().insert(id, socket);
+        Ok(Registration { state: self.clone(), id })
+    }
     fn stopped(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -93,35 +113,29 @@ impl Proxy {
             .iter()
             .map(|l| l.local_addr().map_err(|_| OpenError::Transport))
             .collect::<Result<Vec<_>, _>>()?;
-        let state = Arc::new(State {
-            closed: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            workers: Mutex::new(Vec::new()),
-            sockets: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(0),
-            wait_lock: Mutex::new(()),
-            wake: Condvar::new(),
-        });
-        let mut listeners = Vec::new();
+        // On partial startup failure Drop stops and joins every listener
+        // already started, including any workers it has accepted.
+        let mut proxy = Self {
+            state: Arc::new(State::default()),
+            client,
+            socks: socks_addrs,
+            http: http_addrs,
+            listeners: Mutex::new(Vec::new()),
+            shutdown: Mutex::new(()),
+        };
         for (listener, is_socks) in socks
             .into_iter()
             .map(|x| (x, true))
             .chain(http.into_iter().map(|x| (x, false)))
         {
-            let state = state.clone();
-            let client = client.clone();
-            listeners.push(thread::spawn(move || {
-                accept_loop(listener, client, state, is_socks)
-            }));
+            let state = proxy.state.clone();
+            let client = proxy.client.clone();
+            let task = thread::Builder::new()
+                .spawn(move || accept_loop(listener, client, state, is_socks))
+                .map_err(|_| OpenError::Transport)?;
+            proxy.listeners.get_mut().unwrap().push(task);
         }
-        Ok(Self {
-            state,
-            client,
-            socks: socks_addrs,
-            http: http_addrs,
-            listeners: Mutex::new(listeners),
-            shutdown: Mutex::new(()),
-        })
+        Ok(proxy)
     }
     pub fn socks5_addrs(&self) -> &[SocketAddr] {
         &self.socks
@@ -248,26 +262,23 @@ fn accept_loop(listener: TcpListener, client: Client, state: Arc<State>, is_sock
     while !state.stopped() {
         match listener.accept() {
             Ok((stream, _)) => {
-                let socket = match stream.try_clone() {
-                    Ok(socket) => socket,
-                    Err(_) => continue,
-                };
-                let id = state.next_id.fetch_add(1, Ordering::Relaxed);
-                state.sockets.lock().unwrap().insert(id, socket);
-                let state2 = state.clone();
+                let Ok(registration) = state.register(&stream) else { continue };
                 let client = client.clone();
-                let task = thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let task = thread::Builder::new().spawn(move || {
+                    let guard = registration;
+                    if stream.set_read_timeout(Some(Duration::from_millis(200))).is_err()
+                        || stream.set_write_timeout(Some(Duration::from_secs(10))).is_err()
+                    {
+                        return;
+                    }
                     // Without it, a reply written in two pieces waits for the application's
                     // delayed ACK (40 ms on Linux) before its second piece leaves.
                     let _ = stream.set_nodelay(true);
                     if is_socks {
-                        let _ = socks::serve(stream, client, state2.clone());
+                        let _ = socks::serve(stream, client, guard.state.clone());
                     } else {
-                        let _ = http::serve(stream, client, state2.clone());
+                        let _ = http::serve(stream, client, guard.state.clone());
                     }
-                    state2.sockets.lock().unwrap().remove(&id);
                 });
                 let mut workers = state.workers.lock().unwrap();
                 let mut index = 0;
@@ -278,8 +289,11 @@ fn accept_loop(listener: TcpListener, client: Client, state: Arc<State>, is_sock
                         index += 1;
                     }
                 }
-                workers.push(task);
+                if let Ok(task) = task {
+                    workers.push(task);
+                }
             }
+            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50))
             }
@@ -326,6 +340,22 @@ fn read_exact(stream: &mut TcpStream, data: &mut [u8], state: &State) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dropped_worker_releases_its_shutdown_socket() {
+        use std::io::Read;
+        let state = Arc::new(State::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let registration = state.register(&socket).unwrap();
+        let worker = move || drop((socket, registration));
+        assert_eq!(state.sockets.lock().unwrap().len(), 1);
+        drop(worker);
+        assert!(state.sockets.lock().unwrap().is_empty());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
     #[test]
     fn 校验端口和布尔值() {
         let mut s = Settings::default();

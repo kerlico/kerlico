@@ -272,6 +272,24 @@ impl TcpFlow {
         }
     }
 
+    /// Synchronous forwarding retries the same unacknowledged bytes on timeout.
+    /// One poll_write operation can complete at most one batch. The SS2022
+    /// writer retains its ciphertext and offset while pending and reports the
+    /// plaintext count only after draining it to TCP. Neither it nor the
+    /// transparent TCP relay needs a separate flush to deliver that batch.
+    pub fn write_some(&self, buf: &[u8], wait: Duration) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut writer = self.write.lock().expect("Shadowsocks TCP write");
+        let mut send = std::pin::pin!(writer.write(buf));
+        match send.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => block(wait, send),
+        }
+    }
+
+    /// Standalone clients cannot report partial progress through write_all.
     pub fn write(&self, buf: &[u8]) -> io::Result<()> {
         let mut writer = self.write.lock().expect("Shadowsocks TCP write");
         let mut send = std::pin::pin!(async {
@@ -280,10 +298,14 @@ impl TcpFlow {
         });
         // A writable socket can seal and send the data without entering the runtime.
         // Keep the same future when it blocks, including any partial write progress.
-        match send.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        let result = match send.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(result) => result,
             Poll::Pending => block(WRITE_WAIT, send),
+        };
+        if result.is_err() {
+            self.close();
         }
+        result
     }
 
     pub fn finish(&self) -> io::Result<()> {

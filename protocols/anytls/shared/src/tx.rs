@@ -36,6 +36,7 @@ pub(crate) struct Waiter {
 
 pub(crate) struct TaskWaiter {
     pub(crate) ticket: u64,
+    pub(crate) stream: Option<std::sync::Weak<crate::session::Core>>,
     pub(crate) end: Option<u64>,
     pub(crate) waker: Waker,
     pub(crate) woken: bool,
@@ -189,11 +190,12 @@ impl Tx {
 
     /// The client's first record: SHA-256 of the password, the padding length, zeros.
     pub(crate) fn put_auth(&mut self, hash: &[u8; 32], padding: i64, kernel: &Mutex<Kernel>) -> io::Result<()> {
+        let padding = u16::try_from(padding).map_err(|_| io::ErrorKind::InvalidInput)?;
         let before = self.out.len();
-        let mut plain = Vec::with_capacity(34 + padding.max(0) as usize);
+        let mut plain = Vec::with_capacity(34 + usize::from(padding));
         plain.extend_from_slice(hash);
-        plain.extend_from_slice(&(padding as u16).to_be_bytes());
-        plain.resize(plain.len() + padding.max(0) as usize, 0);
+        plain.extend_from_slice(&padding.to_be_bytes());
+        plain.resize(plain.len() + usize::from(padding), 0);
         self.write(&[&plain], 0, kernel)?;
         self.appended += (self.out.len() - before) as u64;
         Ok(())
@@ -255,7 +257,7 @@ impl Tx {
                 }
                 continue;
             }
-            let size = size as usize;
+            let size = usize::from(u16::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?);
             if rest.len() > size {
                 self.write(&[&rest[..size]], 0, kernel)?;
                 rest = &rest[size..];

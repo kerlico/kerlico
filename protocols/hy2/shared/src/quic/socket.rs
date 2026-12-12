@@ -140,6 +140,26 @@ impl StreamWait {
             *notified = false;
         }
     }
+
+    fn write_some(
+        &self,
+        send: &mut (impl tokio::io::AsyncWrite + Unpin),
+        buf: &[u8],
+        wait: Duration,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> io::Result<usize> {
+        use tokio::io::AsyncWriteExt;
+
+        // Quinn's single write is cancel-safe. A timed-out write_all could
+        // already have submitted a prefix that the relay would then resend.
+        self.wait(wait, async {
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|yes| *yes) => Err(io::ErrorKind::BrokenPipe.into()),
+                result = send.write(buf) => result,
+            }
+        })
+    }
 }
 
 impl Duplex {
@@ -173,6 +193,14 @@ impl Duplex {
         })
     }
 
+    /// Report progress to callers that retry on timeout.
+    pub fn write_some(&self, buf: &[u8], wait: Duration) -> io::Result<usize> {
+        let mut send = self.send.lock().expect("Hy2 send stream");
+        self.send_wait
+            .write_some(&mut *send, buf, wait, self.cancelled.subscribe())
+    }
+
+    /// Complete a write for callers that abandon the stream on error.
     pub fn write(&self, buf: &[u8], wait: Duration) -> io::Result<()> {
         let mut send = self.send.lock().expect("Hy2 send stream");
         let mut cancel = self.cancelled.subscribe();
@@ -208,6 +236,44 @@ impl Duplex {
 mod tests {
     use super::*;
     use std::future::{pending, poll_fn};
+
+    #[test]
+    fn relay_retries_only_the_unsent_suffix_after_a_write_timeout() -> io::Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let (mut send, mut recv) = tokio::io::duplex(4);
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        let wait = StreamWait::new();
+        let payload = b"abcdefgh";
+        let write = |send: &mut tokio::io::DuplexStream, bytes: &[u8]| {
+            wait.write_some(send, bytes, Duration::from_millis(10), cancel.subscribe())
+        };
+        let sent = write(&mut send, payload)?;
+        assert_eq!(sent, 4);
+        let suffix = &payload[sent..];
+        assert_eq!(
+            write(&mut send, suffix).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let mut received = [0; 8];
+        wait.wait(
+            Duration::from_secs(1),
+            recv.read_exact(&mut received[..sent]),
+        )?;
+        assert_eq!(write(&mut send, suffix)?, suffix.len());
+        wait.wait(
+            Duration::from_secs(1),
+            recv.read_exact(&mut received[sent..]),
+        )?;
+        assert_eq!(&received, payload);
+
+        cancel.send_replace(true);
+        assert_eq!(
+            write(&mut send, b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        Ok(())
+    }
 
     #[test]
     fn notification_before_sleep_repolls_the_same_future() {

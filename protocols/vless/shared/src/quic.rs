@@ -468,6 +468,7 @@ pub struct H3Stream {
     read: Mutex<H3Reader>,
     write: Mutex<H3Writer>,
     timeout: Mutex<Duration>,
+    cancelled: Option<tokio::sync::watch::Sender<bool>>,
     success_only: bool,
     _client: Option<H3Conn>,
 }
@@ -486,6 +487,7 @@ impl H3Stream {
                 finished: false,
             }),
             timeout: Mutex::new(IO_TIMEOUT),
+            cancelled: client.as_ref().map(|_| tokio::sync::watch::channel(false).0),
             success_only: false,
             _client: client,
         }
@@ -499,13 +501,33 @@ impl H3Stream {
         *self.timeout.lock().expect("HTTP/3 timeout")
     }
 
+    /// Wake this client request without waiting on either I/O mutex or
+    /// shutting down its QUIC connection.
+    pub fn cancel(&self) {
+        if let Some(cancelled) = &self.cancelled {
+            cancelled.send_replace(true);
+        }
+    }
+
+    fn run<T>(&self, limit: Duration, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let Some(cancelled) = &self.cancelled else { return block(limit, operation); };
+        let mut stop = cancelled.subscribe();
+        block(limit, async {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => Err(io::ErrorKind::ConnectionAborted.into()),
+                result = operation => result,
+            }
+        })
+    }
+
     pub fn header(&self, name: &str) -> Option<String> {
         self.read.lock().expect("HTTP/3 reader").stream.header(name)
     }
 
     pub fn response_status(&self) -> io::Result<u16> {
         let mut read = self.read.lock().expect("HTTP/3 reader");
-        block(self.limit(), async {
+        self.run(self.limit(), async {
             Ok(read.stream.response().await?.status().as_u16())
         })
     }
@@ -551,11 +573,15 @@ impl H3Stream {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_for(buf, self.limit())
+    }
+
+    pub fn read_for(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
         let mut read = self.read.lock().expect("HTTP/3 reader");
-        block(self.limit(), async {
+        self.run(timeout, async {
             if matches!(read.stream, H3Recv::Client(..)) {
                 let status = read.stream.response().await?.status();
                 if self.success_only {
@@ -585,7 +611,7 @@ impl H3Stream {
                 "HTTP/3 write side unavailable",
             ));
         }
-        let result = block(
+        let result = self.run(
             self.limit(),
             write.stream.send_data(Bytes::copy_from_slice(buf)),
         );
@@ -617,7 +643,7 @@ impl H3Stream {
         if write.finished {
             return Ok(());
         }
-        let result = block(self.limit(), write.stream.finish());
+        let result = self.run(self.limit(), write.stream.finish());
         write.finished = true;
         match result {
             Err(error) if peer_stopped(&error).is_some() => Ok(()),

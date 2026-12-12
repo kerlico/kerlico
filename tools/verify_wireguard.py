@@ -18,7 +18,7 @@ import threading
 import time
 import base64
 
-from verify_mieru import SequentialUDP, ThreadedTCP, encode_address, exact, socks_connect, unpack_udp
+from verify_mieru import SequentialUDP, ThreadedTCP, encode_address, exact, receive_datagram, socks_connect, unpack_udp
 import verify_mieru as fixtures
 
 LEFT = "198.18.0.1"
@@ -327,8 +327,9 @@ def check_udp_ports(dual=False):
             for index, port in enumerate(UDP_PORTS[:3]):
                 data = bytes([index])
                 host = HOST6 if dual and index == 1 else HOST4
-                sock.sendto(b"\0\0\0" + encode_address(host, port) + data, ("127.0.0.1", bound[1]))
-                origin, got = unpack_udp(sock.recv(65535))
+                relay = ("127.0.0.1", bound[1])
+                sock.sendto(b"\0\0\0" + encode_address(host, port) + data, relay)
+                origin, got = unpack_udp(receive_datagram(sock, relay))
                 assert origin == (host, UDP_PORTS[3] if index == 2 else port) and got[2:] == data
                 source_ports.append(struct.unpack("!H", got[:2])[0])
             assert len(set(source_ports)) == 1, "one authenticated session used multiple tunnel ports"
@@ -367,12 +368,15 @@ def load(host, require_udp_failure=False, fragments=False):
             data = bytes(i % 251 for i in range(size))
             conn.sendto(data, (host, ECHO))
             try:
-                received, _ = conn.recvfrom(65536)
+                received = receive_datagram(conn, (host, ECHO))
             except TimeoutError:
                 if require_udp_failure:
-                    return
+                    continue
                 raise
-            assert not require_udp_failure and received == data
+            if require_udp_failure:
+                raise RuntimeError(f"unexpected UDP reply for {size}-byte rejection probe")
+            if received != data:
+                raise RuntimeError(f"incorrect UDP echo for {size}-byte probe")
 
 
 def through_socks(host, fragments=False):
@@ -389,7 +393,7 @@ def through_socks(host, fragments=False):
         for size in sizes:
             data = bytes(i % 251 for i in range(size))
             sock.sendto(b"\0\0\0" + encode_address(host, ECHO) + data, target)
-            origin, got = unpack_udp(sock.recv(65535))
+            origin, got = unpack_udp(receive_datagram(sock, target))
             assert origin == (host, ECHO) and got == data
 
 
@@ -440,8 +444,9 @@ def portable(args):
             for origin in udp:
                 payload = bytes(i % 251 for i in range(1000))
                 target = origin.server_address[:2]
-                client.sendto(b"\0\0\0" + encode_address(*target) + payload, (ip, bound[1]))
-                remote, got = unpack_udp(client.recv(65535))
+                relay = (ip, bound[1])
+                client.sendto(b"\0\0\0" + encode_address(*target) + payload, relay)
+                remote, got = unpack_udp(receive_datagram(client, relay))
                 assert remote == target and got == payload
 
     args.logs.mkdir(parents=True, exist_ok=True)
@@ -579,8 +584,9 @@ def windows_tun(args):
                     client.settimeout(5)
                     endpoint = udp.server_address[:2]
                     data = b"windows-wintun-udp" * 53
-                    client.sendto(b"\0\0\0" + encode_address(*endpoint) + data, ("127.0.0.1", bound[1]))
-                    assert unpack_udp(client.recv(65_535)) == (endpoint, data)
+                    relay = ("127.0.0.1", bound[1])
+                    client.sendto(b"\0\0\0" + encode_address(*endpoint) + data, relay)
+                    assert unpack_udp(receive_datagram(client, relay)) == (endpoint, data)
 
         traffic()
         identity, rx, tx = show("transfer").split()
@@ -1007,7 +1013,7 @@ if __name__ == "__main__":
             data = b"live-wireguard-rekey"
             sock.sendto(data, (HOST4, ECHO))
             try:
-                assert sock.recv(256) == data and options.direction != "blocked"
+                assert receive_datagram(sock, (HOST4, ECHO)) == data and options.direction != "blocked"
             except TimeoutError:
                 if options.direction != "blocked":
                     raise

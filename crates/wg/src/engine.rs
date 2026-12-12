@@ -15,7 +15,7 @@ use smoltcp::wire::{
 };
 
 use crate::fragments::Reassembly;
-use crate::stack::{fragment_udp, header, ipv6_transport, parse_ip, udp_packet};
+use crate::stack::{fragment_udp, header, ipv6_transport, max_udp_payload, parse_ip, udp_packet};
 use crate::{IpNet, PacketLink, PeerId, PeerKeys, Reserved};
 use rand_core::{OsRng, RngCore};
 
@@ -29,8 +29,10 @@ pub struct Profile {
 }
 
 enum Op {
-    OpenTcp(SocketAddr, Sender<io::Result<Arc<Mutex<Flow>>>>),
-    OpenUdp(SocketAddr, Sender<io::Result<Arc<Mutex<Flow>>>>),
+    // The reply owns the pipe even while queued. If the opener times out,
+    // dropping the unclaimed reply tells the stack to reclaim the flow.
+    OpenTcp(SocketAddr, Sender<io::Result<Pipe>>),
+    OpenUdp(SocketAddr, Sender<io::Result<Pipe>>),
     BindUdp(Option<bool>, Sender<io::Result<DatagramPort>>),
 }
 
@@ -161,11 +163,18 @@ impl Flow {
                 !buf.is_empty() && self.outgoing.len() >= FLOW_BYTES
             } else {
                 self.datagrams.len() >= FLOW_PACKETS
+                    && buf.len() <= max_udp_payload(self.remote.ip())
             }
     }
 
     pub(crate) fn close(&mut self) {
         self.closed = true;
+        // A removed UDP route must not deliver requests from its old peer.
+        // TCP still drains any bytes received before a graceful close.
+        if !self.stream {
+            self.packets.clear();
+            self.datagrams.clear();
+        }
         self.notify_reader();
         self.notify_writer();
     }
@@ -189,31 +198,81 @@ struct LiveUdp {
 }
 
 type UdpPacketBody = (SocketAddr, Vec<u8>);
+type ReplyChannel = Mutex<Option<SyncSender<UdpPacketBody>>>;
 
 enum UdpKind {
     Connected(Arc<Mutex<Flow>>),
     Bound {
         requests: Receiver<UdpPacketBody>,
-        replies: SyncSender<UdpPacketBody>,
+        replies: Arc<ReplyChannel>,
     },
 }
 
 struct DatagramPort {
     tx: SyncSender<UdpPacketBody>,
-    rx: Receiver<UdpPacketBody>,
+    rx: Mutex<Receiver<UdpPacketBody>>,
+    // The engine owns the only strong handle. Either end can disconnect
+    // blocked readers without waiting for the next packet or timer.
+    replies: std::sync::Weak<ReplyChannel>,
+}
+
+impl DatagramPort {
+    fn pair(capacity: usize) -> (Self, UdpKind) {
+        let (tx, requests) = mpsc::sync_channel(capacity);
+        let (sender, rx) = mpsc::sync_channel(capacity);
+        let replies = Arc::new(Mutex::new(Some(sender)));
+        let port = Self { tx, rx: Mutex::new(rx), replies: Arc::downgrade(&replies) };
+        (port, UdpKind::Bound { requests, replies })
+    }
+
+    fn close(&self) {
+        if let Some(replies) = self.replies.upgrade() {
+            replies.lock().expect("WireGuard UDP replies").take();
+        }
+    }
+}
+
+impl Drop for DatagramPort {
+    fn drop(&mut self) { self.close(); }
 }
 
 /// An unconnected UDP port in the userspace tunnel. Replies retain the actual source.
 pub struct Datagrams {
-    tx: SyncSender<UdpPacketBody>,
-    rx: Mutex<Receiver<UdpPacketBody>>,
+    port: DatagramPort,
     ipv4: bool,
     ipv6: bool,
     allowed: Vec<IpNet>,
 }
 
 impl Datagrams {
+    pub fn close(&self) { self.port.close(); }
+
+    pub fn is_closed(&self) -> bool {
+        self.port.replies.upgrade().is_none_or(|replies| {
+            replies.lock().expect("WireGuard UDP replies").is_none()
+        })
+    }
+
+    /// A landing accepts the packet once, on the first usable address. An
+    /// unsupported address can be skipped, but all targets share the queue.
+    pub fn send_to_any(
+        &self,
+        targets: impl IntoIterator<Item = SocketAddr>,
+        data: &[u8],
+    ) -> io::Result<()> {
+        for target in targets {
+            match self.send_to(target, data) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => continue,
+                result => return result,
+            }
+        }
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
     pub fn send_to(&self, target: SocketAddr, data: &[u8]) -> io::Result<()> {
+        let replies = self.port.replies.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        let open = replies.lock().expect("WireGuard UDP replies");
+        if open.is_none() { return Err(io::ErrorKind::BrokenPipe.into()); }
         if target.port() == 0
             || !(if target.is_ipv4() {
                 self.ipv4
@@ -221,11 +280,11 @@ impl Datagrams {
                 self.ipv6
             })
             || !crate::packet::contains(&self.allowed, &target.ip())
-            || data.len() > if target.is_ipv4() { 65_507 } else { 65_527 }
+            || data.len() > max_udp_payload(target.ip())
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.tx
+        self.port.tx
             .try_send((target, data.to_vec()))
             .map_err(|error| match error {
                 TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
@@ -234,14 +293,14 @@ impl Datagrams {
     }
 
     pub fn recv_for(&self, timeout: Duration) -> io::Result<(SocketAddr, Vec<u8>)> {
-        self.rx
-            .lock()
-            .expect("WireGuard UDP port")
-            .recv_timeout(timeout)
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
-                mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
-            })
+        let rx = self.port.rx.lock().expect("WireGuard UDP port");
+        let result = rx.recv_timeout(timeout);
+        // A disconnected channel can still yield replies queued before close.
+        if self.is_closed() { return Err(io::ErrorKind::BrokenPipe.into()); }
+        result.map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+            mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
+        })
     }
 }
 
@@ -342,8 +401,7 @@ impl Tunnel {
                 mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
             })??;
         Ok(Datagrams {
-            tx: port.tx,
-            rx: Mutex::new(port.rx),
+            port,
             ipv4,
             ipv6,
             allowed: self.allowed.clone(),
@@ -367,25 +425,26 @@ impl Tunnel {
         self.cmd
             .send(op)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "warp"))?;
-        let flow = rx
+        let pipe = rx
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "warp"))??;
         let start = Instant::now();
         loop {
-            let guard = flow.lock().expect("flow");
-            if guard.established {
-                break;
-            }
-            if guard.failed || guard.closed {
+            let (established, failed) = {
+                let flow = pipe.flow.lock().expect("flow");
+                (flow.established, flow.failed || flow.closed)
+            };
+            if failed {
                 return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "warp"));
             }
-            drop(guard);
+            if established {
+                return Ok(pipe);
+            }
             if start.elapsed() > Duration::from_secs(10) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "warp"));
             }
             thread::sleep(Duration::from_millis(10));
         }
-        Ok(Pipe { flow })
     }
 }
 
@@ -400,6 +459,12 @@ impl Pipe {
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.flow.lock().expect("flow").local
+    }
+
+    /// A TCP half-close still permits a handoff in the other direction.
+    pub fn is_closed(&self) -> bool {
+        let flow = self.flow.lock().expect("flow");
+        flow.failed || flow.closed
     }
 
     /// Move UDP forwarding to the stack owner. The caller gives up the pipe.
@@ -457,7 +522,7 @@ impl Pipe {
             }
             return Ok(n);
         }
-        if let Some(packet) = flow.packets.pop_front() {
+        if let Some(packet) = flow.packets.front() {
             let n = packet.len();
             if n > buf.len() {
                 return Err(io::Error::new(
@@ -465,7 +530,8 @@ impl Pipe {
                     "WireGuard UDP receive buffer too short",
                 ));
             }
-            buf[..n].copy_from_slice(&packet[..n]);
+            buf[..n].copy_from_slice(packet);
+            flow.packets.pop_front();
             return Ok(n);
         }
         if flow.closed {
@@ -513,6 +579,9 @@ impl Pipe {
             }
             return Ok(n);
         } else {
+            if buf.len() > max_udp_payload(flow.remote.ip()) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
             if flow.datagrams.len() >= FLOW_PACKETS {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -532,6 +601,7 @@ impl Pipe {
         }
         if !flow.write_done {
             flow.write_done = true;
+            flow.notify_writer();
             flow.wake_stack();
         }
         true
@@ -672,7 +742,10 @@ fn run(addresses: Vec<IpAddr>, mtu: usize, link: PacketLink, cmd: Receiver<Op>) 
                         send(flow.remote, &data);
                     }
                 }
-                UdpKind::Bound { requests, .. } => {
+                UdpKind::Bound { requests, replies } => {
+                    if replies.lock().expect("WireGuard UDP replies").is_none() {
+                        return false;
+                    }
                     for _ in 0..8 {
                         match requests.try_recv() {
                             Ok((remote, data)) => send(remote, &data),
@@ -701,11 +774,11 @@ fn run(addresses: Vec<IpAddr>, mtu: usize, link: PacketLink, cmd: Receiver<Op>) 
         });
     }
     for item in live {
-        item.flow.lock().expect("flow").closed = true;
+        item.flow.lock().expect("flow").close();
     }
     for item in udp.into_values() {
         if let UdpKind::Connected(flow) = item.kind {
-            flow.lock().expect("flow").closed = true;
+            flow.lock().expect("flow").close();
         }
     }
 }
@@ -773,7 +846,9 @@ fn receive(
             }
         }
         UdpKind::Bound { replies, .. } => {
-            let _ = replies.try_send((source, datagram.payload().to_vec()));
+            if let Some(sender) = replies.lock().expect("WireGuard UDP replies").as_ref() {
+                let _ = sender.try_send((source, datagram.payload().to_vec()));
+            }
         }
     }
 }
@@ -805,16 +880,9 @@ fn open_one(
                 if local.is_empty() {
                     return Err(io::ErrorKind::AddrNotAvailable.into());
                 }
-                let (tx, requests) = mpsc::sync_channel(FLOW_PACKETS);
-                let (replies, rx) = mpsc::sync_channel(FLOW_PACKETS);
-                udp.insert(
-                    port,
-                    LiveUdp {
-                        local,
-                        kind: UdpKind::Bound { requests, replies },
-                    },
-                );
-                Ok(DatagramPort { tx, rx })
+                let (bound, kind) = DatagramPort::pair(FLOW_PACKETS);
+                udp.insert(port, LiveUdp { local, kind });
+                Ok(bound)
             })();
             let _ = reply.send(bind);
             return;
@@ -854,7 +922,7 @@ fn open_one(
                 kind: UdpKind::Connected(flow.clone()),
             },
         );
-        let _ = reply.send(Ok(flow));
+        let _ = reply.send(Ok(Pipe::from_flow(flow)));
         return;
     }
     let remote = smol(addr);
@@ -886,7 +954,7 @@ fn open_one(
         handle,
         local_port: port,
     });
-    let _ = reply.send(Ok(flow));
+    let _ = reply.send(Ok(Pipe::from_flow(flow)));
 }
 
 fn allocate_port(next_port: &mut u16, used: impl Fn(u16) -> bool) -> u16 {
@@ -902,7 +970,8 @@ fn allocate_port(next_port: &mut u16, used: impl Fn(u16) -> bool) -> u16 {
 pub(crate) fn service_tcp(socket: &mut tcp::Socket<'_>, flow: &mut Flow) -> bool {
     if flow.failed
         || (flow.dropped && !flow.write_done)
-        || (!flow.established && flow.opened.elapsed() > Duration::from_secs(8))
+        || (!flow.established
+            && (socket.state() == State::Closed || flow.opened.elapsed() > Duration::from_secs(8)))
     {
         socket.abort();
         flow.fail();
@@ -911,9 +980,17 @@ pub(crate) fn service_tcp(socket: &mut tcp::Socket<'_>, flow: &mut Flow) -> bool
     if socket.state() == State::Established || socket.may_send() {
         flow.established = true;
     }
+    let terminal = matches!(socket.state(), State::Closed | State::TimeWait);
     let queued = flow.incoming.len();
     while socket.can_recv() {
-        let capacity = FLOW_BYTES.saturating_sub(flow.incoming.len());
+        // A closed socket can still have unread bytes. Transfer the bounded
+        // remainder before removal or TIME-WAIT expiry, even if the reader
+        // has not yet made room in the normal pipe buffer.
+        let capacity = if terminal && !flow.dropped {
+            socket.recv_queue()
+        } else {
+            FLOW_BYTES.saturating_sub(flow.incoming.len())
+        };
         if capacity == 0 {
             break;
         }
@@ -955,8 +1032,7 @@ pub(crate) fn service_tcp(socket: &mut tcp::Socket<'_>, flow: &mut Flow) -> bool
     if closing {
         socket.close();
     }
-    if flow.established && !flow.closed && matches!(socket.state(), State::Closed | State::TimeWait)
-    {
+    if flow.established && !flow.closed && terminal {
         flow.close();
     }
     received || sent || closing
@@ -1037,5 +1113,289 @@ impl TxToken for TxTok<'_> {
         let out = f(&mut buf);
         self.0.push_back(buf);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_read_buffer_keeps_the_udp_packet_in_order() -> io::Result<()> {
+        let flow = Flow::new(false, "192.0.2.1:53".parse().unwrap());
+        let pipe = Pipe::from_flow(flow.clone());
+        flow.lock().unwrap().receive_udp(b"first");
+        flow.lock().unwrap().receive_udp(b"");
+        assert_eq!(pipe.read(&mut [0; 4]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let mut out = [0; 5];
+        assert_eq!(pipe.read(&mut out)?, 5);
+        assert_eq!(&out, b"first");
+        assert_eq!(pipe.read(&mut out)?, 0);
+        assert_eq!(pipe.read(&mut out).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        Ok(())
+    }
+
+    #[test]
+    fn closed_tcp_handshake_fails_without_waiting_for_timeout() {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 128]),
+            tcp::SocketBuffer::new(vec![0; 128]),
+        );
+        let flow = Flow::new(true, "192.0.2.1:8080".parse().unwrap());
+        let pipe = Pipe::from_flow(flow.clone());
+        socket.listen(8080).unwrap();
+        service_tcp(&mut socket, &mut flow.lock().unwrap());
+        assert!(!pipe.is_closed());
+        socket.abort();
+        service_tcp(&mut socket, &mut flow.lock().unwrap());
+        assert!(pipe.is_closed());
+        assert_eq!(
+            pipe.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn tcp_half_close_keeps_the_handoff_and_drains_buffered_bytes() -> io::Result<()> {
+        let flow = Flow::new(true, "192.0.2.1:8080".parse().unwrap());
+        let pipe = Pipe::from_flow(flow.clone());
+        {
+            let mut flow = flow.lock().unwrap();
+            flow.established = true;
+            flow.incoming.extend(b"request");
+            flow.read_done = true;
+        }
+        assert!(!pipe.is_closed());
+        assert_eq!(pipe.write(b"reply")?, 5);
+        assert!(pipe.finish());
+        assert_eq!(pipe.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        flow.lock().unwrap().close();
+        assert!(pipe.is_closed());
+        let mut buf = [0; 7];
+        assert_eq!(pipe.read(&mut buf)?, buf.len());
+        assert_eq!(&buf, b"request");
+        assert_eq!(pipe.read(&mut buf)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_fin_preserves_the_socket_tail_when_the_pipe_is_full() -> io::Result<()> {
+        fn endpoint(addr: SocketAddr) -> (Interface, IpDev) {
+            let mut device = IpDev {
+                rx: VecDeque::new(),
+                tx: VecDeque::new(),
+                mtu: 1280,
+                tcp_checksum: Checksum::Both,
+            };
+            let mut iface = Interface::new(
+                smoltcp::iface::Config::new(HardwareAddress::Ip),
+                &mut device,
+                smoltcp::time::Instant::from_millis(0),
+            );
+            iface.update_ip_addrs(|addrs| {
+                addrs.push(IpCidr::new(smol(addr).0, 24)).unwrap();
+            });
+            (iface, device)
+        }
+
+        fn socket() -> tcp::Socket<'static> {
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 4096]),
+                tcp::SocketBuffer::new(vec![0; 4096]),
+            )
+        }
+
+        let local: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.2:12345".parse().unwrap();
+        for local_fin_first in [false, true] {
+            let (mut local_iface, mut local_dev) = endpoint(local);
+            let (mut peer_iface, mut peer_dev) = endpoint(remote);
+            let mut listener = socket();
+            listener.listen(smol(local)).unwrap();
+            let mut client = socket();
+            client.connect(peer_iface.context(), smol(local), remote.port()).unwrap();
+            let mut sockets = SocketSet::new(vec![]);
+            let handle = sockets.add(listener);
+            let mut peers = SocketSet::new(vec![]);
+            let peer = peers.add(client);
+            let mut ms = 0i64;
+            let mut exchange = |sockets: &mut SocketSet<'static>, peers: &mut SocketSet<'static>| {
+                for _ in 0..8 {
+                    ms += 20;
+                    let now = smoltcp::time::Instant::from_millis(ms);
+                    peer_iface.poll(now, &mut peer_dev, peers);
+                    local_dev.rx.append(&mut peer_dev.tx);
+                    local_iface.poll(now, &mut local_dev, sockets);
+                    peer_dev.rx.append(&mut local_dev.tx);
+                }
+            };
+            exchange(&mut sockets, &mut peers);
+            assert_eq!(sockets.get::<tcp::Socket>(handle).state(), State::Established);
+            let flow = Flow::new(true, remote);
+            let pipe = Pipe::from_flow(flow.clone());
+            flow.lock().unwrap().incoming.resize(FLOW_BYTES, 1);
+            if local_fin_first {
+                assert!(pipe.finish());
+                service_tcp(sockets.get_mut::<tcp::Socket>(handle), &mut flow.lock().unwrap());
+                exchange(&mut sockets, &mut peers);
+            }
+            let client = peers.get_mut::<tcp::Socket>(peer);
+            assert_eq!(client.send_slice(b"tail").unwrap(), 4);
+            client.close();
+            exchange(&mut sockets, &mut peers);
+            if !local_fin_first {
+                assert!(pipe.finish());
+                service_tcp(sockets.get_mut::<tcp::Socket>(handle), &mut flow.lock().unwrap());
+                exchange(&mut sockets, &mut peers);
+            }
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            assert_eq!(socket.state(), if local_fin_first { State::TimeWait } else { State::Closed });
+            assert_eq!(socket.recv_queue(), 4);
+            service_tcp(socket, &mut flow.lock().unwrap());
+            assert_eq!(socket.recv_queue(), 0);
+            drop(sockets);
+            let mut data = vec![0; FLOW_BYTES + 4];
+            assert_eq!(pipe.read(&mut data)?, data.len());
+            assert!(data[..FLOW_BYTES].iter().all(|byte| *byte == 1));
+            assert_eq!(&data[FLOW_BYTES..], b"tail");
+            assert_eq!(pipe.read(&mut data)?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_datagram_port_wakes_waiters_and_discards_old_replies() {
+        let target = "192.0.2.1:53".parse().unwrap();
+        for queued in [false, true] {
+            let (port, bound) = DatagramPort::pair(1);
+            let datagrams = Datagrams {
+                port,
+                ipv4: true,
+                ipv6: false,
+                allowed: vec!["192.0.2.0/24".parse().unwrap()],
+            };
+            let UdpKind::Bound { replies, .. } = &bound else { unreachable!() };
+            if queued {
+                replies.lock().unwrap().as_ref().unwrap().try_send((target, vec![1])).unwrap();
+                datagrams.close();
+            }
+            thread::scope(|scope| {
+                let (tx, rx) = mpsc::channel();
+                let waiting = &datagrams;
+                scope.spawn(move || {
+                    let result = waiting.recv_for(Duration::from_secs(5));
+                    tx.send(result).unwrap();
+                });
+                if !queued {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while datagrams.port.rx.try_lock().is_ok() {
+                        assert!(Instant::now() < deadline, "reader did not start");
+                        thread::yield_now();
+                    }
+                    datagrams.close();
+                }
+                let result = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            });
+            datagrams.close();
+            assert!(replies.lock().unwrap().is_none());
+            assert_eq!(datagrams.send_to(target, b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
+
+    #[test]
+    fn landing_only_accepts_datagrams_queued_on_a_usable_address() {
+        let (port, bound) = DatagramPort::pair(1);
+        let UdpKind::Bound { requests: sent, replies: _replies } = bound else { unreachable!() };
+        let port = Datagrams {
+            port,
+            ipv4: true,
+            ipv6: false,
+            allowed: vec!["192.0.2.0/24".parse().unwrap()],
+        };
+        let target = "192.0.2.1:53".parse().unwrap();
+        let skip = "[::1]:53".parse().unwrap();
+        for refused in [
+            port.send_to_any([skip], b"x"),
+            port.send_to_any([target], &vec![0; 65_508]),
+        ] {
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        port.send_to_any([skip, target], b"one").unwrap();
+        assert_eq!(port.send_to_any([target], b"full").unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(sent.try_recv().unwrap(), (target, b"one".to_vec()));
+        port.send_to_any([target], b"next").unwrap();
+        assert_eq!(sent.try_recv().unwrap(), (target, b"next".to_vec()));
+        drop(sent);
+        assert_eq!(port.send_to_any([target], b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn cancelled_tunnel_opens_release_udp_and_tcp_flows() {
+        let mut device = IpDev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            mtu: 1280,
+            tcp_checksum: Checksum::Both,
+        };
+        let mut iface = Interface::new(
+            smoltcp::iface::Config::new(HardwareAddress::Ip),
+            &mut device,
+            smoltcp::time::Instant::now(),
+        );
+        let local: SocketAddr = "192.0.2.1:12345".parse().unwrap();
+        let remote = "192.0.2.2:443".parse().unwrap();
+        iface.update_ip_addrs(|addrs| {
+            addrs.push(IpCidr::new(smol(local).0, 24)).unwrap();
+        });
+        for tcp in [false, true] {
+            for cancel_early in [true, false] {
+                let mut sockets = SocketSet::new(vec![]);
+                let mut live = Vec::new();
+                let mut udp = HashMap::new();
+                let mut port = 20_000;
+                let (reply, rx) = mpsc::channel();
+                // Cover both a failed send and a reply queued before cancellation.
+                let receiver = if cancel_early {
+                    drop(rx);
+                    None
+                } else {
+                    Some(rx)
+                };
+                let op = if tcp {
+                    Op::OpenTcp(remote, reply)
+                } else {
+                    Op::OpenUdp(remote, reply)
+                };
+                open_one(
+                    &mut sockets,
+                    &mut live,
+                    &mut udp,
+                    &mut iface,
+                    &[local.ip()],
+                    &mut port,
+                    op,
+                );
+                let flow = if tcp {
+                    &live[0].flow
+                } else {
+                    let UdpKind::Connected(flow) = &udp[&20_000].kind else {
+                        panic!("expected connected UDP");
+                    };
+                    flow
+                };
+                if !cancel_early {
+                    assert!(!flow.lock().unwrap().dropped);
+                }
+                drop(receiver);
+                let mut flow = flow.lock().unwrap();
+                assert!(flow.dropped);
+                if tcp {
+                    let socket = sockets.get_mut::<tcp::Socket>(live[0].handle);
+                    service_tcp(socket, &mut flow);
+                    assert_eq!(socket.state(), State::Closed);
+                }
+            }
+        }
     }
 }

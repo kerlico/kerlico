@@ -9,6 +9,6 @@ mod replay;
 
 pub use engine::{
     accept, associate, connect, connect_udp, resolve_peer, serve_tcp, serve_udp, Account, Assoc,
-    Client, Conn, Ready, ServerHandle, Target,
+    Client, Conn, Ready, ServerAccounts, ServerHandle, Target,
 };
 pub use options::{ClientOptions, HandshakeMode, Multiplexing, Transport};

@@ -4,7 +4,7 @@ use kerlico_shared::{DatagramSession, DatagramUplink, DirectDatagram};
 use kerlico_socks::{decode, ip_address, udp_parts};
 use socket2::{SockAddr, SockRef};
 use std::io::IoSlice;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Weak};
 use tokio::net::{TcpStream as Control, UdpSocket};
 
 const MAX_WIRE: usize = 65_507;
@@ -14,7 +14,7 @@ const MAX_QUEUED: usize = 8 * 1024 * 1024;
 pub(super) async fn associate(
     mut control: Control,
     peer: SocketAddr,
-    user: UserEmail,
+    user: Identity,
     source: Address,
     state: &State,
 ) -> io::Result<()> {
@@ -115,7 +115,7 @@ impl Relay {
     fn deliver(
         &mut self,
         state: &State,
-        user: &UserEmail,
+        user: &Identity,
         address: &[u8],
         peer: SocketAddr,
         payload: &[u8],
@@ -125,6 +125,11 @@ impl Relay {
                 return true;
             }
             self.targets.remove(address);
+        }
+        // Established routes can finish, but this control connection cannot
+        // open or reopen a target after its account has been removed.
+        if !user.live.load(Ordering::Acquire) {
+            return false;
         }
         if self.targets.len() >= MAX_TARGETS {
             self.targets.retain(|_, target| target.is_live());
@@ -139,7 +144,9 @@ impl Relay {
             return false;
         };
         let Some(packet) = Packet::new(payload, &state.queued) else {
-            return false;
+            // A valid first datagram still establishes the source endpoint
+            // even when the node's packet budget forces us to drop it.
+            return true;
         };
         let (send, receive) = mpsc::sync_channel(16);
         if send.try_send(packet).is_err() {
@@ -153,7 +160,7 @@ impl Relay {
         };
         let flow = Flow {
             reply: Arc::new(Reply {
-                socket: self.socket.clone(),
+                socket: Arc::downgrade(&self.socket),
                 active: self.active.0.clone(),
                 peer: peer.into(),
             }),
@@ -162,10 +169,15 @@ impl Relay {
             native: target.native.clone(),
             target: address.to_vec(),
         };
-        let mut handoff = Handoff::new(state.tag.clone(), user.clone(), dest, Box::new(flow));
+        let mut handoff = Handoff::new(state.tag.clone(), user.email.clone(), dest, Box::new(flow));
         handoff.set_peer(peer);
         handoff.set_datagram_session(self.session.clone());
-        if state.ready.try_send(handoff).is_ok() {
+        let pending = Pending {
+            handoff,
+            authorized: user.live.clone(),
+            association: Some(self.active.0.clone()),
+        };
+        if state.ready.try_send(pending).is_ok() {
             self.targets.insert(address.to_vec(), target);
         }
         true
@@ -220,7 +232,9 @@ struct Flow {
 }
 
 struct Reply {
-    socket: Arc<std::net::UdpSocket>,
+    // The TCP control task owns the port. A queued handoff or a delayed
+    // outbound callback must not keep the relay bound after it ends.
+    socket: Weak<std::net::UdpSocket>,
     active: Arc<AtomicBool>,
     peer: SockAddr,
 }
@@ -245,9 +259,11 @@ impl Reply {
             IoSlice::new(address),
             IoSlice::new(payload),
         ];
-        match SockRef::from(self.socket.as_ref()).send_to_vectored(&parts, &self.peer) {
+        let socket = self.socket.upgrade().ok_or(PlaneFault::Closed)?;
+        match SockRef::from(socket.as_ref()).send_to_vectored(&parts, &self.peer) {
             Ok(size) if size == wire_len => Ok(()),
             Ok(_) => Err(PlaneFault::Transport),
+            Err(error) if kerlico_shared::udp_send_refused(&error) => Err(PlaneFault::Again),
             Err(error) => Err(map_io(error)),
         }
     }
@@ -270,14 +286,14 @@ impl Flow {
     }
 
     fn write(&self, address: &[u8], payload: &[u8]) -> Result<usize, PlaneFault> {
-        match self.reply.send(address, payload) {
-            Ok(()) | Err(PlaneFault::Again) => Ok(payload.len()),
-            Err(error) => Err(error),
-        }
+        // The synchronous bridge drops Again without counting undelivered bytes.
+        self.reply.send(address, payload).map(|()| payload.len())
     }
 }
 
 impl InboundStream for Flow {
+    fn check_datagram(&self) -> Result<(), PlaneFault> { self.reply.check() }
+
     fn direct_datagram(&self) -> Option<DirectDatagram> {
         let reply = self.reply.clone();
         let active = reply.active.clone();
@@ -331,5 +347,43 @@ impl InboundStream for Flow {
 
     fn write_datagram_to_user(&self, buf: &[u8], source: SocketAddr) -> Result<usize, PlaneFault> {
         self.write(ip_address(&mut [0; 19], source), buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_drops_oversized_reply_and_keeps_next_datagram() -> io::Result<()> {
+        let client = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let target = "127.0.0.1:9000".parse().unwrap();
+        let socket = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0")?);
+        let flow = Flow {
+            reply: Arc::new(Reply {
+                socket: Arc::downgrade(&socket),
+                active: Arc::new(AtomicBool::new(true)),
+                peer: client.local_addr()?.into(),
+            }),
+            _alive: Active::new(),
+            receive: Arc::new(Mutex::new(mpsc::sync_channel(1).1)),
+            native: Arc::new(OnceLock::new()),
+            target: ip_address(&mut [0; 19], target).to_vec(),
+        };
+        let oversized = vec![0; MAX_WIRE - 3 - flow.target.len() + 1];
+        assert_eq!(flow.write_to_user(&oversized), Err(PlaneFault::Again));
+        assert_eq!(
+            flow.write_datagram_to_user(&oversized, target),
+            Err(PlaneFault::Again)
+        );
+        assert_eq!(flow.write_to_user(b"next"), Ok(4));
+        let mut buf = [0; 32];
+        let n = client.recv(&mut buf)?;
+        assert_eq!(
+            udp_parts(&buf[..n])?,
+            (flow.target.as_slice(), &b"next"[..])
+        );
+        Ok(())
     }
 }

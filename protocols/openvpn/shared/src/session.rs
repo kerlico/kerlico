@@ -386,6 +386,11 @@ impl Link {
     }
 
     fn handle_control(&mut self, record: Control<'_>) -> io::Result<()> {
+        // A delayed reset acknowledging an earlier session must not pin a
+        // newly connected client to the old server's session ID.
+        if record.remote.is_some_and(|remote| remote != self.local) {
+            return Ok(());
+        }
         let reset = if self.server {
             CLIENT_RESET
         } else {
@@ -403,15 +408,13 @@ impl Link {
         } else {
             return Ok(());
         }
-        if let Some(remote) = record.remote {
-            if remote != self.local {
-                return Ok(());
-            }
+        if record.remote.is_some() {
             for ack in record.acknowledgements.chunks_exact(4) {
                 let id = u32::from_be_bytes(ack.try_into().unwrap());
                 self.pending.remove(&id);
-                if id == 0 {
+                if id == 0 && !self.reset_acknowledged {
                     self.reset_acknowledged = true;
+                    self.carrier.confirm_reset();
                 }
             }
         }

@@ -7,7 +7,9 @@ import json
 import os
 import pty
 from pathlib import Path
+import re
 import select
+import signal
 import socket
 import socketserver
 import ssl
@@ -24,6 +26,7 @@ CLIENT = "10.73.10.2"
 ORIGIN = "192.0.2.17"
 NETWORK = "10.73.11.0"
 GATEWAY = "10.73.11.1"
+TUN_CLIENT = "10.73.11.2"
 TUN = "tun-ovtest"
 NS = "ovpn-client"
 
@@ -60,7 +63,7 @@ def settings(root, role, transport):
     }
 
 
-def stock(args, root, role, transport, port, cert=None, host=SERVER, device=None):
+def stock(args, root, role, transport, port, cert=None, host=SERVER, device=None, local_port=None):
     cert = cert or role
     network = transport + ("6" if ":" in host else "")
     proto = f"{network}-{role}" if transport == "tcp" else network
@@ -73,7 +76,8 @@ def stock(args, root, role, transport, port, cert=None, host=SERVER, device=None
         return common + ["--local", host, "--port", str(port), "--server", NETWORK, "255.255.255.0",
                          "--topology", "subnet", "--dh", "none", "--remote-cert-tls", "client",
                          "--keepalive", "10", "60"]
-    return common + ["--client", "--remote", host, str(port), "--nobind", "--route-noexec",
+    bind = ["--nobind"] if local_port is None else ["--local", CLIENT, "--lport", str(local_port)]
+    return common + ["--client", "--remote", host, str(port), *bind, "--route-noexec",
                      "--remote-cert-tls", "server", "--connect-retry-max", "1"]
 
 
@@ -88,7 +92,7 @@ def kerlico(args, root, folder, role, transport, port, host=SERVER):
         setup["udpClientReceiveBuffer"] = args.udp_client_receive_buffer
     der = ssl.PEM_cert_to_DER_cert((root / "client.pem").read_text())
     setup.update(subnet=f"{GATEWAY}/24", users=[{
-        "email": "client", "address": "10.73.11.2", "certificateSha256": hashlib.sha256(der).hexdigest(),
+        "email": "client", "address": TUN_CLIENT, "certificateSha256": hashlib.sha256(der).hexdigest(),
     }])
     fixtures.write_json(path, {"warp": {"secretKey": "invalid"}, "inbounds": [{
         "tag": "test", "protocol": "openvpn", "listen": host, "port": port,
@@ -102,30 +106,93 @@ def probe(tcp, udp):
         payload = bytes(range(251)) * 257
         conn.sendall(payload)
         conn.shutdown(socket.SHUT_WR)
-        assert fixtures.exact(conn, len(payload)) == payload
-        assert conn.recv(1) == b""
+        fixtures.require(fixtures.exact(conn, len(payload)) == payload, "TCP echo mismatch")
+        fixtures.require(conn.recv(1) == b"", "expected TCP FIN")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(5)
         for size in (1, 511, 1200, 0, 16):
             payload = bytes(i % 251 for i in range(size))
             sock.sendto(payload, (ORIGIN, udp))
             got, source = sock.recvfrom(4096)
-            assert (got, source) == (payload, (ORIGIN, udp))
+            fixtures.require((got, source) == (payload, (ORIGIN, udp)), "UDP echo or source mismatch")
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
             other.settimeout(5)
             sock.sendto(b"first source port", (ORIGIN, udp))
             other.sendto(b"second source port", (ORIGIN, udp))
-            assert sock.recvfrom(4096) == (b"first source port", (ORIGIN, udp))
-            assert other.recvfrom(4096) == (b"second source port", (ORIGIN, udp))
+            fixtures.require(sock.recvfrom(4096) == (b"first source port", (ORIGIN, udp)),
+                             "wrong reply to first UDP socket")
+            fixtures.require(other.recvfrom(4096) == (b"second source port", (ORIGIN, udp)),
+                             "wrong reply to second UDP socket")
 
 
-def interface_ready(*prefix):
+def interface_ready(*prefix, address=None):
     result = subprocess.run([*prefix, "ip", "-j", "address", "show", "dev", TUN],
                             capture_output=True, text=True, timeout=5)
     if result.returncode:
         return False
     info = json.loads(result.stdout)[0]
-    return any(address["family"] == "inet" for address in info.get("addr_info", []))
+    return any(item["family"] == "inet" and (address is None or item.get("local") == address)
+               for item in info.get("addr_info", []))
+
+
+def udp_client_port(prefix):
+    # Allocate on the client's veth, which is only visible inside its namespace.
+    return int(command(*prefix, sys.executable, "-c",
+                       "import socket, sys; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                       "s.bind((sys.argv[1], 0)); print(s.getsockname()[1])", CLIENT))
+
+
+def udp_bound(prefix, port):
+    address = int.from_bytes(socket.inet_aton(CLIENT), sys.byteorder)
+    endpoint = f"{address:08X}:{port:04X}"
+    rows = command(*prefix, "cat", "/proc/net/udp").splitlines()[1:]
+    return any(row.split()[1] == endpoint for row in rows)
+
+
+def tunnel_absent(prefix):
+    return all(link["ifname"] != TUN for link in json.loads(command(*prefix, "ip", "-j", "link")))
+
+
+def check_client(prefix, dialer, listener, origins, stock_client, local_port):
+    def ready():
+        listener.ensure_alive()
+        if stock_client and "Initialization Sequence Completed" not in dialer.text():
+            return False
+        return interface_ready(*prefix, address=TUN_CLIENT if stock_client else None)
+
+    fixtures.wait_for(dialer, ready)
+    command(*prefix, "ip", "route", "replace", f"{ORIGIN}/32", "dev", TUN, "metric", "10")
+    route, = json.loads(command(*prefix, "ip", "-j", "route", "get", ORIGIN))
+    fixtures.require(route["dev"] == TUN, "origin is not routed through the test tunnel")
+    tcp, udp = origins.tcp.count, origins.udp.count
+    command(*prefix, sys.executable, str(Path(__file__).resolve()), "--probe",
+            str(origins.tcp.server_address[1]), str(origins.udp.server_address[1]))
+    dialer.ensure_alive()
+    listener.ensure_alive()
+    fixtures.require((origins.tcp.count, origins.udp.count) == (tcp + 1, udp + 7),
+                     "unexpected number of TCP connections or UDP packets at the origin")
+    if local_port is not None:
+        fixtures.require(udp_bound(prefix, local_port), "unexpected OpenVPN UDP source endpoint")
+        peer_ids = set(re.findall(r"PUSH_REPLY,[^\r\n]*\bpeer-id (\d+)\b", dialer.text()))
+        fixtures.require(len(peer_ids) == 1, "expected one negotiated OpenVPN peer-id")
+        return peer_ids.pop()
+
+
+def check_unregistered(prefix, bad, folder, listener, origins):
+    before = origins.tcp.count, origins.udp.count
+    listener.ensure_alive()
+    with fixtures.managed(prefix + bad + ["--hand-window", "5"], folder, "unregistered") as rejected:
+        try:
+            status = rejected.process.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("unregistered client did not terminate")
+        text = rejected.text()
+        fixtures.require(status == 1 and "VERIFY OK: depth=0" in text and "VERIFY ERROR" not in text,
+                         "unregistered client did not reach the expected TLS rejection")
+        fixtures.require("PUSH_REPLY" not in text and "Initialization Sequence Completed" not in text
+                         and tunnel_absent(prefix), "unregistered client acquired a tunnel")
+    listener.ensure_alive()
+    fixtures.require(before == (origins.tcp.count, origins.udp.count), "unregistered traffic reached the origin")
 
 
 def run(args, root, origins, transport, stock_client):
@@ -134,34 +201,45 @@ def run(args, root, origins, transport, stock_client):
     folder.mkdir(mode=0o700)
     kind = socket.SOCK_DGRAM if transport == "udp" else socket.SOCK_STREAM
     port, = fixtures.free_ports(1, kind, SERVER)
+    prefix = ["ip", "netns", "exec", NS]
+    local_port = udp_client_port(prefix) if stock_client and transport == "udp" else None
     if stock_client:
         server = kerlico(args, root, folder, "server", transport, port)
-        client = stock(args, root, "client", transport, port)
+        client = stock(args, root, "client", transport, port, local_port=local_port)
     else:
         server = stock(args, root, "server", transport, port)
         client = kerlico(args, root, folder, "client", transport, port)
-    prefix = ["ip", "netns", "exec", NS]
     with fixtures.managed(server, folder, "server") as listener:
         if stock_client:
             fixtures.wait_for(listener, lambda: "openvpn" in listener.text().splitlines())
         else:
             fixtures.wait_for(listener, lambda: interface_ready() and "Initialization Sequence Completed" in listener.text())
         with fixtures.managed(prefix + client, folder, "client") as dialer:
-            fixtures.wait_for(dialer, lambda: interface_ready(*prefix))
-            command(*prefix, "ip", "route", "replace", f"{ORIGIN}/32", "dev", TUN)
-            command(*prefix, sys.executable, str(Path(__file__).resolve()), "--probe",
-                    str(origins.tcp.server_address[1]), str(origins.udp.server_address[1]))
-            dialer.ensure_alive()
+            first = check_client(prefix, dialer, listener, origins, stock_client, local_port)
+            if local_port is not None:
+                # Crash just this test process without giving it a chance to send EXIT.
+                dialer.ensure_alive()
+                started = time.monotonic()
+                dialer.process.kill()
+                fixtures.require(dialer.process.wait(timeout=3) == -signal.SIGKILL,
+                                 "first client exited before the forced disconnect")
+        if local_port is not None:
+            fixtures.wait_for(listener, lambda: tunnel_absent(prefix) and not udp_bound(prefix, local_port),
+                              seconds=3)
+            with fixtures.managed(prefix + client, folder, "client-reconnect") as replacement:
+                second = check_client(prefix, replacement, listener, origins, stock_client, local_port)
+                elapsed = time.monotonic() - started
+                fixtures.require(first != second and elapsed < 20,
+                                 "same-port reconnect did not establish a fresh session in time")
         if stock_client:
-            bad = stock(args, root, "client", transport, port, "other")
-            with fixtures.managed(prefix + bad + ["--hand-window", "5"], folder, "unregistered") as rejected:
-                try:
-                    status = rejected.process.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    raise AssertionError("unregistered client did not terminate")
-                assert status != 0 and "Initialization Sequence Completed" not in rejected.text()
+            fixtures.wait_for(listener, lambda: tunnel_absent(prefix), seconds=3)
+            bad = stock(args, root, "client", transport, port, "other", local_port=local_port)
+            check_unregistered(prefix, bad, folder, listener, origins)
         listener.ensure_alive()
     print(f"PASS {label}: TCP payload and FIN, UDP payload and source", flush=True)
+    if local_port is not None:
+        print(f"PASS {label} reconnect from {CLIENT}:{local_port}, peer-id {first} -> {second} "
+              f"in {elapsed:.3f}s", flush=True)
 
 
 @contextlib.contextmanager
@@ -202,7 +280,7 @@ def macos(args, root):
     identities(root)
     carrier = "::1"
     address = "127.0.0.1"
-    tunnel_ip = "10.73.11.2"
+    tunnel_ip = TUN_CLIENT
     source_port = 40123
     payload = b"encrypted IPv4 datagram" * 8
     with fixtures.Fixtures() as origins:
@@ -296,7 +374,10 @@ def main():
     if os.environ.get("KERLICO_OPENVPN_TEST_NS") != "1":
         os.execvp("unshare", ["unshare", "--net", "--mount", "--propagation", "private",
                   "env", "KERLICO_OPENVPN_TEST_NS=1", sys.executable, *sys.argv])
-    with linux_network(), fixtures.Fixtures() as origins:
+    with linux_network() as prefix, fixtures.Fixtures() as origins:
+        # If a client exits mid-probe the default veth route must not reach
+        # the origin directly. This fallback dies with the test namespace.
+        command(*prefix, "ip", "route", "add", "unreachable", f"{ORIGIN}/32", "metric", "32767")
         args.output.mkdir(mode=0o700, parents=True)
         identities(args.output)
         origins.tcp = origins.add(fixtures.ThreadedTCP, ORIGIN, fixtures.EchoTCP, "openvpn-tcp")

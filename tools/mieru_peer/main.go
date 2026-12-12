@@ -291,6 +291,21 @@ func address(network, text string) (model.NetAddrSpec, error) {
 	return a, err
 }
 
+func udpSourceMatches(target, source string) bool {
+	wantHost, wantPort, err := net.SplitHostPort(target)
+	if err != nil {
+		return false
+	}
+	host, port, err := net.SplitHostPort(source)
+	if err != nil || port != wantPort {
+		return false
+	}
+	if wantHost == "localhost" {
+		return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	}
+	return host == wantHost
+}
+
 func probe(o options) error {
 	m, ok := pb.MultiplexingLevel_value[o.multiplexing]
 	if !ok || m < 1 || m > 4 {
@@ -403,9 +418,8 @@ func probe(o options) error {
 		if err != nil || !bytes.Equal(payload, buf[:n]) {
 			return udpFailure("udp-bytes", i, length, n, a.String(), source, buf[:n], err)
 		}
-		_, port, splitErr := net.SplitHostPort(from.String())
-		if splitErr != nil || port != strconv.Itoa(a.Port) {
-			return udpFailure("udp-source", i, length, n, a.String(), source, buf[:n], splitErr)
+		if !udpSourceMatches(udpTargets[i%len(udpTargets)], source) {
+			return udpFailure("udp-source", i, length, n, a.String(), source, buf[:n], nil)
 		}
 	}
 	emit(map[string]any{"status": "pass", "tcp_sessions": tcpSessions, "udp_packets": i,

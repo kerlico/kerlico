@@ -17,21 +17,6 @@ pub const CLIENT: ClientEntry = ClientEntry::ProxyWithDatagramLanding(upstream);
 
 /// 本机入口键已由叶子取走；其余键只能是 mieru 自己的设置。
 fn upstream(peer: &PeerAddr, settings: &Settings) -> Result<Arc<dyn Upstream>, OpenError> {
-    if settings.keys().any(|key| {
-        !matches!(
-            key,
-            "username"
-                | "password"
-                | "transport"
-                | "portRange"
-                | "mtu"
-                | "multiplexing"
-                | "handshakeMode"
-                | "lowEntropyMode"
-        )
-    }) {
-        return Err(OpenError::Settings);
-    }
     let client = if settings.runtime().is_some() {
         cached_client(peer.host(), peer.port(), settings)?
     } else {
@@ -67,8 +52,11 @@ impl Stream for ProxyConn {
 
 struct ProxyAssoc(Assoc);
 impl Association for ProxyAssoc {
-    fn send_to(&self, _source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
-        self.0.send_to(host, port, payload)
+    fn send_to(&self, source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+        kerlico_shared::ignore_udp_refusal(self.try_send_to(source, host, port, payload))
+    }
+    fn try_send_to(&self, _source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+        self.0.send_to(host, port, payload).map_err(datagram_error)
     }
     fn recv_for(&self, wait: Duration) -> io::Result<(String, u16, Vec<u8>)> {
         self.0.recv_for(wait)
@@ -220,8 +208,16 @@ impl InboundStream for DatagramRelay {
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
         self.assoc
             .send_to(&self.host, self.port, buf)
+            .map_err(datagram_error)
             .map_err(map_io)?;
         Ok(buf.len())
+    }
+}
+
+fn datagram_error(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::InvalidInput => io::ErrorKind::WouldBlock.into(),
+        _ => error,
     }
 }
 
@@ -324,5 +320,9 @@ mod tests {
         assert!(upstream(&peer, &settings).is_ok());
         settings.insert_text("unknown", "true");
         assert!(upstream(&peer, &settings).is_err(), "未知键必须拒绝");
+        assert!(matches!(
+            cached_client(peer.host(), peer.port(), &settings),
+            Err(OpenError::Settings)
+        ));
     }
 }

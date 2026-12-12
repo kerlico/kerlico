@@ -276,14 +276,14 @@ impl<R: AsyncRead + Unpin> AsyncBufReadVectored for Receive<R> {
     }
 }
 
-struct SendRecords {
-    socket: OwnedWriteHalf,
+struct SendRecords<W = OwnedWriteHalf> {
+    socket: W,
     writer: EncryptedWriter,
     filled: usize,
     input_records: usize,
 }
 
-impl AsyncWriteInput for SendRecords {
+impl<W: AsyncWrite + Unpin> AsyncWriteInput for SendRecords<W> {
     fn poll_input(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<WriteInput<'_>>> {
         let this = self.get_mut();
         let EncryptedWriter::Aead2022(writer) = &mut this.writer else {
@@ -307,7 +307,7 @@ impl AsyncWriteInput for SendRecords {
     }
 }
 
-impl AsyncWrite for SendRecords {
+impl<W: AsyncWrite + Unpin> AsyncWrite for SendRecords<W> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -534,6 +534,49 @@ mod tests {
             source.consume(5);
             assert!(source.fill_buf().await.is_err(), "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sync_tcp_retries_only_the_unconfirmed_batch_after_timeout() -> io::Result<()> {
+        use kerlico_shared::{InboundStream, PlaneFault};
+        use kerlico_ss2022::{block, TcpFlow};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let control = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let (_local, _) = listener.accept()?;
+        let kind = method("2022-blake3-aes-128-gcm").unwrap();
+        let key = vec![0x34; kind.key_len()];
+        let mut writer = EncryptedWriter::new(
+            StreamType::Server, kind, &key, &vec![0x56; kind.salt_len()],
+        );
+        writer.set_request_nonce(Bytes::from(vec![0x78; kind.salt_len()]));
+        // Allow one full batch plus only part of the next encrypted record.
+        let batch = RECORD_BATCH * usize::from(u16::MAX);
+        let capacity = batch + 512;
+        let (socket, mut peer) = tokio::io::duplex(capacity);
+        let stream = crate::Tcp(Some(TcpFlow::from_input_halves(
+            control,
+            receive(tokio::io::empty(), kind),
+            SendRecords { socket, writer, filled: 0, input_records: 1 },
+            Vec::new(),
+        )));
+        let payload: Vec<u8> = (0..batch + 4096).map(|n| (n % 251) as u8).collect();
+        assert_eq!(stream.write_to_user(&payload), Ok(batch));
+        let tail = &payload[batch..];
+        assert_eq!(stream.write_to_user(tail), Err(PlaneFault::Again));
+
+        let wait = Duration::from_secs(2);
+        let mut wire = vec![0; capacity];
+        block(wait, peer.read_exact(&mut wire))?;
+        assert_eq!(stream.write_to_user(tail), Ok(tail.len()));
+        assert_eq!(stream.finish_to_user(), Ok(true));
+        block(wait, peer.read_to_end(&mut wire))?;
+        let mut client = receive(Cursor::new(wire), kind);
+        client.reader = DecryptedReader::new(StreamType::Client, kind, &key);
+        let mut decoded = Vec::new();
+        block(wait, client.read_to_end(&mut decoded))?;
+        assert_eq!(decoded, payload);
         Ok(())
     }
 

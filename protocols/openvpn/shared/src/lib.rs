@@ -10,7 +10,8 @@ pub use wire::SocketWake;
 #[cfg(target_os = "linux")]
 pub use wire::SocketRegistration;
 pub use wire::{
-    is_initial_reset, retry, Carrier, TcpCarrier, UdpCarrier, FRAME_BATCH, MAX_FRAME, POLL,
+    is_initial_reset, retry, Carrier, DatagramHeader, TcpCarrier, UdpCarrier, FRAME_BATCH, MAX_FRAME,
+    POLL,
 };
 
 use std::io;

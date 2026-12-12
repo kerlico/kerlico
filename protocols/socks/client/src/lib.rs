@@ -295,28 +295,30 @@ impl Datagram {
 }
 
 impl Association for Datagram {
-    fn send_to(&self, _: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+    fn send_to(&self, source: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
+        kerlico_shared::ignore_udp_refusal(self.try_send_to(source, host, port, payload))
+    }
+    fn try_send_to(&self, _: SocketAddr, host: &str, port: u16, payload: &[u8]) -> io::Result<()> {
         self.check()?;
-        if port == 0 || payload.len() > MAX_WIRE {
-            return Ok(());
-        }
+        if port == 0 || payload.len() > MAX_WIRE { return Err(io::ErrorKind::WouldBlock.into()); }
         let mut wire = Vec::with_capacity(payload.len() + 22);
         wire.extend([0, 0, 0]);
-        if encode(
+        encode(
             &mut wire,
             &Address {
                 host: host.into(),
                 port,
             },
         )
-        .is_err()
-            || wire.len() + payload.len() > MAX_WIRE
-        {
-            return Ok(());
-        }
+        .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if wire.len() + payload.len() > MAX_WIRE { return Err(io::ErrorKind::WouldBlock.into()); }
         wire.extend_from_slice(payload);
-        self.socket.send(&wire)?;
-        Ok(())
+        match self.socket.send(&wire) {
+            Ok(n) if n == wire.len() => Ok(()),
+            Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+            Err(error) if kerlico_shared::udp_send_refused(&error) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(error) => Err(error),
+        }
     }
 
     fn recv_for(&self, wait: Duration) -> io::Result<(String, u16, Vec<u8>)> {
@@ -418,7 +420,7 @@ impl InboundStream for Landing {
         match self {
             Self::Tcp(stream) => (&*stream.socket).write(buf).map_err(map_io),
             Self::Udp(association, target) => association
-                .send_to(([0; 4], 0).into(), target.host(), target.port(), buf)
+                .try_send_to(([0; 4], 0).into(), target.host(), target.port(), buf)
                 .map(|()| buf.len())
                 .map_err(map_io),
         }
@@ -436,6 +438,30 @@ impl InboundStream for Landing {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn udp_size_includes_the_socks_address_and_keeps_the_association() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let control = TcpStream::connect(listener.local_addr()?)?;
+        let (_server, _) = listener.accept()?;
+        control.set_nonblocking(true)?;
+        let receiver = UdpSocket::bind("127.0.0.1:0")?;
+        receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        socket.connect(receiver.local_addr()?)?;
+        let assoc = Datagram { control: Arc::new(control), socket, receive: Mutex::default() };
+        let source = receiver.local_addr()?;
+        let oversized = vec![0; MAX_WIRE - 9];
+        assoc.send_to(source, "127.0.0.1", 0, b"x")?;
+        assoc.send_to(source, "127.0.0.1", 53, &oversized)?;
+        assert_eq!(assoc.try_send_to(source, "127.0.0.1", 0, b"x").unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(assoc.try_send_to(source, "127.0.0.1", 53, &oversized).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assoc.send_to(source, "127.0.0.1", 53, b"next")?;
+        let mut buf = [0; 64];
+        let n = receiver.recv(&mut buf)?;
+        assert_eq!(decode_udp(&buf[..n])?.1, b"next");
+        Ok(())
+    }
 
     #[test]
     fn tcp_landing_reports_partial_progress_under_backpressure() {

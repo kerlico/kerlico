@@ -15,7 +15,7 @@ pub const CLIENT: ClientEntry = ClientEntry::Tunnel(connect);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn connect(peer: &PeerAddr, settings: &Settings) -> Result<Box<dyn DataPlane>, OpenError> {
-    Ok(Box::new(OpenvpnPlane(open(peer, settings)?)))
+    Ok(Box::new(OpenvpnPlane(Some(open(peer, settings)?))))
 }
 
 fn open(peer: &PeerAddr, settings: &Settings) -> Result<Session, OpenError> {
@@ -70,15 +70,30 @@ fn open(peer: &PeerAddr, settings: &Settings) -> Result<Session, OpenError> {
     })
 }
 
-struct OpenvpnPlane(Session);
+struct OpenvpnPlane(Option<Session>);
+
+impl OpenvpnPlane {
+    fn exchange<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Session) -> io::Result<T>,
+    ) -> Result<T, PlaneFault> {
+        let session = self.0.as_mut().ok_or(PlaneFault::Closed)?;
+        let result = operation(session).map_err(fault);
+        if matches!(result, Err(PlaneFault::Closed)) {
+            // A UDP socket may still accept writes after EXIT or expiry.
+            self.0 = None;
+        }
+        result
+    }
+}
 
 impl DataPlane for OpenvpnPlane {
     fn send(&mut self, packet: Packet) -> Result<(), PlaneFault> {
-        self.0.send(packet.as_bytes()).map_err(fault)
+        self.exchange(|session| session.send(packet.as_bytes()))
     }
 
     fn recv(&mut self) -> Result<Packet, PlaneFault> {
-        let packet = self.0.receive().map_err(fault)?.ok_or(PlaneFault::Again)?;
+        let packet = self.exchange(Session::receive)?.ok_or(PlaneFault::Again)?;
         Packet::from_ip_packet(packet).map_err(|_| PlaneFault::Transport)
     }
 }
@@ -86,6 +101,8 @@ impl DataPlane for OpenvpnPlane {
 fn fault(error: io::Error) -> PlaneFault {
     match error.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => PlaneFault::Again,
+        // Carriers translate a normal receive timeout to Ok(None). A timeout
+        // propagated by Session is a session or control retry deadline.
         io::ErrorKind::TimedOut
         | io::ErrorKind::UnexpectedEof
         | io::ErrorKind::ConnectionAborted
@@ -137,4 +154,111 @@ fn run_tun(peer: &PeerAddr, settings: &Settings, interface: &str) -> Result<(), 
         eprintln!("OpenVPN TUN: {error}");
         OpenError::Transport
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    type Frame = io::Result<Option<Vec<u8>>>;
+
+    struct Queue {
+        tx: mpsc::Sender<Frame>,
+        rx: mpsc::Receiver<Frame>,
+        stall: Arc<AtomicBool>,
+    }
+
+    impl Carrier for Queue {
+        fn datagrams(&self) -> bool { true }
+        fn ipv6(&self) -> bool { false }
+        fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+            if self.stall.swap(false, Ordering::AcqRel) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.tx.send(Ok(Some(frame.to_vec()))).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        }
+        fn receive(&mut self) -> Frame {
+            self.rx.recv_timeout(Duration::from_secs(3)).map_err(|_| io::ErrorKind::TimedOut)?
+        }
+    }
+
+    struct Fixture {
+        plane: OpenvpnPlane,
+        server: Session,
+        input: mpsc::Sender<Frame>,
+        stall: Arc<AtomicBool>,
+    }
+
+    fn connected() -> io::Result<Fixture> {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = identity.cert.pem();
+        let key = identity.key_pair.serialize_pem();
+        let server_tls = kerlico_openvpn::server_tls(&cert, &cert, &key)?;
+        let client_tls = kerlico_openvpn::client_tls(&cert, &cert, &key)?;
+        let (up, requests) = mpsc::channel();
+        let (input, replies) = mpsc::channel();
+        let server = Queue { tx: input.clone(), rx: requests, stall: Arc::default() };
+        let worker = std::thread::spawn(move || {
+            kerlico_openvpn::server(Box::new(server), Arc::new(server_tls), |_| {
+                Ok(kerlico_openvpn::Tunnel {
+                    address: "10.8.0.2".parse().unwrap(),
+                    netmask: "255.255.255.0".parse().unwrap(),
+                    gateway: Some("10.8.0.1".parse().unwrap()),
+                    mtu: 1400,
+                    peer_id: 1,
+                })
+            })
+        });
+        let stall = Arc::new(AtomicBool::new(false));
+        let queue = Queue { tx: up, rx: replies, stall: stall.clone() };
+        let client = kerlico_openvpn::client(Box::new(queue), Arc::new(client_tls), "localhost")?;
+        let server = worker.join().unwrap()?;
+        Ok(Fixture { plane: OpenvpnPlane(Some(client)), server, input, stall })
+    }
+
+    fn packet(len: u16) -> Packet {
+        let mut data = vec![0; usize::from(len)];
+        data[0] = 0x45;
+        data[2..4].copy_from_slice(&len.to_be_bytes());
+        Packet::from_ip_packet(data).unwrap()
+    }
+
+    #[test]
+    fn terminal_receive_releases_carrier_and_stops_both_directions() -> io::Result<()> {
+        for kind in [io::ErrorKind::ConnectionAborted, io::ErrorKind::TimedOut] {
+            let mut f = connected()?;
+            f.input.send(Err(kind.into())).unwrap();
+            assert_eq!(f.plane.recv(), Err(PlaneFault::Closed));
+            assert_eq!(f.plane.send(packet(20)), Err(PlaneFault::Closed));
+            assert!(f.input.send(Ok(None)).is_err());
+            assert_eq!(f.plane.recv(), Err(PlaneFault::Closed));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_send_releases_the_receive_side() -> io::Result<()> {
+        let mut f = connected()?;
+        drop(f.server);
+        assert_eq!(f.plane.send(packet(20)), Err(PlaneFault::Closed));
+        assert!(f.input.send(Ok(None)).is_err());
+        assert_eq!(f.plane.recv(), Err(PlaneFault::Closed));
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_stalls_and_local_mtu_errors_allow_later_packets() -> io::Result<()> {
+        let mut f = connected()?;
+        f.input.send(Ok(None)).unwrap();
+        assert_eq!(f.plane.recv(), Err(PlaneFault::Again));
+        assert_eq!(f.plane.send(packet(1401)), Err(PlaneFault::Transport));
+        f.stall.store(true, Ordering::Release);
+        assert_eq!(f.plane.send(packet(20)), Err(PlaneFault::Again));
+        assert_eq!(f.plane.send(packet(20)), Ok(()));
+        f.server.send(packet(24).as_bytes())?;
+        assert_eq!(f.plane.recv(), Ok(packet(24)));
+        Ok(())
+    }
 }

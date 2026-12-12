@@ -75,6 +75,9 @@ impl State {
         let result = stream.take(&mut rx, &mut self.fallback[..n]);
         if result.is_some() {
             rx.task_readers.retain(|(id, _)| *id != self.ticket);
+            // Another reader delivered our data or FIN. Pass on any receive
+            // lease wakeup even if this consumer doesn't poll again soon.
+            self.owner_wait = None;
         } else if let Some((_, waker)) = rx
             .task_readers
             .iter_mut()
@@ -133,7 +136,7 @@ impl State {
                 self.inner.close();
                 continue;
             }
-            self.direct = Direct::reader(self.core.sid, self.limit);
+            self.direct = Direct::reader(&self.core, self.limit);
             let result = pump(&self.inner, side, &mut self.direct).and_then(|alive| {
                 if alive && self.direct.bytes != 0 && !self.direct.blocked {
                     append_ready(&self.inner, side, &mut self.direct)
@@ -156,7 +159,7 @@ impl State {
             // Deliver it before terminating this session on a later error.
             if let Some(result) = self.queued(stream, cx) {
                 self.queued = 0..result?;
-                if !self.queued.is_empty() {
+                if !self.queued.is_empty() || !self.terminal {
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -409,16 +412,21 @@ pub(super) async fn background(inner: &Arc<Inner>) -> io::Result<()> {
             tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = native.read_notify.notified() => {}, _ = closed => return Ok(()) }
             continue;
         }
-        let owner = native.owner_notify.notified();
-        tokio::pin!(owner);
-        owner.as_mut().enable();
         let space = native.space_notify.notified();
         tokio::pin!(space);
         space.as_mut().enable();
-        let side = inner.rx.lock().expect("idle receive owner").take();
-        let Some(mut side) = side else {
-            tokio::select! { _ = owner => {}, _ = closed => return Ok(()) }
-            continue;
+        let mut side = loop {
+            // Unregister our waiter as soon as we win the lease. Otherwise
+            // we can take our own notify_one and park with a reader waiting.
+            let owner = native.owner_notify.notified();
+            tokio::pin!(owner);
+            owner.as_mut().enable();
+            if let Some(side) = inner.rx.lock().expect("idle receive owner").take() {
+                break side;
+            }
+            // Once selected for a handoff, claim or requeue for the lease.
+            // Going back to background_wait could strand another waiter.
+            tokio::select! { _ = owner => {}, _ = &mut closed => return Ok(()) }
         };
         let mut direct = Direct::none();
         let result = if side.ended {
@@ -448,5 +456,69 @@ pub(super) async fn background(inner: &Arc<Inner>) -> io::Result<()> {
         } else {
             tokio::task::yield_now().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle_stream() -> (Stream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let inner = Arc::new(
+            Inner::new(
+                Role::Client,
+                Established::plaintext(socket),
+                SchemeCell::new(crate::Scheme::default_scheme()),
+                Parser::new(Role::Client, None),
+            )
+            .unwrap(),
+        );
+        let core = Arc::new(Core::new(1, Parse::Data, Arc::downgrade(&inner)));
+        inner.streams.lock().unwrap().insert(1, core.clone());
+        (Stream { core, session: inner }, peer)
+    }
+
+    #[test]
+    fn queued_data_passes_a_receive_wakeup_to_the_next_waiter() {
+        let (stream, _peer) = idle_stream();
+        let inner = &stream.session;
+        let side = inner.rx.lock().unwrap().take();
+        let native = inner.native.as_ref().unwrap();
+        let mut state = State::new(&stream, 32);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(state.poll(&stream, &mut cx).is_pending());
+        let mut next = Box::pin(native.owner_notify.notified());
+        assert!(!next.as_mut().enable());
+
+        stream.core.rx.lock().unwrap().queue.push(b"ready");
+        *inner.rx.lock().unwrap() = side;
+        native.owner_notify.notify_one();
+        assert!(matches!(state.poll(&stream, &mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(&state.fallback[state.queued.clone()], b"ready");
+        assert!(next.as_mut().enable(), "a ready reader kept the wakeup");
+    }
+
+    #[test]
+    fn an_idle_receiver_hands_the_lease_to_a_reader_that_arrived_while_waiting() {
+        let (stream, _peer) = idle_stream();
+        let _entered = runtime().unwrap().enter();
+        let inner = &stream.session;
+        let side = inner.rx.lock().unwrap().take();
+        let mut idle = Box::pin(background(inner));
+        let mut state = State::new(&stream, 32);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(idle.as_mut().poll(&mut cx).is_pending());
+        assert!(state.poll(&stream, &mut cx).is_pending());
+
+        *inner.rx.lock().unwrap() = side;
+        inner.native.as_ref().unwrap().owner_notify.notify_one();
+        assert!(idle.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            state.owner_wait.as_mut().unwrap().as_mut().enable(),
+            "the idle receiver consumed the handoff and went back to sleep"
+        );
     }
 }

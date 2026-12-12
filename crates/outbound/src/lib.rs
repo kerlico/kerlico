@@ -7,8 +7,6 @@ mod network;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
 
 use kerlico_shared::{
     Destination, Handoff, InboundStream, OpenError, PlaneFault, Settings, Traffic, Transport,
@@ -283,6 +281,9 @@ impl Outbound {
         tcp: bool,
         request: &[u8],
     ) -> Result<Vec<u8>, OpenError> {
+        if tcp && request.len() > u16::MAX as usize {
+            return Err(OpenError::Settings);
+        }
         let family_ok = match exit {
             Exit::NativeV4 | Exit::WarpV4 => peer.is_ipv4(),
             Exit::NativeV6 | Exit::WarpV6 => peer.is_ipv6(),
@@ -334,29 +335,14 @@ impl copy::PipeWrite for RemoteWrite {
         Ok(())
     }
 
-    fn write_pipe(&mut self, buf: &[u8]) -> Result<(), OpenError> {
+    fn write_pipe(&mut self, buf: &[u8]) -> Result<usize, OpenError> {
         if self.transport == Transport::Udp {
-            return if self
-                .stream
-                .write_to_user(buf)
-                .map_err(|_| OpenError::Transport)?
-                == buf.len()
-            {
-                Ok(())
-            } else {
-                Err(OpenError::Transport)
-            };
+            return self.stream.forward_datagram(buf, None).map_err(|fault| match fault {
+                PlaneFault::Again => OpenError::Again,
+                _ => OpenError::Transport,
+            });
         }
-        let mut sent = 0;
-        while sent < buf.len() {
-            match self.stream.write_to_user(&buf[sent..]) {
-                Ok(0) => return Err(OpenError::Transport),
-                Ok(n) => sent += n,
-                Err(PlaneFault::Again) => thread::sleep(Duration::from_millis(5)),
-                Err(_) => return Err(OpenError::Transport),
-            }
-        }
-        Ok(())
+        copy::write_stream(self.stream.as_ref(), buf)
     }
 }
 
@@ -428,6 +414,28 @@ mod tests {
             .unwrap();
         assert_eq!(got, b"dns");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dns_exchange_keeps_large_udp_replies_and_rejects_tcp_length_wrap() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = socket.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let (_, from) = socket.recv_from(&mut [0; 32]).unwrap();
+            socket.send_to(&[42; 4096], from).unwrap();
+        });
+        let outbound = Outbound::new();
+        let response = outbound.exchange(Exit::NativeV4, peer, false, b"dns").unwrap();
+        server.join().unwrap();
+        assert_eq!(response.len(), 4096);
+        assert!(response.iter().all(|byte| *byte == 42));
+        for exit in [Exit::NativeV4, Exit::WarpV4, Exit::Landing] {
+            assert_eq!(
+                outbound.exchange(exit, peer, true, &vec![0; 65536]),
+                Err(OpenError::Settings),
+            );
+        }
     }
 
     #[test]

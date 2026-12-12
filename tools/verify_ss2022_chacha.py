@@ -127,6 +127,15 @@ class Stream:
     def read_payload(self, sock):
         return self.read(sock, int.from_bytes(self.read(sock, 2), "big"))
 
+    def expect_payload(self, sock, expected, first=b""):
+        # One application write can span the initial payload and later records.
+        fixtures.require(expected.startswith(first), "unexpected initial TCP payload")
+        offset = len(first)
+        while offset < len(expected):
+            part = self.read_payload(sock)
+            fixtures.require(part and expected.startswith(part, offset), "unexpected TCP payload record")
+            offset += len(part)
+
     def write_payload(self, data):
         return self.write(len(data).to_bytes(2, "big")) + self.write(data)
 
@@ -199,12 +208,10 @@ def test_server(paths, root, origins, count, stock):
             rx = Stream(key, fixtures.exact(tcp, 32), count)
             h = check_header(rx.read(tcp, 43), 1)
             assert h[:32] == salt
-            assert rx.read(tcp, int.from_bytes(h[32:], "big")) == message
+            first = rx.read(tcp, int.from_bytes(h[32:], "big"))
+            rx.expect_payload(tcp, message, first)
             tcp.sendall(tx.write_payload(second))
-            received = bytearray()
-            while len(received) < len(second):
-                received.extend(rx.read_payload(tcp))
-            assert received == second
+            rx.expect_payload(tcp, second)
         client = secrets.token_bytes(8)
         target = ipv4(origins.udp4.server_address[1])
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -240,14 +247,11 @@ def test_client(paths, root, origins, count, stock, landing=False):
             request = rx.read(sock, int.from_bytes(h, "big"))
             assert request.startswith(target)
             padding = int.from_bytes(request[7:9], "big")
-            assert padding <= 900 and (padding or len(request) > 9)
-            data = request[9 + padding:]
-            if not data:
-                data = rx.read_payload(sock)
-            assert data == message
+            assert padding <= 900 and len(request) >= 9 + padding and (padding or len(request) > 9)
+            rx.expect_payload(sock, message, request[9 + padding:])
             second_salt = secrets.token_bytes(32)
             tx = Stream(key, second_salt, count)
-            sock.sendall(second_salt + tx.write(header(1, salt + struct.pack("!H", len(data)))) + tx.write(data))
+            sock.sendall(second_salt + tx.write(header(1, salt + struct.pack("!H", len(message)))) + tx.write(message))
 
     class UDP(socketserver.BaseRequestHandler):
         def handle(self):

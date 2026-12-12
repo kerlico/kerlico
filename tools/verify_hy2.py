@@ -108,26 +108,69 @@ def http_connect(port, origin):
         fixtures.require(fixtures.exact(conn, len(payload)) == payload, "HTTP CONNECT payload differs")
 
 
-class ReplyAfterFin(socketserver.BaseRequestHandler):
-    def handle(self):
-        data = bytearray()
-        try:
-            while chunk := self.request.recv(4096):
-                data.extend(chunk)
-            self.request.sendall(b"after FIN: " + data)
-        except ConnectionResetError:
-            # A peer without half-close can reset the socket before the reply.
-            pass
+class HalfCloseUnavailable(fixtures.Failure):
+    """The origin received the complete request but the return path was lost."""
 
 
-def tcp_half_close(port, origin):
-    with contextlib.closing(fixtures.socks_connect(port, "127.0.0.1", origin)[0]) as conn:
-        data = b"request with a write close"
-        conn.sendall(data)
-        conn.shutdown(socket.SHUT_WR)
-        answer = b"after FIN: " + data
-        fixtures.require(fixtures.exact(conn, len(answer)) == answer, "TCP half-close lost the reply")
-        fixtures.require(conn.recv(1) == b"", "TCP half-close lost the final FIN")
+@contextlib.contextmanager
+def _half_close_step(stage, unavailable=()):
+    try:
+        yield
+    except (fixtures.Failure, OSError) as error:
+        kind = HalfCloseUnavailable if isinstance(error, unavailable) else fixtures.Failure
+        raise kind(f"{stage}: {type(error).__name__}: {error}") from error
+
+
+def _probe_half_close(port):
+    data = b"request with a write close"
+    answer = b"after FIN: " + data
+    # One listener per attempt lets us check the actual upload even when the
+    # client sees an immediate EOF. Keep shutdown adjacent to the request.
+    with socket.create_server(("127.0.0.1", 0), backlog=1) as listener:
+        listener.settimeout(fixtures.IO_BUDGET)
+        with _half_close_step("SOCKS CONNECT"):
+            conn, _ = fixtures.socks_connect(port, "127.0.0.1", listener.getsockname()[1])
+        with conn:
+            with _half_close_step("client upload and shutdown"):
+                conn.sendall(data)
+                conn.shutdown(socket.SHUT_WR)
+            with _half_close_step("origin accept"):
+                origin, _ = listener.accept()
+            with origin:
+                origin.settimeout(fixtures.IO_BUDGET)
+                with _half_close_step("origin request"):
+                    fixtures.require(fixtures.exact(origin, len(data)) == data, "request differs")
+                try:
+                    with _half_close_step("origin waiting for FIN", (socket.timeout, ConnectionResetError)):
+                        fixtures.require(origin.recv(1) == b"", "extra request data")
+                    with _half_close_step("origin reply", (BrokenPipeError, ConnectionResetError)):
+                        origin.sendall(answer)
+                except HalfCloseUnavailable:
+                    # A missing FIN must not hide unsolicited or partial data.
+                    if select.select([conn], [], [], 0)[0]:
+                        with _half_close_step("client before reply", (ConnectionResetError,)):
+                            fixtures.require(conn.recv(1) == b"", "unexpected response data")
+                    raise
+            with _half_close_step("client waiting for first reply byte", (socket.timeout, ConnectionResetError)):
+                first = conn.recv(1)
+            if not first:
+                raise HalfCloseUnavailable("client received EOF before the first reply byte")
+            with _half_close_step("client reply"):
+                fixtures.require(first == answer[:1] and fixtures.exact(conn, len(answer) - 1) == answer[1:],
+                                 "response differs")
+            with _half_close_step("client waiting for final FIN"):
+                fixtures.require(conn.recv(1) == b"", "extra response data")
+
+
+def tcp_half_close(port, name, *, allow_lost_half_close=False):
+    try:
+        _probe_half_close(port)
+    except HalfCloseUnavailable as error:
+        if not allow_lost_half_close:
+            raise HalfCloseUnavailable(f"{name}: TCP half-close unavailable ({error})") from error
+        print(f"OBSERVED {name}: TCP half-close unavailable ({error})", flush=True)
+    except fixtures.Failure as error:
+        raise fixtures.Failure(f"{name}: TCP half-close failed ({error})") from error
 
 
 def udp_payload(port, origins):
@@ -167,7 +210,7 @@ def udp_source_port(socks, origins):
             host, port = target.server_address
             data = bytes([index])
             udp.sendto(b"\0\0\0" + fixtures.encode_address(host, port) + data, bound)
-            source, reply = fixtures.unpack_udp(udp.recv(65535))
+            source, reply = fixtures.unpack_udp(fixtures.receive_datagram(udp, bound))
             fixtures.require(source == (host, port) and reply[2:] == data, "incorrect UDP source or payload")
             ports.append(struct.unpack("!H", reply[:2])[0])
         return ports[0] == ports[1]
@@ -179,19 +222,9 @@ def udp_alternate_reply(socks, origins):
         udp.settimeout(4)
         data = b"reply-from-another-port"
         udp.sendto(b"\0\0\0" + fixtures.encode_address(*origins.udp_relay.server_address) + data, bound)
-        source, got = fixtures.unpack_udp(udp.recv(65535))
+        source, got = fixtures.unpack_udp(fixtures.receive_datagram(udp, bound))
         fixtures.require(source == origins.udp_alternate.getsockname() and got == data,
                          "the alternate UDP reply did not keep its real source")
-
-
-def rejected(port, target):
-    with socket.create_connection(("127.0.0.1", port), 3) as conn:
-        conn.settimeout(12)
-        conn.sendall(b"\x05\x01\x00")
-        fixtures.require(fixtures.exact(conn, 2) == b"\x05\x00", "SOCKS frontend unavailable")
-        conn.sendall(b"\x05\x01\x00" + fixtures.encode_address("127.0.0.1", target))
-        answer = conn.recv(3)
-        fixtures.require(not answer or answer[:2] != b"\x05\x00", "SOCKS accepted a rejected request")
 
 
 class UdpRelay:
@@ -300,38 +333,26 @@ def run(paths, root, identity, origins, name, server_factory, client_factory, *,
             tcp_payload(socks, target)
             http_connect(http, target)
             if half_close:
-                fin = origins.add(fixtures.ThreadedTCP, "127.0.0.1", ReplyAfterFin, "after-fin")
-                try:
-                    tcp_half_close(socks, fin.server_address[1])
-                except (fixtures.Failure, OSError):
-                    if server_factory is not official_server:
-                        raise
-                    print(f"OBSERVED {name}: official peer did not preserve half-close", flush=True)
+                tcp_half_close(socks, name, allow_lost_half_close=server_factory is official_server)
             unused, = fixtures.free_ports(1)
-            rejected(socks, unused)
+            fixtures.expect_socks_rejection(socks, "127.0.0.1", unused, timeout=12)
             if udp:
                 udp_payload(socks, [origins.udp4.server_address[1], origins.udp4b.server_address[1]])
                 if udp_session:
                     fixtures.require(udp_source_port(socks, origins), "Hy2 UDP session split across source ports")
                     udp_alternate_reply(socks, origins)
             else:
-                try:
-                    control, client_udp, _ = associate(socks)
-                except fixtures.Failure:
-                    pass
-                else:
-                    control.close()
-                    client_udp.close()
-                    raise fixtures.Failure("server advertised UDP despite disabling it")
+                fixtures.expect_socks_rejection(socks, "0.0.0.0", 0, command=3)
+            client.ensure_alive()
         if wrong_password:
             wrong_socks, wrong_http = fixtures.free_ports(2)
             command = client_factory(paths, folder / "wrong.json", upstream, wrong_socks, wrong_http,
                                      identity, "wrong-password", extra=client_extra)
             with fixtures.managed(command, folder, "wrong") as client:
                 fixtures.wait_for(client, lambda: fixtures.ports_ready([wrong_socks]))
-                hits = origins.tcp4.count
-                rejected(wrong_socks, target)
-                fixtures.require(origins.tcp4.count == hits, "invalid credentials reached the origin")
+                fixtures.expect_bad_credentials(wrong_socks, origins.tcp4, timeout=12)
+                client.ensure_alive()
+        server.ensure_alive()
     print(f"PASS {name}", flush=True)
 
 

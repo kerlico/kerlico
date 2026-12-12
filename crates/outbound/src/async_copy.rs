@@ -22,10 +22,18 @@ pub(super) fn dispatch(
     counters: TrafficCounters,
     detached: bool,
 ) -> Result<(), OpenError> {
+    let executor = inbound.executor.clone();
+    // A synchronous caller cannot drive the same single-threaded executor
+    // while waiting for the relay. Reject before queuing any background work.
+    if !detached
+        && matches!(executor.runtime_flavor(), tokio::runtime::RuntimeFlavor::CurrentThread)
+        && tokio::runtime::Handle::try_current().is_ok_and(|current| current.id() == executor.id())
+    {
+        return Err(OpenError::Transport);
+    }
     socket
         .set_nonblocking(true)
         .map_err(|_| OpenError::Transport)?;
-    let executor = inbound.executor.clone();
     let socket = {
         let _entered = executor.enter();
         tokio::net::TcpStream::from_std(socket).map_err(|_| OpenError::Transport)?
@@ -155,6 +163,7 @@ where
 
 enum Source {
     Tcp(tokio::net::tcp::OwnedReadHalf),
+    #[cfg(test)]
     Other(Box<dyn AsyncRead + Send + Unpin>),
 }
 
@@ -166,6 +175,7 @@ impl AsyncRead for Source {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(read) => Pin::new(read).poll_read(cx, out),
+            #[cfg(test)]
             Self::Other(read) => Pin::new(read).poll_read(cx, out),
         }
     }
@@ -180,8 +190,10 @@ impl Source {
         loop {
             // An idle native connection should not allocate the encoder's
             // record buffers just to register a socket readiness notification.
-            if let Self::Tcp(read) = self {
-                ready!(read.as_ref().poll_read_ready(cx))?;
+            match self {
+                Self::Tcp(read) => ready!(read.as_ref().poll_read_ready(cx))?,
+                #[cfg(test)]
+                Self::Other(_) => {}
             }
             let mut input = ready!(writer.as_mut().poll_input(cx))?;
             let mut slots =
@@ -201,6 +213,7 @@ impl Source {
                     }
                     result => result?,
                 },
+                #[cfg(test)]
                 Self::Other(read) => {
                     let mut out = ReadBuf::new(&mut slots[0]);
                     ready!(Pin::new(read).poll_read(cx, &mut out))?;
@@ -666,6 +679,92 @@ mod tests {
             read: kerlico_shared::AsyncReadHalf::Plain(Box::new(read)),
             write: AsyncWriteHalf::plain(write),
         }
+    }
+
+    #[test]
+    fn sync_dispatch_cannot_wait_on_its_own_current_thread_executor() {
+        use kerlico_shared::{
+            Destination, Handoff, InboundStream, NodeTag, PlaneFault, Traffic, Transport, UserEmail,
+        };
+        use std::sync::mpsc;
+
+        struct Flow(tokio::runtime::Handle);
+        impl InboundStream for Flow {
+            fn take_async_tcp(&mut self) -> Result<Option<AsyncTcp>, PlaneFault> {
+                Ok(Some(AsyncTcp {
+                    executor: self.0.clone(),
+                    read: AsyncReadHalf::Plain(Box::new(io::Cursor::new(b"request".to_vec()))),
+                    write: AsyncWriteHalf::plain(tokio::io::sink()),
+                }))
+            }
+            fn read_from_user(&self, _: &mut [u8]) -> Result<usize, PlaneFault> {
+                unreachable!()
+            }
+            fn write_to_user(&self, _: &[u8]) -> Result<usize, PlaneFault> {
+                unreachable!()
+            }
+        }
+        struct Counts;
+        impl Traffic for Counts {
+            fn bind(&self, _: &UserEmail, _: &NodeTag, _: &str) -> TrafficCounters {
+                counters().0
+            }
+        }
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+        }
+
+        // Tokio timers cannot fire on a blocked executor. Enforce the deadline
+        // on a separate OS thread and exercise both public dispatch methods.
+        let (done, wait) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            runtime().block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let peer = listener.local_addr().unwrap();
+                for (detached, foreign) in [(false, false), (true, false), (false, true)] {
+                    let dest = Destination::new("127.0.0.1", peer.port(), Transport::Tcp).unwrap();
+                    let target = crate::DialTarget::from_destination(&dest, vec![peer]);
+                    let flow = Handoff::new(
+                        NodeTag::parse("node").unwrap(),
+                        UserEmail::parse("user").unwrap(),
+                        dest,
+                        Box::new(Flow(tokio::runtime::Handle::current())),
+                    );
+                    let outbound = crate::Outbound::new();
+                    let dispatch = move || {
+                        if detached {
+                            outbound.dispatch_on_executor(flow, crate::Exit::NativeV4, target, &Counts)
+                        } else {
+                            outbound.dispatch(flow, crate::Exit::NativeV4, target, &Counts)
+                        }
+                    };
+                    let caller = if foreign {
+                        Some(tokio::task::spawn_blocking(move || {
+                            runtime().block_on(async { dispatch() })
+                        }))
+                    } else {
+                        let expected = if detached { Ok(()) } else { Err(OpenError::Transport) };
+                        assert_eq!(dispatch(), expected);
+                        None
+                    };
+                    let (mut origin, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    origin.read_to_end(&mut request).await.unwrap();
+                    if foreign || detached {
+                        assert_eq!(request, b"request");
+                        origin.shutdown().await.unwrap();
+                    } else {
+                        assert!(request.is_empty());
+                    }
+                    if let Some(caller) = caller {
+                        caller.await.unwrap().unwrap();
+                    }
+                }
+            });
+            let _ = done.send(());
+        });
+        assert_ne!(wait.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Timeout));
+        worker.join().unwrap();
     }
 
     #[tokio::test]

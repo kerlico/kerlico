@@ -1,9 +1,12 @@
 //! XTLS Vision padding. The block layout matches Xray `XtlsPadding` / `XtlsUnpadding`.
 
+use crate::{decode_mux, HeaderError, MuxFrame};
+
 const CONTINUE: u8 = 0x00;
 const END: u8 = 0x01;
 const DIRECT: u8 = 0x02;
 const MAX_CONTENT: usize = 8192 - 21;
+const FILTER_PACKETS: i32 = 8;
 const TLS13: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
 
 /// One direction pair. `seal` pads outbound bytes. `push`/`pop` recover inbound bytes.
@@ -21,6 +24,8 @@ pub struct Vision {
     cursor: usize,
     plain: Vec<u8>,
     direct_in: bool,
+    // Only set while a reverse reader is in its initial Mux filter window.
+    reverse_boundary: Option<bool>,
     switch_read: bool,
     switch_write: bool,
     rem_cmd: i32,
@@ -33,7 +38,7 @@ impl Vision {
     pub fn new(id: [u8; 16]) -> Self {
         Self {
             id,
-            packets_left: 8,
+            packets_left: FILTER_PACKETS,
             is_tls: false,
             is_tls12: false,
             enable_xtls: false,
@@ -45,6 +50,7 @@ impl Vision {
             cursor: 0,
             plain: Vec::new(),
             direct_in: false,
+            reverse_boundary: None,
             switch_read: false,
             switch_write: false,
             rem_cmd: -1,
@@ -203,6 +209,22 @@ impl Vision {
                 }
             }
             if self.rem_cmd > 0 {
+                // Return each decoded block to the Mux reader before looking at
+                // the next one. A payload block may contain arbitrary bytes.
+                if self.rem_cmd == 5 && self.reverse_boundary.is_some() {
+                    if !self.plain.is_empty() { return; }
+                    if self.reverse_boundary == Some(true) {
+                        match early_frame(self.rest()) {
+                            Ok(used) => {
+                                self.plain.extend_from_slice(&self.inbox[self.cursor..self.cursor + used]);
+                                self.advance(used);
+                                return;
+                            }
+                            Err(HeaderError::Short) => return,
+                            Err(HeaderError::Bad) => {}
+                        }
+                    }
+                }
                 if self.rest().is_empty() {
                     return;
                 }
@@ -302,6 +324,11 @@ pub fn vision_pair<T: VisionTransport>(read: T, write: T, id: [u8; 16], prefix: 
 impl<T> VisionIo<T> {
     pub fn inner_mut(&mut self) -> &mut T { &mut self.inner }
 
+    /// Only the reverse portal has concurrent writers on its Vision downlink.
+    pub fn reverse_mux_decoder(&self) -> ReverseMuxDecoder {
+        ReverseMuxDecoder { state: Some(self.state.clone()), remaining: FILTER_PACKETS as usize }
+    }
+
     /// No decoded or partially parsed input may be skipped when handing off a read.
     pub fn drained_read_inner(&mut self) -> Option<&mut T> {
         let state = self.state.lock().expect("vision");
@@ -317,25 +344,122 @@ impl<T> VisionIo<T> {
     }
 }
 
+fn block_lengths(header: &[u8; 5]) -> (usize, usize) {
+    (u16::from_be_bytes([header[1], header[2]]) as usize,
+     u16::from_be_bytes([header[3], header[4]]) as usize)
+}
+
+// Xray's concurrent reverse writers can put a plain Mux frame on the wire
+// before another writer's END. The five bytes also look like a Vision header.
+// Short addresses fit within MAX_CONTENT, but a Mux length of 4 or more
+// would imply a padded metadata block of at least 1024 bytes. Xray sends
+// metadata (at most 512 + 4 bytes) separately from the payload.
+fn early_frame(bytes: &[u8]) -> Result<usize, HeaderError> {
+    let header = bytes.first_chunk::<5>().ok_or(HeaderError::Short)?;
+    let (content, pad) = block_lengths(header);
+    let short_mux = header[0] == CONTINUE && header[1] >= 4 && header[2] == 0 && header[3] != 0;
+    if content + pad <= MAX_CONTENT && !short_mux {
+        return Err(HeaderError::Bad);
+    }
+    if !matches!(header[4], crate::NEW | crate::KEEP | crate::END | crate::KEEPALIVE) {
+        return Err(HeaderError::Bad);
+    }
+    let (frame, size, len) = crate::mux::decode_mux_header(bytes)?;
+    if frame.id == 0 || frame.option > 3 { return Err(HeaderError::Bad); }
+    if bytes.len() < size + len { return Err(HeaderError::Short); }
+    Ok(size + len)
+}
+
+/// A reverse portal can finish a pending padded write after another writer
+/// has sent END. Only examine frame boundaries during the initial filter window.
+#[derive(Default)]
+pub struct ReverseMuxDecoder {
+    state: Option<std::sync::Arc<std::sync::Mutex<Vision>>>,
+    remaining: usize,
+}
+
+impl ReverseMuxDecoder {
+    pub fn decode(&mut self, bytes: &[u8]) -> Result<(MuxFrame, usize), HeaderError> {
+        let Some(state) = &self.state else { return decode_mux(bytes) };
+        let mut state = state.lock().expect("vision");
+        let direct = state.direct_in;
+        if !direct { state.reverse_boundary = Some(bytes.is_empty()); }
+        let frame = if direct && late_header(bytes)? { late_frame(bytes) } else { decode_mux(bytes) }?;
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            state.reverse_boundary = None;
+            drop(state);
+            self.state = None;
+        }
+        Ok(frame)
+    }
+}
+
+// END followed by the content length can also look like a regular Mux
+// header of 256+ bytes. Check the nested header and both lengths first.
+fn late_header(bytes: &[u8]) -> Result<bool, HeaderError> {
+    if !matches!(bytes, [CONTINUE | END, 0..=2, ..]) { return Ok(false); }
+    let header = bytes.first_chunk::<11>().ok_or(HeaderError::Short)?;
+    let size = u16::from_be_bytes([header[1], header[2]]) as usize;
+    let meta = u16::from_be_bytes([header[5], header[6]]) as usize;
+    let extra = if header[10] & crate::DATA != 0 { 4 } else { 2 };
+    Ok((4..=512).contains(&meta) && size == meta + extra && header[10] <= 3
+        && matches!(header[9], crate::NEW | crate::KEEP | crate::END | crate::KEEPALIVE))
+}
+
+fn late_block(bytes: &[u8]) -> Result<(&[u8], usize), HeaderError> {
+    let header = bytes.first_chunk::<5>().ok_or(HeaderError::Short)?;
+    let (content, pad) = block_lengths(header);
+    if !matches!(header[0], CONTINUE | END) || content == 0 || content + pad > MAX_CONTENT {
+        return Err(HeaderError::Bad);
+    }
+    let used = 5 + content + pad;
+    let block = bytes.get(..used).ok_or(HeaderError::Short)?;
+    if block[5 + content..].iter().any(|&b| b != 0) { return Err(HeaderError::Bad); }
+    Ok((&block[5..5 + content], used))
+}
+
+fn late_frame(bytes: &[u8]) -> Result<(MuxFrame, usize), HeaderError> {
+    let (header, mut used) = late_block(bytes)?;
+    let (mut frame, size, len) = crate::mux::decode_mux_header(header)?;
+    if size != header.len() { return Err(HeaderError::Bad); }
+    let mut command = bytes[0];
+    // Xray may split a full buffer in two when making room for padding.
+    for _ in 0..2 {
+        let remaining = len - frame.payload.len();
+        if remaining == 0 { break; }
+        if command == END {
+            let rest = bytes.get(used..used + remaining).ok_or(HeaderError::Short)?;
+            frame.payload.extend_from_slice(rest);
+            used += remaining;
+        } else {
+            let (payload, n) = late_block(&bytes[used..])?;
+            if payload.len() > remaining { return Err(HeaderError::Bad); }
+            command = bytes[used];
+            frame.payload.extend_from_slice(payload);
+            used += n;
+        }
+    }
+    if frame.payload.len() != len { return Err(HeaderError::Bad); }
+    Ok((frame, used))
+}
+
 impl<T: VisionTransport> std::io::Read for VisionIo<T> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() { return Ok(0); }
         loop {
-            let (n, finished) = {
+            let (n, finished, switch) = {
                 let mut state = self.state.lock().expect("vision");
-                (state.pop(buf), state.inbound_direct())
+                if state.plain.is_empty() && !state.rest().is_empty() { state.pump(); }
+                (state.pop(buf), state.inbound_direct(), state.take_read_switch())
             };
+            if switch { self.inner.read_direct()?; }
             if n > 0 { return Ok(n); }
             if finished { return self.inner.read(buf); }
             let mut bytes = [0; 8192];
             let n = self.inner.read(&mut bytes)?;
             if n == 0 { return Ok(0); }
-            let switch = {
-                let mut state = self.state.lock().expect("vision");
-                state.push(&bytes[..n]);
-                state.take_read_switch()
-            };
-            if switch { self.inner.read_direct()?; }
+            self.state.lock().expect("vision").inbox.extend_from_slice(&bytes[..n]);
         }
     }
 }
@@ -421,28 +545,128 @@ fn complete_record(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+
+    struct Memory(std::io::Cursor<Vec<u8>>, usize);
+    impl Read for Memory {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    impl Write for Memory {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { Ok(buf.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    impl VisionTransport for Memory {
+        fn read_direct(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn write_direct(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    fn block(command: u8, content: &[u8], pad: u16) -> Vec<u8> {
+        let mut bytes = vec![command];
+        bytes.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&pad.to_be_bytes());
+        bytes.extend_from_slice(content);
+        bytes.resize(bytes.len() + pad as usize, 0);
+        bytes
+    }
+
+    fn reverse_frames(bytes: &[u8], chunk: usize) -> Result<Vec<MuxFrame>, HeaderError> {
+        let (mut read, _) = vision_pair(Memory(std::io::Cursor::new(bytes.to_vec()), chunk),
+            Memory(std::io::Cursor::default(), chunk), [7; 16], &[]).unwrap();
+        let mut decoder = read.reverse_mux_decoder();
+        let mut pending = Vec::new();
+        let mut frames = Vec::new();
+        let mut buf = [0; 8192];
+        loop {
+            match decoder.decode(&pending) {
+                Ok((frame, used)) => {
+                    frames.push(frame);
+                    pending.drain(..used);
+                }
+                Err(HeaderError::Bad) => return Err(HeaderError::Bad),
+                Err(HeaderError::Short) => {
+                    let n = read.read(&mut buf).unwrap();
+                    if n == 0 {
+                        assert!(pending.is_empty());
+                        return Ok(frames);
+                    }
+                    pending.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_plain_frame_before_end_preserves_payload_boundaries() {
+        let first = crate::session_frame(2, true, 80, "first.test", &[0; 1024]);
+        let short = crate::session_frame(3, true, 80, "127.0.0.9", b"alpha");
+        let long = crate::session_frame(4, false, 53, "a-long-domain-for-reverse.test", b"udp");
+        let last = crate::session_frame(5, true, 80, "last.test", b"beta");
+        let encoded = crate::encode_mux(&first);
+        let mut wire = vec![7; 16];
+        wire.extend(block(CONTINUE, &encoded[..encoded.len() - first.payload.len()], 8));
+        // The block header also spells a plain KEEP on session 1.
+        wire.extend(block(CONTINUE, &first.payload, 258));
+        wire.extend(crate::encode_mux(&short));
+        wire.extend(crate::encode_mux(&long));
+        wire.extend(block(END, &crate::encode_mux(&last), 7));
+        let expected = vec![first, short, long, last];
+        for chunk in [1, 7, 8192] {
+            assert_eq!(reverse_frames(&wire, chunk).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn reverse_padded_writes_after_end_are_bounded_and_checked() {
+        let first = crate::session_frame(2, true, 80, "first.test", b"alpha");
+        let late = crate::session_frame(3, false, 53, "second.test", b"udp");
+        let mut empty = crate::session_frame(4, true, 80, "server-first.test", b"");
+        empty.option = 0;
+        let encoded = crate::encode_mux(&late);
+        let header = &encoded[..encoded.len() - late.payload.len()];
+        let mut wire = vec![7; 16];
+        wire.extend(block(END, &crate::encode_mux(&first), 1));
+        wire.extend(block(CONTINUE, header, 2));
+        wire.extend(block(CONTINUE, &late.payload, 5));
+        let pad = wire.len() - 1;
+        wire.extend(block(END, &crate::encode_mux(&empty), 4));
+        wire.extend(block(END, header, 9));
+        wire.extend(&late.payload);
+        wire.extend(crate::encode_mux(&first));
+        let expected = vec![first.clone(), late.clone(), empty, late, first.clone()];
+        for chunk in [1, 7, 8192] {
+            assert_eq!(reverse_frames(&wire, chunk).unwrap(), expected);
+        }
+        wire[pad] = 1;
+        assert_eq!(reverse_frames(&wire, 8192), Err(HeaderError::Bad));
+        wire[pad] = 0;
+        for _ in 5..FILTER_PACKETS { wire.extend(crate::encode_mux(&first)); }
+        wire.extend(block(CONTINUE, header, 2));
+        assert_eq!(reverse_frames(&wire, 8192), Err(HeaderError::Bad));
+    }
+
+    #[test]
+    fn reverse_regular_256_byte_metadata_is_not_a_late_end() {
+        let first = crate::session_frame(1, true, 80, "first.test", b"alpha");
+        let long = crate::session_frame(2, true, 80, &"a".repeat(247), b"beta");
+        let encoded = crate::encode_mux(&long);
+        assert_eq!(&encoded[..2], &[1, 0]);
+        let mut wire = vec![7; 16];
+        wire.extend(block(END, &crate::encode_mux(&first), 3));
+        wire.extend(encoded);
+        assert_eq!(reverse_frames(&wire, 1).unwrap(), vec![first, long]);
+    }
 
     #[test]
     fn read_handoff_waits_until_all_direct_prefix_bytes_are_consumed() {
-        use std::io::{Read, Write};
-        struct Memory(std::io::Cursor<Vec<u8>>);
-        impl Read for Memory {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.0.read(buf) }
-        }
-        impl Write for Memory {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { Ok(buf.len()) }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-        }
-        impl VisionTransport for Memory {
-            fn read_direct(&mut self) -> std::io::Result<()> { Ok(()) }
-            fn write_direct(&mut self) -> std::io::Result<()> { Ok(()) }
-        }
         let id = [7; 16];
         let mut prefix = id.to_vec();
         prefix.extend_from_slice(&[DIRECT, 0, 4, 0, 0]);
         prefix.extend_from_slice(b"headprefetched");
-        let (mut read, _) = vision_pair(Memory(std::io::Cursor::new(b"socket".to_vec())),
-            Memory(std::io::Cursor::new(Vec::new())), id, &prefix).unwrap();
+        let (mut read, _) = vision_pair(Memory(std::io::Cursor::new(b"socket".to_vec()), 8192),
+            Memory(std::io::Cursor::default(), 8192), id, &prefix).unwrap();
         assert!(read.drained_read_inner().is_none());
         let mut small = [0; 2];
         read.read_exact(&mut small).unwrap();

@@ -1,10 +1,11 @@
 //! Server leaf. Many inbound nodes, one outbound module.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use kerlico_outbound::{DialTarget, Exit, Native, Outbound, OutboundChoice};
 use kerlico_shared::dispatch;
@@ -186,9 +187,46 @@ struct Node {
     tag: NodeTag,
     outbound: OutboundChoice,
     inbound: Box<dyn Accept>,
-    users: BTreeSet<UserEmail>,
+    users: BTreeMap<UserEmail, udp::Table>,
     rules: Vec<route::Rule>,
     sniff: Vec<String>,
+}
+
+// Dropping a worker before its first instruction must also reject the request.
+struct PendingFlow(Option<Handoff>);
+
+impl PendingFlow {
+    fn start(mut self) -> Handoff {
+        self.0.take().expect("unstarted flow")
+    }
+}
+
+impl Drop for PendingFlow {
+    fn drop(&mut self) {
+        if let Some(flow) = self.0.take() {
+            let _ = flow.report_connect(Err(OpenError::Again));
+        }
+    }
+}
+
+// API and DNS listeners must survive transient accept and worker creation errors.
+fn serve_tcp(
+    listener: TcpListener,
+    handler: impl FnOnce(TcpStream) -> std::io::Result<()> + Clone + Send + 'static,
+) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let handle = handler.clone();
+                if thread::Builder::new().spawn(move || handle(stream)).is_ok() {
+                    continue;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {}
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// One process. Every node hands flows to the same `Outbound`.
@@ -294,7 +332,7 @@ impl Server {
             tag,
             outbound,
             inbound,
-            users: BTreeSet::new(),
+            users: BTreeMap::new(),
             rules: Vec::new(),
             sniff: Vec::new(),
         });
@@ -322,7 +360,7 @@ impl Server {
             tag,
             outbound,
             inbound,
-            users: BTreeSet::new(),
+            users: BTreeMap::new(),
             rules: Vec::new(),
             sniff: Vec::new(),
         });
@@ -341,7 +379,7 @@ impl Server {
             .find(|node| &node.tag == tag)
             .ok_or(Error::UnknownNode)?;
         node.inbound.add_user(&email, account)?;
-        node.users.insert(email);
+        node.users.insert(email, self.udp.for_new_registration());
         Ok(())
     }
 
@@ -351,7 +389,7 @@ impl Server {
             .iter_mut()
             .find(|node| &node.tag == tag)
             .ok_or(Error::UnknownNode)?;
-        if !node.users.contains(email) {
+        if !node.users.contains_key(email) {
             return Err(Error::UnknownUser);
         }
         node.inbound.remove_user(email)?;
@@ -404,27 +442,28 @@ impl Server {
     pub fn run(&mut self, dns: dns::Config) -> Result<(), Error> {
         self.set_dns(dns.clone());
         if let Some(addr) = dns.listen {
-            dns::serve(
+            if dns::serve(
                 addr,
                 dns.clone(),
                 self.fakedns.clone(),
                 self.fake_on,
                 self.outbound.clone(),
-            );
+            ).is_none() {
+                eprintln!("DNS listener failed at {addr}");
+            }
         }
         if let Some(addr) = self.api {
-            let tx = self.api_tx.clone();
-            let stats = self.stats.clone();
-            thread::spawn(move || {
-                if api::serve(addr, tx, stats).is_none() {
-                    eprintln!("api");
-                }
-            });
+            if api::serve(addr, self.api_tx.clone(), self.stats.clone()).is_none() {
+                eprintln!("API listener failed at {addr}");
+            }
         }
         loop {
             self.drain_api();
-            if !self.dispatch_next_with(&dns) {
-                self.wake.wait();
+            match self.dispatch_next_with(&dns) {
+                Ok(false) => self.wake.wait(),
+                Ok(true) => {}
+                // Notifications can coalesce. Keep draining other ready flows.
+                Err(error) => eprintln!("flow worker {error:?}"),
             }
         }
     }
@@ -436,48 +475,49 @@ impl Server {
     }
 
     fn apply_api(&mut self, cmd: api::Cmd) {
-        match cmd {
-            api::Cmd::Add(tag, email, settings, reply) => {
-                let ok = (|| {
-                    let tag = NodeTag::parse(&tag).map_err(|_| Error::Config)?;
-                    let email = UserEmail::parse(&email).map_err(|_| Error::Config)?;
-                    self.add_user(&tag, email, &settings)
-                })();
-                let _ = reply.send(ok.is_ok());
+        cmd.apply(|tag, email, settings| {
+            let (Ok(tag), Ok(email)) = (NodeTag::parse(tag), UserEmail::parse(email)) else {
+                return false;
+            };
+            match settings {
+                Some(settings) => self.add_user(&tag, email, settings),
+                None => self.remove_user(&tag, &email),
             }
-            api::Cmd::Remove(tag, email, reply) => {
-                let ok = (|| {
-                    let tag = NodeTag::parse(&tag).map_err(|_| Error::Config)?;
-                    let email = UserEmail::parse(&email).map_err(|_| Error::Config)?;
-                    self.remove_user(&tag, &email)
-                })();
-                let _ = reply.send(ok.is_ok());
-            }
-        }
+            .is_ok()
+        });
     }
 
     /// Accepts one ready flow and dials it. No ready flow leaves the process idle.
     pub fn dispatch_next(&mut self) -> Result<(), Error> {
         let dns = self.dns.read().expect("DNS runtime").clone();
-        self.dispatch_next_with(&dns);
-        Ok(())
+        self.dispatch_next_with(&dns).map(|_| ())
     }
 
-    fn accept_next(&mut self) -> Option<(usize, Handoff)> {
+    fn accept_next(&mut self) -> Option<(usize, Handoff, udp::Table)> {
         for _ in 0..self.nodes.len() {
             let index = self.next_node % self.nodes.len();
             self.next_node = (index + 1) % self.nodes.len();
-            if let Ok(handoff) = self.nodes[index].inbound.accept() {
-                return Some((index, handoff));
+            let node = &mut self.nodes[index];
+            if let Ok(handoff) = node.inbound.accept() {
+                // A worker can still be sniffing when this email is registered again.
+                let sessions = node.users.get(handoff.user()).unwrap_or(&self.udp);
+                return Some((index, handoff, sessions.clone()));
             }
         }
         None
     }
 
-    fn dispatch_next_with(&mut self, dns: &dns::Config) -> bool {
-        let Some((index, handoff)) = self.accept_next() else {
-            return false;
+    fn dispatch_next_with(&mut self, dns: &dns::Config) -> Result<bool, Error> {
+        let Some(worker) = self.next_worker(dns) else {
+            return Ok(false);
         };
+        thread::Builder::new().spawn(worker).map_err(|_| Error::Connect)?;
+        Ok(true)
+    }
+
+    fn next_worker(&mut self, dns: &dns::Config) -> Option<impl FnOnce() + Send + 'static> {
+        let (index, handoff, udp) = self.accept_next()?;
+        let pending = PendingFlow(Some(handoff));
         let rules = self.nodes[index].rules.clone();
         let choice = self.nodes[index].outbound;
         let sniff = self.nodes[index].sniff.clone();
@@ -488,10 +528,9 @@ impl Server {
         let fakes = self.fakedns.clone();
         let fake_on = self.fake_on;
         let geodata = self.geodata.clone();
-        let udp = self.udp.clone();
-        thread::spawn(move || {
+        Some(move || {
             if let Err(error) = Self::drive(
-                handoff,
+                pending.start(),
                 FlowPlan {
                     rules: &rules,
                     choice,
@@ -509,8 +548,7 @@ impl Server {
             ) {
                 eprintln!("flow {error:?}");
             }
-        });
-        true
+        })
     }
 
     fn drive(mut handoff: Handoff, plan: FlowPlan<'_>) -> Result<(), Error> {
@@ -549,18 +587,17 @@ impl Server {
                 None
             }
         });
-        let session = udp::key_from(handoff.node(), handoff.user(), handoff.peer(), &destination);
-        let fail = |key: Option<&udp::Key>| {
-            if let Some(key) = key {
-                sessions.end(key);
+        let session = udp::key_from(handoff.node(), handoff.user(), handoff.peer(), &destination)
+            .map(|key| sessions.session(key, std::time::Instant::now()));
+        let fail = || {
+            if let Some(session) = &session {
+                session.end();
             }
             Error::Connect
         };
         let mut lookup = |host: &str| dns.lookup(host, native, outbound);
         let exit = udp::adopt(
-            sessions,
             session.as_ref(),
-            std::time::Instant::now(),
             || {
                 route::choose(
                     rule_host.as_deref(),
@@ -578,7 +615,7 @@ impl Server {
         )
         .map_err(|_| {
             let _ = handoff.report_connect(Err(OpenError::Transport));
-            fail(session.as_ref())
+            fail()
         })?;
         if !matches!(exit, Exit::Landing) {
             resolved.resolve(&mut lookup);
@@ -586,7 +623,7 @@ impl Server {
         let addresses = family_addresses(&resolved.addresses, exit);
         if addresses.is_empty() && !matches!(exit, Exit::Landing) {
             let _ = handoff.report_connect(Err(OpenError::Transport));
-            return Err(fail(session.as_ref()));
+            return Err(fail());
         }
         let target = DialTarget {
             host: destination.host().to_string(),
@@ -596,7 +633,7 @@ impl Server {
         };
         outbound
             .dispatch_on_executor(handoff, exit, target, traffic)
-            .map_err(|_| fail(session.as_ref()))
+            .map_err(|_| fail())
     }
 }
 
@@ -660,6 +697,7 @@ impl Default for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     struct MemoryInbound {
         users: BTreeSet<UserEmail>,
@@ -695,6 +733,52 @@ mod tests {
     }
 
     #[test]
+    fn unstarted_worker_rejects_only_its_flow_and_releases_the_stream() {
+        struct Reports(mpsc::Sender<Result<(), OpenError>>);
+        impl kerlico_shared::InboundStream for Reports {
+            fn read_from_user(&self, _: &mut [u8]) -> Result<usize, PlaneFault> {
+                unreachable!()
+            }
+            fn write_to_user(&self, _: &[u8]) -> Result<usize, PlaneFault> {
+                unreachable!()
+            }
+            fn report_connect(&self, result: Result<(), OpenError>) -> Result<(), PlaneFault> {
+                self.0.send(result).unwrap();
+                Ok(())
+            }
+        }
+        let mut server = Server::new();
+        let tag = NodeTag::parse("node").unwrap();
+        let (sender, reports) = mpsc::channel();
+        let ready = [sender.clone(), sender].into_iter().map(|sender| {
+            Handoff::new(
+                tag.clone(),
+                UserEmail::parse("user").unwrap(),
+                kerlico_shared::Destination::new("example.test", 443, kerlico_shared::Transport::Tcp)
+                    .unwrap(),
+                Box::new(Reports(sender)),
+            )
+        }).collect();
+        server.nodes.push(Node {
+            tag,
+            outbound: OutboundChoice::Manual(Exit::Landing),
+            inbound: Box::new(MemoryInbound { users: BTreeSet::new(), ready }),
+            users: BTreeMap::new(),
+            rules: Vec::new(),
+            sniff: Vec::new(),
+        });
+        let dns = dns::Config::default();
+        // A failed thread creation drops the closure without executing it.
+        drop(server.next_worker(&dns).unwrap());
+        assert_eq!(reports.try_recv(), Ok(Err(OpenError::Again)));
+        let next = server.next_worker(&dns).unwrap();
+        next(); // No landing is configured, so the normal dial path reports failure.
+        assert_eq!(reports.try_recv(), Ok(Err(OpenError::Transport)));
+        assert_eq!(reports.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(server.next_worker(&dns).is_none());
+    }
+
+    #[test]
     fn busy_nodes_share_accepts_and_empty_nodes_do_not_block_them() {
         let mut server = Server::new();
         assert!(server.accept_next().is_none());
@@ -722,13 +806,13 @@ mod tests {
                     users: BTreeSet::new(),
                     ready,
                 }),
-                users: BTreeSet::new(),
+                users: BTreeMap::new(),
                 rules: Vec::new(),
                 sniff: Vec::new(),
             });
         }
         for expected in ["a", "b", "a", "b"] {
-            let (_, handoff) = server.accept_next().unwrap();
+            let (_, handoff, _) = server.accept_next().unwrap();
             assert_eq!(handoff.node().as_str(), expected);
         }
         assert!(server.accept_next().is_none());
@@ -861,7 +945,7 @@ mod tests {
                 users: BTreeSet::new(),
                 ready: std::collections::VecDeque::new(),
             }),
-            users: BTreeSet::new(),
+            users: BTreeMap::new(),
             rules: Vec::new(),
             sniff: Vec::new(),
         });
@@ -869,9 +953,75 @@ mod tests {
         server
             .add_user(&tag, email.clone(), &Settings::default())
             .unwrap();
-        assert!(server.nodes[0].users.contains(&email));
+        assert!(server.nodes[0].users.contains_key(&email));
         server.remove_user(&tag, &email).unwrap();
         assert!(server.nodes[0].users.is_empty());
         assert_eq!(server.remove_user(&tag, &email), Err(Error::UnknownUser));
+    }
+
+    #[test]
+    fn readded_user_does_not_share_udp_routes_with_old_workers() {
+        use kerlico_shared::{Destination, Transport};
+        use std::time::Instant;
+
+        let mut server = Server::new();
+        let tag = NodeTag::parse("node-a").unwrap();
+        let alice = UserEmail::parse("alice@example").unwrap();
+        let bob = UserEmail::parse("bob@example").unwrap();
+        let flow = |user: &UserEmail| {
+            let mut handoff = Handoff::new(
+                tag.clone(),
+                user.clone(),
+                Destination::new("example.test", 443, Transport::Udp).unwrap(),
+                Box::new(EmptyStream),
+            );
+            handoff.set_peer("127.0.0.1:40000".parse().unwrap());
+            handoff
+        };
+        server.nodes.push(Node {
+            tag: tag.clone(),
+            outbound: OutboundChoice::Default,
+            inbound: Box::new(MemoryInbound {
+                users: BTreeSet::new(),
+                ready: [flow(&alice), flow(&bob), flow(&alice), flow(&bob)].into(),
+            }),
+            users: BTreeMap::new(),
+            rules: Vec::new(),
+            sniff: Vec::new(),
+        });
+        let accept = |server: &mut Server| {
+            let (_, flow, sessions) = server.accept_next().unwrap();
+            let key = udp::key_from(flow.node(), flow.user(), flow.peer(), flow.destination()).unwrap();
+            (sessions, key)
+        };
+        let now = Instant::now();
+        let settings = Settings::default();
+        server.add_user(&tag, alice.clone(), &settings).unwrap();
+        server.add_user(&tag, bob, &settings).unwrap();
+        let (old, key) = accept(&mut server);
+        let first = old.session(key.clone(), now);
+        assert_eq!(udp::adopt(Some(&first), || Ok(Exit::Landing)), Ok(Exit::Landing));
+        let (other, other_key) = accept(&mut server);
+        udp::adopt(Some(&other.session(other_key, now)), || Ok(Exit::WarpV4)).unwrap();
+        server.stats.add_uplink(&alice, &tag, 12);
+
+        server.remove_user(&tag, &alice).unwrap();
+        server.add_user(&tag, alice.clone(), &settings).unwrap();
+        let (current, current_key) = accept(&mut server);
+        assert!(key == current_key);
+        let new = current.session(current_key.clone(), now);
+        assert_eq!(udp::adopt(Some(&new), || Ok(Exit::NativeV4)), Ok(Exit::NativeV4));
+
+        // A worker accepted before removal can finish sniffing or fail a dial late.
+        let late = old.session(key, now);
+        assert_eq!(udp::adopt(Some(&late), || Err(())), Ok(Exit::Landing));
+        first.end();
+        late.end();
+        let again = current.session(current_key, now);
+        assert_eq!(udp::adopt(Some(&again), || Err(())), Ok(Exit::NativeV4));
+        let (other, other_key) = accept(&mut server);
+        let other_flow = other.session(other_key, now);
+        assert_eq!(udp::adopt(Some(&other_flow), || Err(())), Ok(Exit::WarpV4));
+        assert_eq!(server.stats.get(&Stats::user_uplink_name(&alice)), 12);
     }
 }

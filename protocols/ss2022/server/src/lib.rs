@@ -70,11 +70,22 @@ impl Users {
             .load(Ordering::Acquire)
             .then(|| account.clone())
     }
+
+    fn authenticated_tcp(&self, key: Option<&[u8]>, snapshot: u64) -> Option<Arc<Account>> {
+        // An EIH manager can outlive removal and re-registration of the same
+        // key while an asynchronous handshake waits for the rest of a record.
+        self.lookup(key, true).filter(|account| account.id <= snapshot)
+    }
+}
+
+enum Pending {
+    Tcp(Arc<Account>, Handoff),
+    Udp(Arc<Reply>, Handoff),
 }
 
 struct Node {
     protocol: Arc<Protocol>,
-    flows: mpsc::Receiver<Handoff>,
+    flows: mpsc::Receiver<Pending>,
     _stop: tokio::sync::watch::Sender<bool>,
 }
 
@@ -85,7 +96,7 @@ struct Protocol {
     identity: Option<Arc<[u8]>>,
     relay: bool,
     users: RwLock<Users>,
-    ready: dispatch::SyncSender<Handoff>,
+    ready: dispatch::SyncSender<Pending>,
 }
 
 impl Accept for Node {
@@ -147,10 +158,19 @@ impl Accept for Node {
     }
 
     fn accept(&mut self) -> Result<Handoff, OpenError> {
-        self.flows.try_recv().map_err(|error| match error {
-            std::sync::mpsc::TryRecvError::Empty => OpenError::Again,
-            std::sync::mpsc::TryRecvError::Disconnected => OpenError::Transport,
-        })
+        loop {
+            let pending = self.flows.try_recv().map_err(|error| match error {
+                mpsc::TryRecvError::Empty => OpenError::Again,
+                mpsc::TryRecvError::Disconnected => OpenError::Transport,
+            })?;
+            match pending {
+                Pending::Tcp(account, flow) if account.live.load(Ordering::Acquire) => {
+                    return Ok(flow);
+                }
+                Pending::Udp(reply, flow) if reply.check().is_ok() => return Ok(flow),
+                _ => continue,
+            }
+        }
     }
 }
 
@@ -282,6 +302,7 @@ async fn handshake(stream: tokio::net::TcpStream, peer: SocketAddr, config: Arc<
         let Some(identity) = config.identity.as_deref() else {
             return;
         };
+        let snapshot = config.users.read().expect("Shadowsocks users").next;
         let mut stream = stream;
         let mut prefix = vec![0; 4096];
         let Ok(Ok(count)) = tokio::time::timeout(OPEN_WAIT, stream.read(&mut prefix)).await else {
@@ -300,7 +321,7 @@ async fn handshake(stream: tokio::net::TcpStream, peer: SocketAddr, config: Arc<
             .by_hash
             .get(&hash)
             .cloned();
-        let Some(account) = account.filter(|a| a.live.load(Ordering::Acquire)) else {
+        let Some(account) = account.filter(|a| a.id <= snapshot && a.live.load(Ordering::Acquire)) else {
             reject(&socket);
             return;
         };
@@ -323,18 +344,18 @@ async fn handshake(stream: tokio::net::TcpStream, peer: SocketAddr, config: Arc<
             Box::new(Tcp(Some(TcpFlow::from_halves(socket, read, write, prefix)))),
         );
         handoff.set_peer(peer);
-        let _ = config.ready.try_send(handoff);
+        let _ = config.ready.try_send(Pending::Tcp(account, handoff));
         return;
     }
     let eih = config.identity.is_some();
-    let (credential, manager, single) = {
+    let (credential, manager, single, snapshot) = {
         let users = config.users.read().expect("Shadowsocks users");
         let single = users.lookup(None, false).filter(|_| !eih);
         let credential = config
             .identity
             .clone()
             .or_else(|| single.as_ref().map(|a| a.key.clone()));
-        (credential, users.eih.clone(), single)
+        (credential, users.eih.clone(), single, users.next)
     };
     let Some(credential) = credential else {
         reject(&socket);
@@ -364,7 +385,7 @@ async fn handshake(stream: tokio::net::TcpStream, peer: SocketAddr, config: Arc<
             .users
             .read()
             .expect("Shadowsocks users")
-            .lookup(stream.user_key(), true)
+            .authenticated_tcp(stream.user_key(), snapshot)
     } else {
         single.filter(|value| value.live.load(Ordering::Acquire))
     };
@@ -384,7 +405,7 @@ async fn handshake(stream: tokio::net::TcpStream, peer: SocketAddr, config: Arc<
         Box::new(Tcp(Some(TcpFlow::from_input_halves(socket, read, write, first)))),
     );
     handoff.set_peer(peer);
-    let _ = config.ready.try_send(handoff);
+    let _ = config.ready.try_send(Pending::Tcp(account, handoff));
 }
 
 struct Tcp(Option<TcpFlow>);
@@ -401,7 +422,7 @@ impl InboundStream for Tcp {
         self.0.as_ref().ok_or(PlaneFault::Closed)?.read_to(buf, FLOW_WAIT, sink).map_err(map_io)
     }
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
-        self.0.as_ref().ok_or(PlaneFault::Closed)?.write(buf).map(|_| buf.len()).map_err(map_io)
+        self.0.as_ref().ok_or(PlaneFault::Closed)?.write_some(buf, FLOW_WAIT).map_err(map_io)
     }
     fn finish_to_user(&self) -> Result<bool, PlaneFault> {
         self.0.as_ref().ok_or(PlaneFault::Closed)?.finish().map(|_| true).map_err(map_io)
@@ -473,15 +494,16 @@ impl Queue {
         }
     }
 
-    fn send(&self, body: &[u8], budget: &Arc<AtomicUsize>) -> bool {
+    fn send(&self, body: &[u8], budget: &Arc<AtomicUsize>) -> Result<(), PlaneFault> {
         let direct = self.direct.lock().expect("Shadowsocks UDP route");
         if let Some(route) = direct.as_ref() {
-            return matches!(route.uplink.send(body), Ok(()) | Err(PlaneFault::Again));
+            return route.uplink.send(body);
         }
-        let Some(data) = Datagram::store(body, budget) else {
-            return true;
-        };
-        !matches!(self.sender.try_send(data), Err(mpsc::TrySendError::Disconnected(_)))
+        let data = Datagram::store(body, budget).ok_or(PlaneFault::Again)?;
+        self.sender.try_send(data).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => PlaneFault::Again,
+            mpsc::TrySendError::Disconnected(_) => PlaneFault::Closed,
+        })
     }
 }
 
@@ -493,7 +515,7 @@ struct Datagram {
 impl Datagram {
     fn store(buf: &[u8], budget: &Arc<AtomicUsize>) -> Option<Self> {
         budget
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |size| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |size| {
                 let size = size + buf.len();
                 (size <= MAX_UDP_QUEUED).then_some(size)
             })
@@ -531,28 +553,41 @@ impl Drop for Session {
     }
 }
 
+#[derive(Default)]
+struct Sessions {
+    by_id: HashMap<(u64, u64), Session>,
+    budget: Arc<AtomicUsize>,
+    flow_count: Arc<AtomicUsize>,
+}
+
+struct Packet<'a> {
+    body: &'a [u8],
+    addr: Address,
+    client_id: u64,
+    packet_id: u64,
+    account: Arc<Account>,
+}
+
 async fn serve_udp(
     socket: Arc<tokio::net::UdpSocket>,
     config: Arc<Protocol>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut buffer = vec![0; 65_536];
-    let mut sessions: HashMap<(u64, u64), Session> = HashMap::new();
+    let mut sessions = Sessions::default();
     let mut idle = tokio::time::interval(Duration::from_secs(1));
-    let budget = Arc::new(AtomicUsize::new(0));
-    let flow_count = Arc::new(AtomicUsize::new(0));
     loop {
         let (n, peer) = tokio::select! {
             _ = stop.changed() => return,
             _ = idle.tick() => {
                 let now = Instant::now();
-                sessions.retain(|_, session| session.reply.account.live.load(Ordering::Acquire) && session.reply.activity.is_recent(now));
-                for session in sessions.values_mut() { session.flows.retain(|_, flow| flow.is_live()); }
+                sessions.by_id.retain(|_, session| session.reply.account.live.load(Ordering::Acquire) && session.reply.activity.is_recent(now));
+                for session in sessions.by_id.values_mut() { session.flows.retain(|_, flow| flow.is_live()); }
                 continue;
             }
             result = socket.recv_from(&mut buffer) => match result { Ok(pair) => pair, Err(_) => continue },
         };
-        let (body, addr, client_id, packet_id, account) = if config.relay {
+        let packet = if config.relay {
             let Some(identity) = config.identity.as_deref() else {
                 continue;
             };
@@ -578,13 +613,13 @@ async fn serve_udp(
                 continue;
             }
             buffer[identity::BLOCK..2 * identity::BLOCK].copy_from_slice(&separate);
-            (
-                &buffer[identity::BLOCK..n],
+            Packet {
+                body: &buffer[identity::BLOCK..n],
                 addr,
                 client_id,
                 packet_id,
                 account,
-            )
+            }
         } else {
             let users = config.users.read().expect("Shadowsocks users");
             let eih = config.identity.is_some();
@@ -612,29 +647,48 @@ async fn serve_udp(
             else {
                 continue;
             };
-            (
-                &buffer[..len],
+            Packet {
+                body: &buffer[..len],
                 addr,
-                control.client_session_id,
-                control.packet_id,
+                client_id: control.client_session_id,
+                packet_id: control.packet_id,
                 account,
-            )
+            }
         };
+        sessions.forward(&config, &socket, peer, packet, Instant::now());
+    }
+}
+
+impl Sessions {
+    fn forward(
+        &mut self,
+        config: &Protocol,
+        socket: &Arc<tokio::net::UdpSocket>,
+        peer: SocketAddr,
+        packet: Packet<'_>,
+        now: Instant,
+    ) {
+        let Packet { body, addr, client_id, packet_id, account } = packet;
         let (host, port) = target(&addr);
-        if address(&host, port).is_err() {
-            continue;
+        if !account.live.load(Ordering::Acquire) || address(&host, port).is_err() {
+            return;
         }
         let session_key = (account.id, client_id);
-        if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&session_key) {
-            continue;
-        }
-        let now = Instant::now();
-        let session = sessions.entry(session_key).or_insert_with(|| {
+        // Only publish a new session once its first datagram has a consumer.
+        // Failed admission must not reserve a slot for the full idle period.
+        let mut pending = None;
+        let full = self.by_id.len() >= MAX_SESSIONS;
+        let session = if let Some(existing) = self.by_id.get_mut(&session_key) {
+            existing
+        } else {
+            if full || self.flow_count.load(Ordering::Relaxed) >= MAX_UDP_FLOWS {
+                return;
+            }
             let mut server_id = OsRng.next_u64();
             while server_id == client_id {
                 server_id = OsRng.next_u64();
             }
-            Session {
+            pending.insert(Session {
                 socket_group: Arc::new(DatagramSession::new(!config.relay)
                     .with_executor(tokio::runtime::Handle::current())),
                 replay: Replay::default(),
@@ -652,40 +706,44 @@ async fn serve_udp(
                     activity: UdpActivity::new(now),
                     active: AtomicBool::new(true),
                 }),
-            }
-        });
+            })
+        };
         if !session.replay.accept(packet_id) {
-            continue;
+            return;
         }
-        session.reply.activity.record(now);
         *session
             .reply
             .endpoint
             .lock()
             .expect("Shadowsocks UDP endpoint") = peer;
         if let Some(flow) = session.flows.get(&addr) {
-            if flow.send(body, &budget) {
-                continue;
+            match flow.send(body, &self.budget) {
+                Ok(()) => {
+                    session.reply.activity.record(now);
+                    return;
+                }
+                Err(PlaneFault::Again) => return,
+                Err(_) => {}
             }
             session.flows.remove(&addr);
         }
         if session.flows.len() >= MAX_DESTINATIONS
-            || flow_count.load(Ordering::Relaxed) >= MAX_UDP_FLOWS
+            || self.flow_count.load(Ordering::Relaxed) >= MAX_UDP_FLOWS
         {
-            continue;
+            return;
         }
         let Ok(destination) = Destination::new(host, port, Transport::Udp) else {
-            continue;
+            return;
         };
-        let Some(data) = Datagram::store(body, &budget) else {
-            continue;
+        let Some(data) = Datagram::store(body, &self.budget) else {
+            return;
         };
         let (tx, rx) = mpsc::sync_channel(16);
         if tx.try_send(data).is_err() {
-            continue;
+            return;
         }
-        flow_count.fetch_add(1, Ordering::Relaxed);
-        let lease = Arc::new(FlowLease(flow_count.clone()));
+        self.flow_count.fetch_add(1, Ordering::Relaxed);
+        let lease = Arc::new(FlowLease(self.flow_count.clone()));
         let direct = Arc::new(Mutex::new(None));
         let queue = Queue { sender: tx, direct: direct.clone(), lease: Arc::downgrade(&lease) };
         let udp = Udp {
@@ -703,8 +761,13 @@ async fn serve_udp(
         );
         handoff.set_peer(peer);
         handoff.set_datagram_session(session.socket_group.clone());
-        if config.ready.try_send(handoff).is_ok() {
+        let pending_flow = Pending::Udp(session.reply.clone(), handoff);
+        if config.ready.try_send(pending_flow).is_ok() {
+            session.reply.activity.record(now);
             session.flows.insert(addr, queue);
+            if let Some(created) = pending {
+                self.by_id.insert(session_key, created);
+            }
         }
     }
 }
@@ -728,6 +791,8 @@ impl Reply {
 }
 
 impl InboundStream for Udp {
+    fn check_datagram(&self) -> Result<(), PlaneFault> { self.reply.check() }
+
     fn direct_datagram(&self) -> Option<DirectDatagram> {
         let queue = self.inbound.clone();
         let direct = self.direct.clone();
@@ -740,6 +805,7 @@ impl InboundStream for Udp {
                 session.check()?;
                 let queue = queue.lock().expect("Shadowsocks UDP receive");
                 while let Ok(packet) = queue.try_recv() {
+                    session.check()?;
                     match uplink.send(&packet.data) {
                         Ok(()) | Err(PlaneFault::Again) => {}
                         Err(error) => return Err(error),
@@ -765,6 +831,7 @@ impl InboundStream for Udp {
                 mpsc::RecvTimeoutError::Timeout => PlaneFault::Again,
                 mpsc::RecvTimeoutError::Disconnected => PlaneFault::Closed,
             })?;
+        self.reply.check()?;
         buf.get_mut(..data.data.len())
             .ok_or(PlaneFault::Transport)?
             .copy_from_slice(&data.data);
@@ -785,8 +852,9 @@ impl Reply {
         self.check()?;
         let peer = *self.endpoint.lock().expect("Shadowsocks UDP endpoint");
         let limit = udp_wire_limit(peer);
+        // Both copy paths treat Again as a single dropped, uncounted datagram.
         if buf.len() > limit {
-            return Ok(buf.len());
+            return Err(PlaneFault::Again);
         }
         if self.relay {
             return self.send_reply(buf, peer, wait).map(|_| buf.len());
@@ -796,7 +864,7 @@ impl Reply {
         control.server_session_id = self.server_id;
         control.packet_id = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| PlaneFault::Closed)?;
         let mut sealed = BytesMut::new();
         crypto_io::encrypt_server_payload(
@@ -809,26 +877,235 @@ impl Reply {
             &mut sealed,
         );
         if sealed.len() > limit {
-            return Ok(buf.len());
+            return Err(PlaneFault::Again);
         }
         self.send_reply(&sealed, peer, wait).map(|_| buf.len())
     }
 
     fn send_reply(&self, wire: &[u8], peer: SocketAddr, wait: bool) -> Result<(), PlaneFault> {
-        // A valid reply from the egress is activity even when the client sends no more packets.
-        self.activity.record(Instant::now());
         let sent = if wait {
             block(FLOW_WAIT, self.socket.send_to(wire, peer))
         } else {
             self.socket.try_send_to(wire, peer)
         };
-        sent.map(|_| ()).map_err(map_io)
+        match sent {
+            Ok(n) if n == wire.len() => {
+                self.activity.record(Instant::now());
+                Ok(())
+            }
+            Ok(_) => Err(PlaneFault::Transport),
+            Err(error) if kerlico_shared::udp_send_refused(&error) => Err(PlaneFault::Again),
+            Err(error) => Err(map_io(error)),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_node(capacity: usize) -> Node {
+        let (ready, flows) = dispatch::sync_channel(capacity, None);
+        Node {
+            protocol: Arc::new(Protocol {
+                tag: NodeTag::parse("ss").unwrap(),
+                kind: method("2022-blake3-aes-128-gcm").unwrap(),
+                identity: Some(Arc::from([8; 16])),
+                relay: false,
+                context: context::Context::new_shared(config::ServerType::Server),
+                users: RwLock::default(),
+                ready,
+            }),
+            flows,
+            _stop: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    fn register(node: &mut Node) -> Arc<Account> {
+        let email = UserEmail::parse("alice").unwrap();
+        let mut settings = Settings::default();
+        settings.insert_text("password", "AQEBAQEBAQEBAQEBAQEBAQ==");
+        node.add_user(&email, &settings).unwrap();
+        node.protocol.users.read().unwrap().by_email[&email].clone()
+    }
+
+    fn queue_tcp(node: &Node, account: &Arc<Account>, port: u16) {
+        let flow = Handoff::new(
+            node.protocol.tag.clone(),
+            account.email.clone(),
+            Destination::new("example.test", port, Transport::Tcp).unwrap(),
+            Box::new(Tcp(None)),
+        );
+        assert!(node.protocol.ready.try_send(Pending::Tcp(account.clone(), flow)).is_ok());
+    }
+
+    fn packet(account: &Arc<Account>, packet_id: u64) -> Packet<'static> {
+        Packet {
+            body: b"ping",
+            addr: address("192.0.2.1", 53).unwrap(),
+            client_id: 7,
+            packet_id,
+            account: account.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn eih_and_queued_flows_cannot_cross_account_replacement() -> io::Result<()> {
+        let mut node = test_node(3);
+        let old = register(&mut node);
+        let snapshot = node.protocol.users.read().unwrap().next;
+        queue_tcp(&node, &old, 80);
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        let mut sessions = Sessions::default();
+        sessions.forward(&node.protocol, &socket, socket.local_addr()?, packet(&old, 1), Instant::now());
+        node.remove_user(&old.email).unwrap();
+        let fresh = register(&mut node);
+        {
+            let users = node.protocol.users.read().unwrap();
+            assert!(users.authenticated_tcp(Some(&old.key), snapshot).is_none());
+            let current = users.authenticated_tcp(Some(&fresh.key), users.next).unwrap();
+            assert!(Arc::ptr_eq(&current, &fresh));
+        }
+        queue_tcp(&node, &fresh, 443);
+        assert_eq!(node.accept().unwrap().destination().port(), 443);
+        assert!(matches!(node.accept(), Err(OpenError::Again)));
+        assert_eq!(sessions.flow_count.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revocation_discards_a_datagram_already_read_for_sniffing() -> io::Result<()> {
+        let mut node = test_node(1);
+        let account = register(&mut node);
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        let mut sessions = Sessions::default();
+        sessions.forward(&node.protocol, &socket, socket.local_addr()?, packet(&account, 1), Instant::now());
+        let mut handoff = node.accept().unwrap();
+        let mut buf = [0; 8];
+        assert_eq!(handoff.read_into_prefix(&mut buf), Ok(4));
+        assert_eq!(&buf[..4], b"ping");
+        node.remove_user(&account.email).unwrap();
+        let stream = handoff.stream();
+        assert_eq!(
+            stream.read_from_user_vectored_to(&mut buf, &mut |_| panic!("revoked packet reached the exit")),
+            Err(PlaneFault::Closed)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_first_udp_packet_does_not_reserve_a_session() -> io::Result<()> {
+        let mut node = test_node(1);
+        let account = register(&mut node);
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        let peer = socket.local_addr()?;
+        let mut sessions = Sessions::default();
+        let now = Instant::now();
+        queue_tcp(&node, &account, 80);
+        sessions.forward(&node.protocol, &socket, peer, packet(&account, 1), now);
+        assert!(sessions.by_id.is_empty());
+        assert_eq!(sessions.flow_count.load(Ordering::Relaxed), 0);
+        assert_eq!(sessions.budget.load(Ordering::Relaxed), 0);
+        drop(node.accept().unwrap());
+
+        sessions.budget.store(MAX_UDP_QUEUED, Ordering::Relaxed);
+        sessions.forward(&node.protocol, &socket, peer, packet(&account, 2), now);
+        assert!(sessions.by_id.is_empty());
+        sessions.budget.store(0, Ordering::Relaxed);
+        sessions.forward(&node.protocol, &socket, peer, packet(&account, 3), now);
+        assert_eq!(sessions.by_id.len(), 1);
+        assert_eq!(sessions.flow_count.load(Ordering::Relaxed), 1);
+        sessions.by_id.clear();
+        assert!(matches!(node.accept(), Err(OpenError::Again)));
+        assert_eq!(sessions.flow_count.load(Ordering::Relaxed), 0);
+        assert_eq!(sessions.budget.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_backpressure_preserves_route_without_extending_idle_time() -> io::Result<()> {
+        struct Blocked;
+        impl DatagramUplink for Blocked {
+            fn send(&self, _: &[u8]) -> Result<(), PlaneFault> { Err(PlaneFault::Again) }
+            fn is_live(&self) -> bool { true }
+        }
+
+        let mut node = test_node(1);
+        let account = register(&mut node);
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        let peer = socket.local_addr()?;
+        let start = Instant::now();
+        let mut sessions = Sessions::default();
+        for id in 1..=16 {
+            sessions.forward(&node.protocol, &socket, peer, packet(&account, id), start);
+        }
+        let later = start + Duration::from_secs(1);
+        sessions.forward(&node.protocol, &socket, peer, packet(&account, 17), later);
+        let reply = sessions.by_id[&(account.id, 7)].reply.clone();
+        assert_eq!(reply.activity.last_ns.load(Ordering::Relaxed), 0);
+        let stream = node.accept().unwrap().stream();
+        let direct = stream.direct_datagram().unwrap();
+        (direct.install)(Box::new(Blocked)).unwrap();
+        sessions.forward(&node.protocol, &socket, peer, packet(&account, 18), later);
+        assert_eq!(reply.activity.last_ns.load(Ordering::Relaxed), 0);
+        assert!(matches!(node.accept(), Err(OpenError::Again)));
+        assert_eq!(sessions.budget.load(Ordering::Relaxed), 0);
+        assert_eq!(sessions.flow_count.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_udp_replies_are_not_reported_as_delivered() -> io::Result<()> {
+        let client = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let peer = client.local_addr()?;
+        let socket = runtime()?.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))?;
+        let source = address("127.0.0.1", 9000)?;
+        let reply = Reply {
+            socket: Arc::new(socket),
+            context: context::Context::new_shared(config::ServerType::Server),
+            kind: method("2022-blake3-aes-128-gcm").unwrap(),
+            relay: false,
+            account: Arc::new(Account {
+                email: UserEmail::parse("test").unwrap(),
+                key: Arc::from([0; 16]),
+                id: 1,
+                live: AtomicBool::new(true),
+                target: None,
+            }),
+            client_id: 1,
+            server_id: 2,
+            next: AtomicU64::new(0),
+            endpoint: Mutex::new(peer),
+            activity: UdpActivity::new(Instant::now()),
+            active: AtomicBool::new(true),
+        };
+        let limit = udp_wire_limit(peer);
+        let payload = vec![0; limit + 1];
+        for wait in [false, true] {
+            assert_eq!(reply.write(&payload, &source, wait), Err(PlaneFault::Again));
+            // The plaintext fits, but the encrypted reply exceeds the wire limit.
+            assert_eq!(
+                reply.write(&payload[..limit], &source, wait),
+                Err(PlaneFault::Again)
+            );
+        }
+        // A rejected kernel send must not renew the session either.
+        assert!(reply.send_reply(&payload, peer, true).is_err());
+        assert_eq!(reply.activity.last_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(reply.write(b"next", &source, true), Ok(4));
+        let mut wire = [0; 2048];
+        let (n, _) = client.recv_from(&mut wire)?;
+        let (size, _, _) = crypto_io::decrypt_server_payload(
+            &reply.context,
+            reply.kind,
+            &reply.account.key,
+            &mut wire[..n],
+        )
+        .unwrap();
+        assert_eq!(&wire[..size], b"next");
+        Ok(())
+    }
 
     #[test]
     fn bidirectional_activity_controls_session_expiry() {

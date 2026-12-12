@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use kerlico_mieru::{serve_tcp, serve_udp, Account, Conn, Ready, ServerHandle};
+use kerlico_mieru::{Account, Conn, Ready, ServerAccounts, ServerHandle};
 use kerlico_shared::dispatch;
 use kerlico_shared::{
     Accept, Destination, Handoff, InboundStream, ListenAddr, NodeTag, OpenError, PlaneFault,
@@ -34,7 +34,7 @@ struct Plan {
 pub struct MieruInbound {
     tag: NodeTag,
     users: BTreeMap<String, User>,
-    accounts: Arc<Mutex<Vec<Account>>>,
+    accounts: ServerAccounts,
     /// Kept so the session queue stays open after the worker threads are the other senders.
     #[allow(dead_code)]
     ready_tx: dispatch::Sender<Ready>,
@@ -130,10 +130,13 @@ impl MieruInbound {
             .values()
             .map(|user| user.account.clone())
             .collect();
-        *self.accounts.lock().expect("accounts") = accounts;
+        self.accounts.replace(accounts);
     }
 
     fn handoff(&self, ready: Ready) -> Result<Handoff, OpenError> {
+        if !ready.conn.account_is_current() || (ready.udp && !ready.conn.datagram_is_open()) {
+            return Err(OpenError::Settings);
+        }
         let email = self
             .users
             .get(&ready.username)
@@ -168,6 +171,14 @@ struct Stream(Option<Conn>, Mutex<VecDeque<u8>>);
 const READ_WAIT: Duration = Duration::from_millis(200);
 
 impl InboundStream for Stream {
+    fn check_datagram(&self) -> Result<(), PlaneFault> {
+        if self.0.as_ref().is_some_and(Conn::datagram_is_open) {
+            Ok(())
+        } else {
+            Err(PlaneFault::Closed)
+        }
+    }
+
     fn read_from_user(&self, buf: &mut [u8]) -> Result<usize, PlaneFault> {
         self.0.as_ref().ok_or(PlaneFault::Closed)?.read_for(buf, READ_WAIT).map_err(map_io)
     }
@@ -229,7 +240,7 @@ pub fn listen(
     settings: &Settings,
 ) -> Result<Box<dyn Accept>, OpenError> {
     let plan = plan(bind, settings)?;
-    let accounts = Arc::new(Mutex::new(Vec::new()));
+    let accounts = ServerAccounts::default();
     let (ready_tx, ready_rx) = dispatch::channel(settings.dispatch_wake());
     let control = Arc::new(Control {
         closed: AtomicBool::new(false),
@@ -261,7 +272,7 @@ pub fn listen(
     for socket in bound {
         match socket {
             Bound::Tcp(listener) => {
-                let accounts = Arc::clone(&accounts);
+                let accounts = accounts.clone();
                 let ready = ready_tx.clone();
                 let control = Arc::clone(&control);
                 listeners.push(thread::spawn(move || {
@@ -269,7 +280,7 @@ pub fn listen(
                 }));
             }
             Bound::Udp(socket) => {
-                match serve_udp(socket, Arc::clone(&accounts), plan.mtu, ready_tx.clone()) {
+                match accounts.serve_udp(socket, plan.mtu, ready_tx.clone()) {
                     Ok(handle) => control.connections.lock().expect("连接句柄").push(handle),
                     Err(_) => {
                         control.close();
@@ -295,7 +306,7 @@ pub fn listen(
 
 fn accept_loop(
     listener: TcpListener,
-    accounts: Arc<Mutex<Vec<Account>>>,
+    accounts: ServerAccounts,
     ready: dispatch::Sender<Ready>,
     mtu: u16,
     control: Arc<Control>,
@@ -311,7 +322,7 @@ fn accept_loop(
                 if connections.len() >= 1024 {
                     continue;
                 }
-                if let Ok(handle) = serve_tcp(tcp, peer, Arc::clone(&accounts), mtu, ready.clone())
+                if let Ok(handle) = accounts.serve_tcp(tcp, peer, mtu, ready.clone())
                 {
                     connections.push(handle);
                 }
@@ -405,5 +416,97 @@ fn stream_socket(addr: SocketAddr) -> std::io::Result<Socket> {
             socket.set_only_v6(true)?;
             Ok(socket)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn udp_node() -> std::io::Result<(MieruInbound, SocketAddr)> {
+        let (ready_tx, ready_rx) = dispatch::channel(None);
+        let node = MieruInbound {
+            tag: NodeTag::parse("mieru").unwrap(),
+            users: BTreeMap::new(),
+            accounts: ServerAccounts::default(),
+            ready_tx,
+            ready_rx,
+            control: Arc::new(Control {
+                closed: AtomicBool::new(false),
+                connections: Mutex::new(Vec::new()),
+            }),
+            listeners: Vec::new(),
+        };
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let peer = socket.local_addr()?;
+        let handle = node.accounts.serve_udp(socket, 1400, node.ready_tx.clone())?;
+        node.control.connections.lock().unwrap().push(handle);
+        Ok((node, peer))
+    }
+
+    #[test]
+    fn closed_udp_session_discards_pending_queued_and_sniffed_datagrams() -> std::io::Result<()> {
+        let (mut node, peer) = udp_node()?;
+        let email = UserEmail::parse("alice").unwrap();
+        let mut settings = Settings::default();
+        settings.insert_text("username", "alice");
+        settings.insert_text("password", "secret");
+        node.add_user(&email, &settings).unwrap();
+        let account = Account { username: "alice".into(), password: "secret".into() };
+        let client = kerlico_mieru::associate(peer, &account, true)?;
+        let open = |port, packet: &[u8]| {
+            client.send_to("192.0.2.1", port, packet).unwrap();
+            node.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        let mut sniffed = node.handoff(open(53, b"")).unwrap();
+        let mut buf = [0; 8];
+        assert_eq!(sniffed.read_into_prefix(&mut buf), Ok(0));
+        let queued = node.handoff(open(54, b"queued")).unwrap().stream();
+        let pending = open(55, b"pending");
+        assert!(node.ready_tx.send(pending).is_ok());
+
+        node.control.connections.lock().unwrap()[0].close();
+        assert_eq!(sniffed.read_into_prefix(&mut buf), Err(PlaneFault::Closed));
+        assert_eq!(sniffed.stream().read_from_user(&mut buf), Err(PlaneFault::Closed));
+        assert_eq!(queued.read_from_user(&mut buf), Err(PlaneFault::Closed));
+        assert!(matches!(node.accept(), Err(OpenError::Again)));
+        Ok(())
+    }
+
+    #[test]
+    fn queued_mieru_flows_cannot_switch_to_a_reused_username() -> std::io::Result<()> {
+        let (mut node, peer) = udp_node()?;
+        let mut clients = Vec::new();
+        let mut queued = Vec::new();
+        let mut settings = Settings::default();
+        settings.insert_text("password", "secret");
+        for username in ["alice", "bob"] {
+            let email = UserEmail::parse(username).unwrap();
+            settings.insert_text("username", username);
+            node.add_user(&email, &settings).unwrap();
+            let account = Account { username: username.into(), password: "secret".into() };
+            let client = kerlico_mieru::associate(peer, &account, true)?;
+            client.send_to("192.0.2.1", 53, username.as_bytes())?;
+            clients.push(client);
+            queued.push(node.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        for ready in queued {
+            assert!(node.ready_tx.send(ready).is_ok());
+        }
+        // Publishing Bob's unchanged settings must leave his queued flow live.
+        let bob = UserEmail::parse("bob").unwrap();
+        node.add_user(&bob, &settings).unwrap();
+        node.remove_user(&UserEmail::parse("alice").unwrap()).unwrap();
+        settings.insert_text("username", "alice");
+        node.add_user(&UserEmail::parse("replacement").unwrap(), &settings).unwrap();
+        let accepted = node.accept().unwrap();
+        assert_eq!(accepted.user(), &bob);
+        assert!(matches!(node.accept(), Err(OpenError::Again)));
+        // Retiring a login keeps a previously accepted destination usable.
+        node.remove_user(&bob).unwrap();
+        let mut data = [0; 3];
+        assert_eq!(accepted.stream().read_from_user(&mut data).unwrap(), 3);
+        assert_eq!(&data, b"bob");
+        Ok(())
     }
 }

@@ -13,7 +13,7 @@ mod proxy;
 pub use egress::{Exit, OutboundChoice};
 pub use async_stream::{AsyncBufReadVectored, AsyncReadHalf, AsyncTcp};
 mod datagram;
-pub use datagram::{DatagramReply, DatagramUplink, DirectDatagram, InstallDatagramUplink};
+pub use datagram::{udp_send_refused, DatagramReply, DatagramUplink, DirectDatagram, InstallDatagramUplink};
 #[cfg(target_os = "linux")]
 pub use datagram::{
     grow_udp_carrier_receive_buffer, grow_udp_carrier_receive_buffer_to, grow_udp_receive_buffer,
@@ -21,7 +21,7 @@ pub use datagram::{
 };
 mod write_input;
 pub use write_input::{AsyncWriteHalf, AsyncWriteInput, WriteInput, MAX_WRITE_INPUT_PARTS};
-pub use proxy::{Association, ClientEntry, ProxyFn, Stream, TunFn, TunnelFn, Upstream};
+pub use proxy::{ignore_udp_refusal, Association, ClientEntry, ProxyFn, Stream, TunFn, TunnelFn, Upstream};
 
 /// Grammar-checked protocol id.
 /// The text is one or more `[a-z0-9]+` segments separated by single hyphens.
@@ -460,6 +460,10 @@ pub trait InboundStream: Send + Sync {
     /// Lets native UDP forward without a worker waiting on this stream's queue.
     fn direct_datagram(&self) -> Option<DirectDatagram> { None }
 
+    /// Recheck an association before handing a datagram buffered by sniffing
+    /// to the exit. A cancelled flow must not forward even an empty datagram.
+    fn check_datagram(&self) -> Result<(), PlaneFault> { Ok(()) }
+
     /// Lets an inbound that already waits on socket readiness drive the
     /// connected native UDP relay there.
     #[cfg(target_os = "linux")]
@@ -479,6 +483,14 @@ pub trait InboundStream: Send + Sync {
     /// Gives a UDP reply its actual origin when the outbound socket carries several targets.
     fn write_datagram_to_user(&self, buf: &[u8], _source: SocketAddr) -> Result<usize, PlaneFault> {
         self.write_to_user(buf)
+    }
+    /// The copy loop counts only accepted datagrams. Protocols whose public
+    /// writer silently skips a packet can report that drop here with Again.
+    fn forward_datagram(&self, buf: &[u8], source: Option<SocketAddr>) -> Result<usize, PlaneFault> {
+        match source {
+            Some(source) => self.write_datagram_to_user(buf, source),
+            None => self.write_to_user(buf),
+        }
     }
     /// Lets protocols acknowledge or reject a request only once the exit has been dialed.
     fn report_connect(&self, _result: Result<(), OpenError>) -> Result<(), PlaneFault> { Ok(()) }
@@ -709,6 +721,13 @@ impl Handoff {
 
     /// Reads one handshake flight and keeps those bytes for the copy loop.
     pub fn read_into_prefix(&mut self, buf: &mut [u8]) -> Result<usize, PlaneFault> {
+        // Repeated sniffing must never join two independent UDP packets.
+        if self.prefix_packet {
+            self.stream.check_datagram()?;
+            let n = self.prefix.len();
+            buf.get_mut(..n).ok_or(PlaneFault::Transport)?.copy_from_slice(&self.prefix);
+            return Ok(n);
+        }
         let n = self.stream.read_from_user(buf)?;
         self.prefix.extend_from_slice(&buf[..n]);
         self.prefix_packet = self.destination.transport == Transport::Udp;
@@ -747,6 +766,8 @@ struct PrefixStream {
 }
 
 impl InboundStream for PrefixStream {
+    fn check_datagram(&self) -> Result<(), PlaneFault> { self.inner.check_datagram() }
+
     fn take_async_tcp(&mut self) -> Result<Option<AsyncTcp>, PlaneFault> {
         if self.datagram { return Ok(None); }
         let Some(mut stream) = self.inner.take_async_tcp()? else { return Ok(None); };
@@ -772,6 +793,9 @@ impl InboundStream for PrefixStream {
     fn write_datagram_to_user(&self, buf: &[u8], source: SocketAddr) -> Result<usize, PlaneFault> {
         self.inner.write_datagram_to_user(buf, source)
     }
+    fn forward_datagram(&self, buf: &[u8], source: Option<SocketAddr>) -> Result<usize, PlaneFault> {
+        self.inner.forward_datagram(buf, source)
+    }
 
     fn read_from_user(&self, buf: &mut [u8]) -> Result<usize, PlaneFault> {
         let mut pending = self.pending.lock().expect("prefix");
@@ -780,6 +804,7 @@ impl InboundStream for PrefixStream {
             return self.inner.read_from_user(buf);
         };
         if self.datagram {
+            self.check_datagram()?;
             if bytes.len() > buf.len() {
                 return Err(PlaneFault::Transport);
             }
@@ -1023,6 +1048,9 @@ mod tests {
                 handoff.read_into_prefix(&mut [0; 64]).unwrap(),
                 packet.len()
             );
+            let mut peek = [0; 64];
+            assert_eq!(handoff.read_into_prefix(&mut peek), Ok(packet.len()));
+            assert_eq!(&peek[..packet.len()], packet);
             let stream = handoff.stream();
             if !packet.is_empty() {
                 assert!(stream.read_from_user(&mut [0; 1]).is_err());

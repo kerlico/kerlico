@@ -66,13 +66,24 @@ pub fn choose(
             return finish(rule.choice, resolved, native);
         }
     }
-    resolved.resolve(resolve);
-    if let Some(ip) = resolved.addresses.first().map(|addr| addr.ip()) {
+    // A landing owns resolution unless an earlier IP rule already needed it.
+    if fallback != OutboundChoice::Manual(Exit::Landing) {
+        resolved.resolve(resolve);
+    }
+    let exit = finish(fallback, resolved, native)?;
+    // Match the first address of the family the dialer will actually use.
+    // A literal private target still takes precedence over the node fallback.
+    let candidate = resolved
+        .addresses
+        .iter()
+        .find(|addr| exit == Exit::Landing || addr.is_ipv4() == exit.is_v4())
+        .or_else(|| resolved.addresses.first());
+    if let Some(ip) = candidate.map(SocketAddr::ip) {
         if listed_private(catalog, ip) || local.contains(&ip) {
             return native_family(ip, native);
         }
     }
-    finish(fallback, resolved, native)
+    Ok(exit)
 }
 
 pub fn resolved_from(host: &str, port: u16, ips: &[IpAddr]) -> Resolved {
@@ -216,27 +227,28 @@ fn private_ip(ip: IpAddr) -> bool {
 }
 
 fn private_v4(addr: Ipv4Addr) -> bool {
-    let [a, b, _, _] = addr.octets();
+    let [a, b, c, _] = addr.octets();
     a == 0
-        || a == 10
-        || a == 127
+        || addr.is_private()
+        || addr.is_loopback()
+        || addr.is_link_local()
+        || addr.is_documentation()
         || (a == 100 && (b & 0xc0) == 64)
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..32).contains(&b))
-        || (a == 192 && b == 0)
-        || (a == 192 && b == 168)
-        || (a == 192 && b == 88)
+        || [a, b, c] == [192, 0, 0]
+        || [a, b, c] == [192, 88, 99]
         || (a == 198 && (b == 18 || b == 19))
-        || (a == 198 && b == 51)
-        || (a == 203 && b == 0)
         || a >= 224
 }
 
 fn private_v6(addr: Ipv6Addr) -> bool {
+    let [first, second, ..] = addr.segments();
     addr.is_loopback()
         || addr.is_unicast_link_local()
-        || (addr.segments()[0] & 0xfe00) == 0xfc00
-        || (addr.segments()[0] & 0xff00) == 0xff00
+        || addr.is_unique_local()
+        || addr.is_multicast()
+        // Documentation prefixes (RFC 3849 and RFC 9637).
+        || (first == 0x2001 && second == 0x0db8)
+        || (first == 0x3fff && second < 0x1000)
 }
 
 struct LocalNetwork {
@@ -268,6 +280,115 @@ mod tests {
 
     fn bare(host: &str) -> Resolved {
         resolved_from(host, 80, &[])
+    }
+
+    #[test]
+    fn landing_fallback_only_uses_addresses_already_needed_by_rules() {
+        let catalog = Catalog::empty();
+        let env = || Environment {
+            native: Native { v4: true, v6: true },
+            local: &[],
+            catalog: &catalog,
+        };
+        let landing = OutboundChoice::Manual(Exit::Landing);
+        let name = "example.test";
+        let mut resolved = bare(name);
+        let rules = [Rule {
+            lines: vec!["full:other.test".into()],
+            choice: OutboundChoice::Default,
+        }];
+        assert_eq!(
+            choose(
+                Some(name),
+                &rules,
+                landing,
+                &mut resolved,
+                &mut |_| panic!("the landing resolves the target"),
+                env(),
+            ),
+            Ok(Exit::Landing)
+        );
+        let geo = [Rule {
+            lines: vec!["geoip:!private".into()],
+            choice: OutboundChoice::Default,
+        }];
+        assert_eq!(
+            choose(
+                Some(name),
+                &geo,
+                landing,
+                &mut resolved,
+                &mut |_| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                env(),
+            ),
+            Ok(Exit::NativeV4)
+        );
+    }
+
+    #[test]
+    fn private_check_uses_the_address_family_that_would_be_dialed() {
+        let catalog = Catalog::empty();
+        let ipv4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        for ips in [[ipv4, ipv6], [ipv6, ipv4]] {
+            for (choice, expected) in [
+                (OutboundChoice::Default, Exit::WarpV4),
+                (OutboundChoice::Manual(Exit::WarpV6), Exit::NativeV6),
+            ] {
+                let mut resolved = bare("dual.test");
+                let env = Environment {
+                    native: Native { v4: false, v6: true },
+                    local: &[],
+                    catalog: &catalog,
+                };
+                assert_eq!(
+                    choose(
+                        Some("dual.test"),
+                        &[],
+                        choice,
+                        &mut resolved,
+                        &mut |_| ips.to_vec(),
+                        env,
+                    ),
+                    Ok(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn built_in_private_rule_respects_prefix_boundaries() {
+        let catalog = Catalog::empty();
+        for (host, expected) in [
+            ("192.0.0.1", Exit::NativeV4),
+            ("192.0.1.1", Exit::Landing),
+            ("192.0.2.255", Exit::NativeV4),
+            ("192.88.98.255", Exit::Landing),
+            ("192.88.99.0", Exit::NativeV4),
+            ("198.51.100.0", Exit::NativeV4),
+            ("198.51.101.0", Exit::Landing),
+            ("203.0.112.255", Exit::Landing),
+            ("203.0.113.1", Exit::NativeV4),
+            ("2001:db8::1", Exit::NativeV6),
+            ("2001:db9::1", Exit::Landing),
+            ("3fff:fff::1", Exit::NativeV6),
+            ("3fff:1000::1", Exit::Landing),
+        ] {
+            let mut resolved = resolved_from(host, 443, &[host.parse().unwrap()]);
+            let exit = choose(
+                None,
+                &[],
+                OutboundChoice::Manual(Exit::Landing),
+                &mut resolved,
+                &mut |_| panic!("unexpected DNS lookup"),
+                Environment {
+                    native: Native { v4: true, v6: true },
+                    local: &[],
+                    catalog: &catalog,
+                },
+            );
+            assert_eq!(exit, Ok(expected), "{host}");
+        }
     }
 
     #[test]

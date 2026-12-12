@@ -13,7 +13,7 @@ from pathlib import Path
 
 import verify_mieru as fixtures
 import verify_hy2 as hy2
-from verify_hy2 import (ReplyAfterFin, datagram_origins, http_connect, tcp_half_close, tcp_payload,
+from verify_hy2 import (datagram_origins, http_connect, tcp_half_close, tcp_payload,
                         udp_alternate_reply, udp_payload, udp_source_port)
 
 
@@ -92,23 +92,6 @@ def client(paths, filename, port, socks, http, method, password, xr, host="127.0
     return cmd
 
 
-def rejected(socks, target, origins):
-    before = origins.tcp4.count
-    try:
-        conn, _ = fixtures.socks_connect(socks, "127.0.0.1", target)
-    except (fixtures.Failure, OSError):
-        return
-    with conn:
-        conn.settimeout(2)
-        try:
-            conn.sendall(b"must-not-reach-origin")
-            got = conn.recv(64)
-        except OSError:
-            got = b""
-        fixtures.require(not got, "invalid credentials received data")
-    fixtures.require(origins.tcp4.count == before, "invalid credentials reached origin")
-
-
 class Greeting(socketserver.BaseRequestHandler):
     payload = b"server speaks first\0"
 
@@ -168,16 +151,15 @@ def run(paths, root, origins, name, method, multi=False, xr_client=False, xr_ser
             with fixtures.managed(open_client, folder, user) as peer:
                 fixtures.wait_for(peer, lambda: fixtures.ports_ready([socks, http]))
                 if user == "wrong":
-                    rejected(socks, target, origins)
+                    fixtures.expect_bad_credentials(socks, origins.tcp4, early_connect_timeout=2)
+                    peer.ensure_alive()
+                    process.ensure_alive()
                     continue
                 tcp_payload(socks, target)
                 http_connect(http, target)
-                try:
-                    tcp_half_close(socks, origins.after_fin.server_address[1])
-                except (fixtures.Failure, OSError):
-                    if not (xr_client or xr_server or allow_lost_half_close):
-                        raise
-                    print(f"OBSERVED {name}/{user}: peer did not preserve half-close", flush=True)
+                # True selects Xray. The separate shadowsocks-rust mode is strict.
+                tcp_half_close(socks, f"{name}/{user}",
+                               allow_lost_half_close=allow_lost_half_close or xr_client is True or xr_server is True)
                 udp_payload(socks, [origins.udp4.server_address[1], origins.udp4b.server_address[1]])
                 same_port = udp_source_port(socks, origins)
                 if not xr_server:
@@ -305,7 +287,7 @@ def vless_landing(paths, root, origins, stock, mux):
     with fixtures.managed(command, folder, "vless") as process:
         fixtures.wait_for(process, lambda: fixtures.ports_ready([port]))
         run(paths, root, origins, f"ss2022-landing-to-{label}", "2022-blake3-aes-128-gcm",
-            landing=landing, allow_lost_half_close=True)
+            landing=landing, allow_lost_half_close=stock or mux)
         ingress, = fixtures.free_ports(1)
         key = bytes(range(31, 63))
         serve = server(paths, folder / "isolation.json", ingress, "2022-blake3-chacha20-poly1305",
@@ -338,7 +320,6 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="kerlico-ss2022-peer-"))
     print(f"Logs: {root}", flush=True)
     with fixtures.Fixtures() as origins, datagram_origins(origins):
-        origins.after_fin = origins.add(fixtures.ThreadedTCP, "127.0.0.1", ReplyAfterFin, "ss2022-after-fin")
         if args.hysteria:
             hy2.verify_peer(args.hysteria)
             identity = hy2.make_identity(root)

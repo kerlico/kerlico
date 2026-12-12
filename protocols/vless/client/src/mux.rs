@@ -567,17 +567,12 @@ impl Session {
         Ok(sent)
     }
 
-    pub(crate) fn send_datagram(&self, datagram: &[u8], to: Option<&Target>) -> Result<usize, PlaneFault> {
+    pub(crate) fn try_send_datagram(&self, datagram: &[u8], to: Option<&Target>) -> Result<usize, PlaneFault> {
         // Xray's writers skip an empty datagram and one too large for the framing.
         if datagram.is_empty() || !self.framing.carries(datagram) {
-            return Ok(datagram.len());
+            return Err(PlaneFault::Again);
         }
-        match self.send(datagram, to) {
-            Ok(()) => Ok(datagram.len()),
-            // A congested carrier drops the datagram, as a full UDP socket would.
-            Err(error) if retry_io(&error) => Ok(datagram.len()),
-            Err(error) => Err(map_io(error)),
-        }
+        self.send(datagram, to).map(|()| datagram.len()).map_err(map_io)
     }
 
     pub(crate) fn recv_datagram(&self, buf: &mut [u8]) -> Result<(usize, Option<Target>), PlaneFault> {
@@ -598,10 +593,14 @@ impl InboundStream for Session {
 
     fn write_to_user(&self, buf: &[u8]) -> Result<usize, PlaneFault> {
         if self.udp {
-            self.send_datagram(buf, None)
+            super::skip_refused(self.try_send_datagram(buf, None), buf.len())
         } else {
             self.write_stream(buf)
         }
+    }
+
+    fn forward_datagram(&self, buf: &[u8], _: Option<std::net::SocketAddr>) -> Result<usize, PlaneFault> {
+        self.try_send_datagram(buf, None)
     }
 }
 

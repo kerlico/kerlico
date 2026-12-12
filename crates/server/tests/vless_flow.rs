@@ -194,11 +194,13 @@ fn datagram_limits(client: Settings, port: u16, client_limit: usize, server_limi
     let flow = wait_handoff(&mut *inbound);
     let server = flow.stream();
     receive(server.as_ref(), &datagram(client_limit), true);
+    assert_eq!(client.forward_datagram(&datagram(client_limit + 1), None), Err(PlaneFault::Again));
     send(client.as_ref(), &datagram(client_limit + 1), true);
     send(client.as_ref(), b"after", true);
     receive(server.as_ref(), b"after", true);
     send(server.as_ref(), &datagram(server_limit), true);
     receive(client.as_ref(), &datagram(server_limit), true);
+    assert_eq!(server.forward_datagram(&datagram(server_limit + 1), None), Err(PlaneFault::Again));
     send(server.as_ref(), &datagram(server_limit + 1), true);
     assert_eq!(server.write_to_user(&[]), Ok(0), "an empty datagram keeps the flow open");
     send(server.as_ref(), b"after", true);
@@ -253,6 +255,7 @@ fn reverse_udp_drops_datagrams_xray_would_skip() {
     for (from, to) in [(portal.as_ref(), flow.stream()), (flow.stream(), portal.as_ref())] {
         send(from, &datagram(8192), true);
         receive(to, &datagram(8192), true);
+        assert_eq!(from.forward_datagram(&datagram(8193), None), Err(PlaneFault::Again));
         send(from, &datagram(8193), true);
         send(from, b"after", true);
         receive(to, b"after", true);

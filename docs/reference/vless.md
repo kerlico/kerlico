@@ -12,9 +12,13 @@
 
 原生异步读取会继续取走当前已经可读的明文，直到出口提供的缓冲用完或套接字暂不可读，再交给出口写入；不为每条 TLS 记录单独结束一次读取，也不等待凑满。已读到数据后才遇到的错误或 EOF 留到数据交付后处理，控制回复和反向半关闭保持原有顺序。
 
+客户端和落地独占没有额外封装的 TCP 载体时，写入结束会先刷新待发字节，再向对端发送 TCP FIN，并继续接收响应。原生 TCP 载体的对端先发 FIN 时，客户端的 SOCKS5 和 HTTP CONNECT 入口向应用转达下行 EOF，仍接收并转发应用的后续上传。经运行时打开的字节流由对应出口执行半关闭。服务端在原生 TCP 上结束下行前会先发出待写的 VLESS 响应头，即使没有响应正文也一样。复用连接、UDP 和带额外封装的载体不直接关闭底层套接字的写半边。
+
 UUID 可以写标准形式或 1 至 30 字节的自定义字符串。自定义 ID 按 Xray 的 UUID v5 映射；`我爱🍉老师1314` 对应 `5783a3e7-e373-51cd-8642-c83782b807c5`。认证比较时清零字节 6、7，保留线上的原始 UUID 给 Vision。路由字节不创建全局路由。
 
 用户键是邮箱。用户设置为 `id`、`flow`、可选 `reverse`。空的用户 flow 继承节点 flow。重复添加同一邮箱替换旧 UUID；不同邮箱不能占用同一认证 UUID。删除或替换账号立即禁止旧反向连接接收新会话，握手注册也检查账号代际。
+
+删除或替换账号时，尚未交给出站的请求失效。旧 Mux 连接能继续使用已经交付的流和 UDP 目标，不能再开新流或增加目标。节点同时清除这个账号的 XUDP 续接记录。即使重新添加相同的邮箱和 UUID，新连接也不会接管旧账号的流。同一账号正常续接时，旧载体在等待期间失去会话归属后收到的帧会被忽略。
 
 节点必须写 `decryption`，关闭时为 `none`；落地必须写 `encryption`。`network` 默认 `tcp`，`security` 默认 `none`。没有 Encryption 的明文链路限私网，或显式声明 `trusted: true`。该规则不取消节点自身的出站规则。
 
@@ -58,6 +62,10 @@ XHTTP 的 `auto` 通常选择 packet-up；REALITY 下选择 stream-one，有独�
 XHTTP 服务端的 `h2Params` 只作用于 H2 入口（h2c、TLS H2、REALITY H2），不作用于 H3。客户端配置里的 h2Params 既不生效也不校验。键名按 Go `http.HTTP2Config` 字段匹配，不区分大小写，未知键忽略，重复键后者生效，类型错误、小数、字符串数字或非空 `CountError` 会拒绝配置。`MaxConcurrentStreams`、`MaxReadFrameSize`、`MaxDecoderHeaderTableSize`、`MaxReceiveBufferPerStream` 写入 SETTINGS 并被强制执行，`MaxReceiveBufferPerConnection` 决定连接窗口和首个 WINDOW_UPDATE；`SendPingTimeout`、`PingTimeout`、`WriteByteTimeout` 以纳秒计，分别控制空闲探测、探测应答期限和写停滞断开；`PermitProhibitedCipherSuites` 为假时，协商到 RFC 7540 禁用套件的 TLS 1.2 连接以 INADEQUATE_SECURITY 拒绝，低于 TLS 1.2 无论如何都拒绝。零值或越界值取 Xray 的默认值：250 条并发流、1 MiB 的流窗口和连接窗口、1 MiB 的最大读帧、4096 字节 HPACK 表。SETTINGS 的发送顺序与固定版本 Xray 相同。`MaxEncoderHeaderTableSize` 只校验类型，Kerlico 的 HPACK 编码器不使用动态表。H2 客户端遇到对端流数已满时在同一份 XMUX 连接下另开 TCP 连接，不等待。
 
 XHTTP 客户端的 `hMaxRequestTimes` 与 Xray 同样记账：下载 GET、stream-up 上传和 stream-one 请求直接扣减，不换连接；packet-up 的 POST 扣减后预算已尽才换连接，换到的新连接不记这次 POST。packet-up 的 VLESS 请求头和第一笔数据最多等 100 毫秒后合并成一个 POST，启用 Encryption 时不合并。H1 的 XMUX 连接数不与 Xray 对齐，Go 的 H1 上传连接池会不确定地多开连接。
+
+XHTTP 客户端和落地在 HTTP/2 上按会话等待读取。读超时时保留已读的部分响应头和数据，下次从中断处继续。关闭独立会话时，取消该会话仍在等待的下载、stream-up 上传和 packet-up 确认，其他会话可以继续使用同一条 HTTP/2 连接。等待 packet-up 确认期间，其他会话仍可在连接上开流。
+
+packet-up 只在一个 POST 成功后推进序号并移除对应的请求头字节。提交前分配连接遇到暂时错误时，重试仍带上未提交的请求头。H1 复用的连接在尚未发出请求字节、载荷仍在独立请求体里时可重新连接一次。部分写入、提交后等待确认超时或定时发送首包失败时终止该上传，读、写和刷新操作都能收到错误，避免重复提交或无限重试。
 
 mKCP 处理绝对接收窗口、累积确认、丢包重传、乱序、重复数据重新确认和关闭前的数据排空。空闲时每 3 秒发 PING，30 秒无对端活动才过期。`header` 支持 none、original、srtp、utp、wechat、dtls、wireguard、dns，`domain` 是 DNS 名，`seed` 启用 AES-GCM。旧 original 包装使用 FNV-1a 和错位异或。
 
@@ -103,7 +111,11 @@ Linux 的原生 REALITY/TCP 载体进入 Vision DIRECT 后，出站可以取得�
 
 独立 UDP 使用两字节大端长度，Mux UDP 载荷本身就是一份数据报，不再重复套长度。XUDP 使用 id 0，KEEP 帧携带的不同目标分别产生 Handoff，回复保留目标元数据。XUDP 的 NEW 帧在地址后可带 8 字节 GlobalID，全零等于没有。服务端节点按用户和 GlobalID 记录会话。另一个载体送来同一用户、同一 GlobalID 的 NEW 帧时，原会话的各个目标改用新载体和新会话 id，不产生新的 Handoff，出站 UDP 流和套接字继续使用，远端看到的源端口不变。原载体若还开着，会先收到该会话的 END。带 GlobalID 的会话在载体关闭或收到 END 后脱离载体，这段时间的回复直接丢弃，60 秒内没有载体接回就结束。新的 NEW 帧只查自己的键，过期的会话当场换新；其余过期条目最多每分钟清理一次，与 Xray 的 `XUDPManager` 每分钟扫一遍相同。Xray 的表只按 GlobalID 查找，范围是整个进程。同一客户端重连时用户不变，所以多按用户区分不影响互通。没有 GlobalID 的会话随载体关闭。TCP 大写入拆成最多 65535 字节的 Mux 帧。队列有界，关闭发送 END，已收数据先于 EOF 交给调用方。
 
+普通 Mux UDP 会话收到 END 或载体断开后，排队报文和已嗅探但尚未交出的报文都失效，尚未交接的目标不再交给调用方。`check_datagram` 在交出嗅探缓存前再次核对会话状态。带 GlobalID 的 XUDP 会话在未超过续接期限时保留已有目标和排队报文，仍可按上一段的规则接回新载体。
+
 写到线上的数据报不超过 Xray 在同一种封装里写出的大小。超限的数据报直接丢弃，不报错，流和承载都继续。规则只写在 `UdpFraming` 一处。Xray 的缓冲区是 8192 字节（`common/buf/buffer.go` 的 `buf.Size`）。独立 UDP 两个方向最多 8190 字节，对应 `MultiLengthPacketWriter` 的 `length+2 > buf.Size`（`proxy/vless/encoding/addons.go`）。Xray 的读端把更长的数据报按 8192 字节拆成几个数据报。客户端独占一条承载的 XUDP 会话最多 7526 字节，对应 `xudp.PacketWriter` 的 `length+666 > buf.Size`（`common/xudp/xudp.go`）。其余 Mux 包帧最多 8192 字节，包括连接池会话、服务端对 XUDP 和 Mux 的回复，以及反向桥和门户的会话。Xray 的 Mux 读端遇到更长的包帧会断开整条 Mux 连接，连同上面所有 TCP 会话（`common/mux/reader.go`）。XUDP 读端同样结束这条连接（`out of bound`）。Xray 自己不会写出这种帧，因为它每次读 UDP 只装满一个缓冲区，更长的数据报只留前 8192 字节。这样截短的数据报在 Mux 包帧里照样发出，Xray 服务端的 XUDP 回复也是如此；客户端的 XUDP 写端和两个方向的独立 UDP 再按上面的规则把它丢弃。Kerlico 读到的是完整数据报，超限就整个丢弃，不发截短的内容。门户的第一个数据报超限时，会话用不带数据的 NEW 帧打开。
+
+独立 UDP 的长度、载荷和刷新由同一次加锁保护。短写后只继续写尚未确认的字节，刷新遇到暂时错误时只重试刷新。写入出错且无法完成这帧时停用写端，避免下一包被误报为已发送。转发层能识别因封装上限跳过的数据报，不把它计为流量，也不更新空闲时间。
 
 空数据报是有效数据报，见 `server.md`。服务端在 Mux 和 XUDP 会话上写空数据报返回 `Ok(0)`，流继续；独立 UDP 两端都写出长度为零的数据报。客户端的 Mux 和 XUDP 会话跳过空数据报，与 Xray 的写端相同。Xray 服务端不转发源站的空回复。Xray 客户端收到 Kerlico 服务端的空数据报时连接照常，三种承载都不把它交给应用。
 
@@ -115,9 +127,15 @@ XUDP 或 Mux 入站的各 UDP 目标各交出一个 `Handoff`，带同一个数�
 
 落地 `mux` 写 `true`、`false` 或 Xray 的对象 `{"enabled", "concurrency", "xudpConcurrency", "xudpProxyUDP443"}`，`true` 等于 `{"enabled": true}`。启用后 `land` 把会话放进按对端和完整设置共享的 Mux 连接（Xray 的 `v1.mux.cool:9527`），会话 id 从 1 递增。`concurrency` 是每条连接同时承载的会话数，默认 8，负值让 TCP 不走连接池。`xudpConcurrency` 为 0 时 UDP 与 TCP 共用连接，为正时 UDP 使用自己的连接池和这个并发数，为负时 UDP 不进池。`xudpProxyUDP443` 默认 `reject`，拒绝 UDP/443；`allow` 让它进池；`skip` 让它绕过连接池，按上一段处理。每条连接累计分配 128 个会话后不再接新会话，这些会话全部结束即关闭；没有会话满 16 秒的连接关闭；已关闭的连接在下次打开会话时换新。没有连接能接新会话时，新连接先进连接池再拨号，这期间打开的会话也分到这条连接，等同一次拨号，拨号失败时一起失败，不会排在前一次拨号的超时后面，与 Xray 的 `IncrementalWorkerPicker` 相同。连接组随运行时归属失效，最多保留最近使用的 32 组。TCP 会话 100 毫秒内没有首包时先发不带数据的 NEW，目标先发数据的协议也能建立连接。每条 Mux 连接都有自己的写线程，落地的连接池、反向桥、服务端的 Mux 入站和门户共用 `kerlico_vless::MuxUplink` 这一份实现。写线程按顺序写出各会话的帧；还有超过 64 KiB 没写出时，会话的写入最多等 200 毫秒，与 Xray 写进 64 KiB 管道时阻塞相同。END 不等待；排队超过 128 KiB 说明对端已不再读取，这条连接随即关闭。写超时截断的帧由写线程接着写完，不依赖读方向空闲，读线程也不替写方向等待。XDrive 总是使用 Mux，拒绝负的并发值和 `skip`。gRPC 流可共享底层连接。落地不发送 GlobalID，客户端入口发送，见「客户端入口」。HTTP/1 分块编码保存 wire 位置和待确认的应用长度，短写、WouldBlock、flush 和最后的零长度块共用这一份状态。
 
+服务端 Mux 载体连续 300 秒没有读到上行字节、也没有写出下行字节时才因空闲关闭。单向下载和部分写入都算活动。仅把帧放入队列或反复尝试写入不能续期。
+
+Mux 入站和反向门户的每个 UDP 目标最多排队 256 包、1 MiB。反向桥每个 UDP 会话最多保留 64 个目标，每个目标最多排队 64 包、1 MiB，整座桥的收包总量上限为 8 MiB。达到任一上限时，已建立的 UDP 会话只丢弃新到的那一包，其他目标仍可继续转发。读缓冲不足时保留完整数据报，重试读取不会得到截断的内容。
+
 ## 反向连接和回落
 
 账号 `reverse` 可以是标签字符串或 `{"tag":"bridge"}`。该账号拒绝正向请求。反向握手后服务端先登记这个门户，再发送 UDP 控制会话到 `reverse:0`，之后按 Xray 节拍发送 ACTIVE；桥收到控制会话时，`open_reverse` 已经能找到这个门户。协议标签不创建全局路由表或新的 `OutboundChoice`。服务端可用 `landing: {"node":"节点名","reverse":"标签"}` 将这个节点的 Portal 作为既有 Landing 出口，检查 Portal 归属和账号代际。
+
+启用 Vision 的反向桥兼容 Xray 门户并发写入时的两种顺序。未填充的 Mux 帧可能先于 Vision END 到达，已经填充的写入也可能晚于 END 到达。桥只在最初 8 个 Mux 帧的边界检查这种交错，按元数据长度、载荷长度和填充边界解码，不在载荷里查找帧头。普通 Vision 流和其他 Mux 连接不启用这项处理。桥关闭后停止登记新会话，已进入接收队列的数据仍可读完。
 
 服务端 `open_reverse(tag, host, port, tcp, payload)` 返回双向流。客户端 `reverse_bridge(host, port, settings)` 返回 `ReverseBridge`，`accept()` 给出各自包含 `Destination` 和 `InboundStream` 的 `ReverseFlow`，可以并发处理 TCP、UDP 和同一 XUDP 会话里的多个目的地。实际目标拨号仍归调用它的出站层。`load()` 给出 Xray 桥监控读的状态：活动会话数（含 Portal 的控制会话）、Draining 或 Closed。控制会话里 `Control.state` 不是 ACTIVE 时为 Draining；控制消息不是合法 protobuf 时关闭这条连接，和 Xray 相同。服务端配置的 `bridges` 把桥作为节点运行，每条 `ReverseFlow` 成为该节点的 `Handoff`，并按 Xray 的 2 秒检查、平均超过 16 个会话加开连接的规则维护连接，见 `server.md`「配置和运行时接口」。落地 `land` 只有显式 `reverse` 配置时才进入反向兼容入口；普通目标 `v1.rvs.cool` 不会触发反向模式。
 

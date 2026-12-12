@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-from verify_mieru import use_loopback_v6
+from verify_mieru import receive_datagram, use_loopback_v6
 
 
 def exact(conn, size):
@@ -43,6 +43,13 @@ def reply(conn):
     else:
         host = str(ipaddress.ip_address(exact(conn, {1: 4, 4: 16}[kind])))
     return status, (host, int.from_bytes(exact(conn, 2), "big"))
+
+
+def udp_relay(control):
+    status, relay = reply(control)
+    if relay[0] in ("0.0.0.0", "::"):
+        relay = (control.getpeername()[0], relay[1])
+    return status, relay
 
 
 def negotiate(endpoint, auth=False):
@@ -166,7 +173,7 @@ def streaming_roundtrip(endpoint, origin, auth=False):
 
 def udp_roundtrip(endpoint, origin, auth=False):
     with request(endpoint, ("0.0.0.0", 0), auth, command=3) as conn:
-        status, relay = reply(conn)
+        status, relay = udp_relay(conn)
         assert status == 0 and relay[1] > 0
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.settimeout(2)
@@ -174,7 +181,7 @@ def udp_roundtrip(endpoint, origin, auth=False):
             for payload in (b"udp round trip", b"second datagram"):
                 udp.sendto(header + payload, relay)
                 try:
-                    packet, _ = udp.recvfrom(512)
+                    packet = receive_datagram(udp, relay)
                 except TimeoutError as error:
                     raise AssertionError(f"UDP from {endpoint} via {relay} timed out") from error
                 assert packet == header + payload
@@ -186,7 +193,7 @@ def verify_shared_udp_port(endpoint, auth):
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second, \
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as alternate, \
         request(endpoint, ("0.0.0.0", 0), auth, command=3) as control:
-        status, relay = reply(control)
+        status, relay = udp_relay(control)
         assert status == 0
         application.settimeout(2)
         for origin in (first, second, alternate):
@@ -206,7 +213,7 @@ def verify_shared_udp_port(endpoint, auth):
             assert source == outbound
             responder.sendto(message, source)
             response = b"\0\0\0" + address(*responder.getsockname()) + message
-            assert application.recvfrom(512)[0] == response
+            assert receive_datagram(application, relay) == response
 
 
 def verify_connect_bound(endpoint, auth):
@@ -295,7 +302,7 @@ def verify_ipv6_relay(args, root, origin):
             header = b"\0\0\0" + address(*origin)
             for payload in (b"", b"ipv6 datagram"):
                 udp.sendto(header + payload, relay)
-                assert udp.recvfrom(512)[0] == header + payload
+                assert receive_datagram(udp, relay) == header + payload
     print("PASS IPv6 UDP relay, declared source and empty datagram")
 
 
@@ -318,7 +325,7 @@ def validate(endpoint, targets, udp_target, auth, udp_enabled):
         assert reply(conn)[0] == 7
     peer = "0.0.0.0" if ":" not in endpoint[0] else "::"
     with request(endpoint, (peer, 0), auth, command=3) as conn:
-        status, relay = reply(conn)
+        status, relay = udp_relay(conn)
         if not udp_enabled:
             assert status == 7
             return
@@ -327,7 +334,7 @@ def validate(endpoint, targets, udp_target, auth, udp_enabled):
             udp.settimeout(2)
             header = b"\0\0\0" + address(*udp_target)
             udp.sendto(header + b"one", relay)
-            assert udp.recvfrom(512)[0] == header + b"one"
+            assert receive_datagram(udp, relay) == header + b"one"
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unrelated:
                 unrelated.sendto(header + b"second-source", relay)
                 unrelated.settimeout(0.15)
@@ -339,7 +346,7 @@ def validate(endpoint, targets, udp_target, auth, udp_enabled):
                     raise AssertionError("different UDP source accepted")
             udp.sendto(b"\0\0\x01" + header[3:] + b"fragment", relay)
             udp.sendto(header + b"two", relay)
-            assert udp.recvfrom(512)[0] == header + b"two"
+            assert receive_datagram(udp, relay) == header + b"two"
             conn.close()
             time.sleep(0.1)
             udp.sendto(header + b"closed", relay)

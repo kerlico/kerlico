@@ -10,3 +10,6 @@ kerlico-openvpn = { path = "../shared" }
 
 [target.'cfg(unix)'.dependencies]
 tun-rs = { version = "=2.8.18", default-features = false }
+
+[dev-dependencies]
+rcgen = "0.13"
