@@ -58,6 +58,8 @@ public:
     virtual size_t write(const uint8_t* data, size_t length) = 0;
     // Signals TCP write half-close (EOF on outgoing direction) while keeping reads open.
     virtual void close_write() {}
+    // Aborts both directions on idle timeout or transport error, waking any blocked read().
+    virtual void abort() { close_write(); }
     // Optional zero-copy kernel splice hooks: when a TCP direction is in raw
     // unencrypted passthrough with zero buffered user-space bytes (e.g. SOCKS5 TCP,
     // XTLS-Vision after kCommandDirect, ShadowTLS v1 post-handshake), returning
@@ -142,6 +144,9 @@ public:
 
     // --- UDP session stickiness TTL (docs/project.md §3.3 & §4.3, default 300s) ---
     void set_udp_session_ttl(std::chrono::milliseconds ttl);
+
+    // Sweeps expired UDP sticky sessions and expired DNS cache entries.
+    size_t prune_expired();
 
     // --- per-node routing registration ---
     void set_node_route(const std::string& node_tag, NodeRoute route);

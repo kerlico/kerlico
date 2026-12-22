@@ -49,6 +49,9 @@ public:
     // Parses config text, installs DNS & landings, and starts all nodes.
     bool run(const std::string& config_text, std::string& error);
 
+    // Periodic housekeeping: prunes expired DNS cache and UDP sticky session entries.
+    void maintenance_tick();
+
     Stats& stats() { return stats_; }
     Outbound& outbound() { return outbound_; }
     std::shared_ptr<DnsResolver> dns() const { return outbound_.dns(); }

@@ -856,4 +856,8 @@ bool Server::run(const std::string& config_text, std::string& error) {
     return start(*config, error);
 }
 
+void Server::maintenance_tick() {
+    (void)outbound_.prune_expired();
+}
+
 }  // namespace kerlico

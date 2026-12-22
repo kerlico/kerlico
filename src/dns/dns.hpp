@@ -174,6 +174,9 @@ public:
     // Restores a FakeDNS IP back to its original hostname when FakeDNS is active.
     std::optional<std::string> restore_fake_ip(const std::string& host_or_ip) const;
 
+    // Sweeps expired TTL entries from the DNS cache; returns number of entries removed.
+    size_t prune_expired() const;
+
     FakeDnsPool& fake_pool() { return fake_pool_; }
     const FakeDnsPool& fake_pool() const { return fake_pool_; }
 

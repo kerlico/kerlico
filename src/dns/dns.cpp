@@ -1,4 +1,5 @@
 #include "dns.hpp"
+#include "../core/socket_tune.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -899,6 +900,21 @@ std::optional<std::string> DnsResolver::restore_fake_ip(const std::string& host_
     return fake_pool_.restore(host_or_ip);
 }
 
+size_t DnsResolver::prune_expired() const {
+    const auto now = std::chrono::steady_clock::now();
+    size_t removed = 0;
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    for (auto it = cache_.begin(); it != cache_.end();) {
+        if (it->second.expires_at <= now) {
+            it = cache_.erase(it);
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
 std::optional<std::vector<uint8_t>> DnsResolver::exchange_once(
     const DnsUpstream& upstream, Transport transport, const std::vector<uint8_t>& packet) const {
     DnsExchangeFn hook;
@@ -1569,8 +1585,8 @@ void DnsListener::tcp_accept_loop() {
             if (stopping_.load()) break;
             continue;
         }
-        set_nosigpipe(client);
-        std::thread(&DnsListener::handle_tcp_client, this, client).detach();
+        tune_tcp_socket(client);
+        spawn_detached_worker([this, client]() { handle_tcp_client(client); });
     }
 }
 

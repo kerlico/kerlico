@@ -113,8 +113,8 @@ public:
     // Signals graceful downlink completion (sends TCP FIN|ACK on TCP flows).
     virtual void finish_downlink() = 0;
     void close_write() override { finish_downlink(); }
-    // Immediately aborts the stream (used on peer removal or node shutdown).
-    virtual void abort() = 0;
+    // Immediately aborts the stream (used on peer removal, idle timeout, or node shutdown).
+    void abort() override = 0;
 };
 
 // Tracks spawned flow/session worker threads in a joinable list with non-blocking

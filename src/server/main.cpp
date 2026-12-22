@@ -9,13 +9,20 @@
 #include <string>
 #include <thread>
 
+#if defined(__linux__)
+#include <sys/prctl.h>
+#ifndef PR_SET_THP_DISABLE
+#define PR_SET_THP_DISABLE 41
+#endif
+#endif
+
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
 
 namespace {
 
-constexpr const char* kKerlicoVersion = "2.2.0";
+constexpr const char* kKerlicoVersion = "2.2.1";
 std::atomic<bool> g_stop_requested{false};
 
 void on_signal(int) {
@@ -39,9 +46,15 @@ void print_usage(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__linux__)
+    // Prevent khugepaged from collapsing sparse 2 MiB heap spans into resident
+    // AnonHugePages on distros where transparent_hugepage defaults to [always].
+    (void)::prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+#endif
 #if defined(__linux__) && defined(__GLIBC__)
     ::mallopt(M_ARENA_MAX, 2);
     ::mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+    ::mallopt(M_MMAP_THRESHOLD, 64 * 1024);
 #endif
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
@@ -110,8 +123,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    uint32_t ticks = 0;
     while (!g_stop_requested.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (++ticks >= 300) {  // Every ~30 seconds
+            ticks = 0;
+            server.maintenance_tick();
+#if defined(__linux__) && defined(__GLIBC__)
+            (void)::malloc_trim(0);
+#endif
+        }
     }
     return 0;
 }

@@ -402,8 +402,10 @@ int main() {
                                      std::nullopt));
             assert(bad_dials == 1 && good_dials == 2);
         }
-        // After TTL expires: resets and tries fixed order [bad, good] again.
+        // After TTL expires: `prune_expired()` actively reaps the stale UDP session entry!
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        assert(outbound.prune_expired() >= 1);
+        assert(outbound.prune_expired() == 0);
         {
             auto user = std::make_shared<UserStream>();
             Handoff flow{"u-node", "alice", Destination{"dns.example.test", 53, Transport::Udp},

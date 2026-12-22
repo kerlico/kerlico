@@ -71,23 +71,6 @@ int64_t now_steady_sec() noexcept {
 void set_socket_defaults(int fd, Transport transport) {
     if (transport == Transport::Tcp) {
         tune_tcp_socket(fd);
-        int keepalive = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
-#if defined(TCP_KEEPIDLE)
-        int keepidle = 45;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
-#elif defined(TCP_KEEPALIVE)
-        int keepidle = 45;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepidle, sizeof(keepidle));
-#endif
-#if defined(TCP_KEEPINTVL)
-        int keepintvl = 15;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
-#endif
-#if defined(TCP_KEEPCNT)
-        int keepcnt = 4;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
-#endif
     } else {
 #ifdef SO_NOSIGPIPE
         int one = 1;
@@ -2208,11 +2191,12 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
     }
 
     std::atomic<bool> down_done{false};
+    std::atomic<bool> down_clean_eof{false};
     std::atomic<int64_t> last_activity_sec{now_steady_sec()};
     const int down_poll_slice =
         (destination.transport == Transport::Udp) ? kUdpPollSliceMs : kTcpPollSliceMs;
 
-    std::thread down([&]() {
+    CompactThread down([&]() {
         std::optional<RelayBuffer> down_buf;
 #ifdef __linux__
         bool splice_disabled = false;
@@ -2229,6 +2213,9 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                         splice_disabled = true;
                         continue;
                     }
+                    if (sr == SpliceResult::Eof) {
+                        down_clean_eof.store(true, std::memory_order_relaxed);
+                    }
                     break;
                 }
             }
@@ -2242,7 +2229,11 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             if (!down_buf.has_value()) down_buf.emplace();
             ssize_t n = ::recv(fd, down_buf->data, kRelayBufferSize, 0);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
+            if (n == 0) {
+                down_clean_eof.store(true, std::memory_order_relaxed);
+                break;
+            }
+            if (n < 0) break;
             last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
             size_t written = 0;
             try {
@@ -2258,7 +2249,13 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         }
         down_done.store(true, std::memory_order_relaxed);
         if (destination.transport == Transport::Tcp) {
-            flow.stream->close_write();
+            if (down_clean_eof.load(std::memory_order_relaxed)) {
+                flow.stream->close_write();
+            } else {
+                flow.stream->abort();
+            }
+        } else {
+            flow.stream->abort();
         }
     });
 
@@ -2394,8 +2391,9 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
         }
 
         std::atomic<bool> down_done{false};
+        std::atomic<bool> down_clean_eof{false};
         std::atomic<int64_t> last_activity_sec{now_steady_sec()};
-        std::thread down([&]() {
+        CompactThread down([&]() {
             std::optional<RelayBuffer> down_buf;
 #ifdef __linux__
             bool splice_disabled = false;
@@ -2412,6 +2410,9 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                         if (sr == SpliceResult::Unsupported) {
                             splice_disabled = true;
                             continue;
+                        }
+                        if (sr == SpliceResult::Eof) {
+                            down_clean_eof.store(true, std::memory_order_relaxed);
                         }
                         break;
                     }
@@ -2432,7 +2433,10 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 } catch (...) {
                     break;
                 }
-                if (n == 0) break;
+                if (n == 0) {
+                    down_clean_eof.store(true, std::memory_order_relaxed);
+                    break;
+                }
                 last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
                 size_t written = 0;
                 try {
@@ -2451,7 +2455,13 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             }
             down_done.store(true, std::memory_order_relaxed);
             if (destination.transport == Transport::Tcp) {
-                flow.stream->close_write();
+                if (down_clean_eof.load(std::memory_order_relaxed)) {
+                    flow.stream->close_write();
+                } else {
+                    flow.stream->abort();
+                }
+            } else {
+                flow.stream->abort();
             }
         });
 
@@ -2535,13 +2545,16 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             if (up_error) break;
         }
         if (destination.transport == Transport::Tcp) {
-            remote->close_write();
-            if (up_error) {
+            if (up_error || (down_done.load(std::memory_order_relaxed) &&
+                             !down_clean_eof.load(std::memory_order_relaxed))) {
                 down_done.store(true, std::memory_order_relaxed);
+                remote->abort();
+            } else {
+                remote->close_write();
             }
         } else {
             down_done.store(true, std::memory_order_relaxed);
-            remote->close_write();
+            remote->abort();
         }
         down.join();
         return true;
@@ -2550,6 +2563,40 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
         flow.stream->report_connect(false);
     }
     return false;
+}
+
+size_t Outbound::prune_expired() {
+    size_t pruned = 0;
+    const auto now = std::chrono::steady_clock::now();
+    const auto ttl =
+        std::chrono::milliseconds(udp_session_ttl_ms_.load(std::memory_order_relaxed));
+    {
+        std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+        for (auto it = udp_sessions_.begin(); it != udp_sessions_.end();) {
+            if (now - it->second.last_used >= ttl) {
+                it = udp_sessions_.erase(it);
+                ++pruned;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    std::vector<std::shared_ptr<DnsResolver>> resolvers;
+    if (auto d = dns()) resolvers.push_back(std::move(d));
+    {
+        std::lock_guard<std::mutex> lock(route_mutex_);
+        for (const auto& [_, route] : node_routes_) {
+            if (route.dns &&
+                std::find(resolvers.begin(), resolvers.end(), route.dns) == resolvers.end()) {
+                resolvers.push_back(route.dns);
+            }
+        }
+    }
+    for (const auto& r : resolvers) {
+        pruned += r->prune_expired();
+    }
+    return pruned;
 }
 
 }  // namespace kerlico
