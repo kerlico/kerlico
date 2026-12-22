@@ -146,9 +146,10 @@ int send_flags() {
 #endif
 }
 
-// Reusable 64 KiB user-space relay buffer: avoids 64 KiB per-thread stack frames
-// (and touches zero memory on Linux zero-copy splice() flows).
-constexpr size_t kRelayBufferSize = 64 * 1024;
+// Reusable 128 KiB user-space relay buffer: halves user/kernel copy & stream
+// call transitions on high-throughput flows while staying TLS-pooled (1 slab
+// per active worker thread; touches zero memory on Linux zero-copy splice()).
+constexpr size_t kRelayBufferSize = 128 * 1024;
 thread_local std::unique_ptr<uint8_t[]> g_tls_relay_slab;
 thread_local bool g_tls_relay_busy = false;
 
