@@ -363,7 +363,7 @@ flowchart LR
     P3 --> P4["阶段4: 全协议数据面性能优化<br/>Linux splice 零拷贝 / 零分配 AEAD /<br/>recvmmsg 批处理 / 环形缓冲"]
 ```
 
-全部 11 种服务端入站组合、8 种落地拨号器、VLESS `CommandMux (0x03 / XUDP)`、独立 `libkerlico-dns`（含 FakeDNS 与 UDP/TCP 监听）、嗅探与 gRPC 管理接口均已完成并通过本机 `ctest`（28/28）及海外多机跨实现分流测试。
+全部 11 种服务端入站组合、8 种落地拨号器、VLESS `CommandMux (0x03 / XUDP)`、独立 `libkerlico-dns`（含 FakeDNS 与 UDP/TCP 监听）、嗅探与 gRPC 管理接口均已完成并通过本机 `ctest`（29/29）及海外多机跨实现分流测试。
 
 ### 6.1 协议保真与数据面性能架构
 
@@ -375,7 +375,7 @@ flowchart LR
 | socks5 | RFC 1928 / RFC 1929 | `InboundStream` 暴露底层 fd，Linux 下走内核 `splice()` 零拷贝管道；UDP `sendmsg` 双段 `iovec` 零拷贝封装、控制连接同源 IP 校验、15s 握手超时、UDP ASSOCIATE 300s 双向空闲回收与可回收工作线程 |
 | vless | Xray-core（VLESS / XUDP / REALITY / Vision / XHTTP） | Vision 进入 `kCommandDirect` 后自动切换至内核 `splice()` 零拷贝直通（含跨块 TLS 状态机）；REALITY 24B 加密 TLS 1.3 Fatal Alert、启动期目标站 Post-Handshake 探测、15s 请求头超时与外层会话 300s 双向空闲回收；XHTTP H2 流/线程即时回收、`stream-one` 与未鉴权 POST 限额；XUDP `GlobalID` FullCone 保持与目标 UDP 子流退出自动摘除/重建 |
 | anytls | enfein/anytls、shadow-tls（v1/v2/v3） | `[7B 帧头 + 负载]` 合并单 TLS 记录写出、非阻塞 Mux 防队头死锁、拨号完成延后 `CmdSynAck`、300s 双向空闲回收（纯下行长连接安全）与 Landing 会话池复用；ShadowTLS v3 支持 TLS 1.3 `HelloRetryRequest` 与 TLS 1.2 降级无篡改回落 |
-| mieru | enfein/mieru 官方 `docs/protocol.md` | 单 `HMAC_CTX` PBKDF2 与 2 分钟时间窗 AEAD 会话缓存、按需伸缩 4 KiB 起始接收/环形重组缓冲（关流即时释放）、TCP 外层 15s 首包鉴权超时 + 60s 空载体/300s 活跃载体双向空闲回收 + `retired_` 会话表即时修剪、UDP fanout 300s 双向空闲回收、TCP 段合并写出、AEAD 后双代防重放、UDP 零窗口恢复主动 ACK、用户态 BBR 拥塞控制与平滑 pacing（不依赖 VPS 内核，弱网丢包不砍半窗口）、自适应 RTT/RTO + 1.5x 退避与重复 ACK 快速重传、UDP 优雅关流排空全部在途数据后再发 `CloseSessionRequest`（同步上游 `#332` / `44524e35` / `b99dde99`） |
+| mieru | enfein/mieru 官方 `docs/protocol.md` | 向量化 `HChaCha20`（NEON/SSE2/8 路 AVX2）+ TCP $2^{64}$ 子密钥缓存 `StreamAead` 与 UDP 同包双段子密钥共享 `PacketSubkeyAead`（原地 `in-place` / `open_gather` 解密零中间缓冲）、`SHA256_TransformBlocks` 硬件中间态 `UserHintHasher` 与寄存器级预置密钥 PBKDF2、无锁三窗密钥快照 + Peer-IP 亲和预测与 SoA 用户目录、周期 32 轨道 + 5 级并行前缀 SIMD/CPUID BMI2 零分配低熵编解码、两级开放寻址平面表（`PeerTable -> PeerContext -> FlatSessionMap`）$O(1)$ UDP 分派、64 分片 16 路 SIMD 防重放表、2 的幂环形序列窗/位图重组窗与 2 KiB Slab 池、`alignas(64)` 全双工锁解耦、TCP 多分片聚簇 + Flat-Combining 合并写出、64-bit 定点 **BBRv3**（`minmax` 滤波器 + ACK 聚合补偿 + 高丢包 `inflight_hi`）+ **RFC 8985 RACK-TLP** 尾丢包探测 + 批次合并/1.5ms 捎带 ACK + 4 叉微秒级定时堆驱动的批量 UDP Reactor（Linux `SO_REUSEPORT` 多分片 + `recvmmsg`/`sendmmsg`）、零分配二进制内层 UDP 帧模板与有界可复用工作线程池（完整保留上游 `#332` / `44524e35` / `b99dde99` 优雅关流与双向空闲回收语义） |
 | hy2 | apernet/hysteria 官方协议文档 | 默认启用 `lsquic` 用户态 **BBRv3**（`LSQUIC_CC_BBR3` + `Medium` 丢包档位 + pacing，支持配置 `congestion`/`lossMode`），连续 2-span `RingBuffer`（空闲自动回收）+ `lsquic_stream_wantread` 真流控背压 + `lsquic_stream_writev` 零拷贝刷写、2 MiB/512 KiB 低驻留流控窗口、Linux `recvmmsg`/`sendmmsg` 批量收发、Salamander `-8B` MTU 适配与未知 H3 流隔离 |
 | wg | RFC 8436 / WireGuard 白皮书 | 共享 `libkerlico-ipstack`（RFC 9293 零窗口持久探测、`SND.WL1/WL2`、三次握手后派发、RFC 6298 1s 初始 RTO）、`TransportKeys` 常驻缓存 `EVP_AEAD_CTX`、120s 主动 Rekey / 180s 密钥过期 / 双密钥槽 / Type 3 `CookieReply` 与 `MAC2` |
 | openvpn | OpenVPN 2.x TCP 载体与 control/data 帧格式 | 共享 `libkerlico-ipstack`、`EVP_AEAD_CTX_seal_scatter` 写入复用发送缓冲、1 小时 `key_id` 软重置无缝重协商与双槽数据密钥、控制通道 8 帧滑动重传窗口、内层 IPv4/IPv6 源地址防伪造 |
@@ -391,5 +391,5 @@ flowchart LR
 - AppleClang 21.0.0（macOS arm64）与 GCC 11+（Linux x86_64 / aarch64，glibc ≥ 2.34）、C++20；本机 cmake 装在 `/tmp/kerlico-cmake`（先 `export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH`）。
 - BoringSSL 位于 `third_party/boringssl`，`cmake/BuildBoringSSL.cmake` 构建期内联构建并导出 `kerlico-crypto`/`kerlico-ssl`。
 - lsquic（含 ls-qpack/ls-hpack）位于 `third_party/lsquic`，`cmake/BuildLsquic.cmake` 以 BoringSSL 后端构建为 `kerlico-quic`；BLAKE3 位于 `third_party/blake3`（按目标架构自动启用 x86 SIMD 或 ARM NEON）。
-- 验证：`cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build --output-on-failure`（当前 28/28 通过）。
+- 验证：`cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build --output-on-failure`（当前 29/29 通过）。
 - 测试用证书由 configure 阶段 openssl 生成到 `build/testdata/`。
