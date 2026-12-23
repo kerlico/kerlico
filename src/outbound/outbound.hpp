@@ -97,6 +97,23 @@ public:
         (void)initial_uplink_len;
         return false;
     }
+    // Optional zero-thread native connected UDP socket adoption hook: called by
+    // `Outbound::dial_native` for Transport::Udp AFTER connect() and report_connect.
+    // Returning true transfers ownership of `target_fd` to an event-driven reactor
+    // so uplink datagrams write directly to `target_fd` without per-leg threads or
+    // futex wakeups.
+    virtual bool try_adopt_native_udp_fd(int target_fd,
+                                         const TrafficCounters& counters,
+                                         int idle_timeout_sec,
+                                         const uint8_t* initial_datagram = nullptr,
+                                         size_t initial_datagram_len = 0) {
+        (void)target_fd;
+        (void)counters;
+        (void)idle_timeout_sec;
+        (void)initial_datagram;
+        (void)initial_datagram_len;
+        return false;
+    }
 };
 
 /// One flow handed from an inbound node to the outbound module.

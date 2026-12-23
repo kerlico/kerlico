@@ -680,6 +680,26 @@ public:
                                                initial_uplink, initial_uplink_len);
     }
 
+    bool try_adopt_native_udp_fd(int target_fd, const TrafficCounters& counters,
+                                 int idle_timeout_sec,
+                                 const uint8_t* initial_datagram = nullptr,
+                                 size_t initial_datagram_len = 0) override {
+        if (head_pos_ < head_.size()) {
+            const size_t rem = head_.size() - head_pos_;
+            if (initial_datagram == nullptr || initial_datagram_len == 0) {
+                if (inner_->try_adopt_native_udp_fd(target_fd, counters, idle_timeout_sec,
+                                                    head_.data() + head_pos_, rem)) {
+                    head_.clear();
+                    head_pos_ = 0;
+                    return true;
+                }
+            }
+            return false;
+        }
+        return inner_->try_adopt_native_udp_fd(target_fd, counters, idle_timeout_sec,
+                                               initial_datagram, initial_datagram_len);
+    }
+
 private:
     std::shared_ptr<InboundStream> inner_;
     std::vector<uint8_t> head_;
@@ -2228,6 +2248,10 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         flow.stream->splice_read_fd() < 0 &&
         flow.stream->splice_write_fd() < 0) {
         if (flow.stream->try_adopt_native_tcp_fd(fd, counters, kRelayIdleTimeoutSec)) {
+            return true;
+        }
+    } else if (destination.transport == Transport::Udp) {
+        if (flow.stream->try_adopt_native_udp_fd(fd, counters, kRelayIdleTimeoutSec)) {
             return true;
         }
     }
