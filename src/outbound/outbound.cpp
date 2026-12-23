@@ -2264,6 +2264,11 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
 
     CompactThread down([&]() {
         std::optional<RelayBuffer> down_buf;
+        // This thread owns reads on the blocking native socket. A receive
+        // timeout preserves idle checks without a poll before every TCP read.
+        const timeval slice{down_poll_slice / 1000, (down_poll_slice % 1000) * 1000};
+        const bool timed_recv = destination.transport == Transport::Tcp &&
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &slice, sizeof(slice)) == 0;
 #ifdef __linux__
         bool splice_disabled = false;
 #endif
@@ -2286,20 +2291,27 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                 }
             }
 #endif
-            // Poll with slice timeout + 300s idle check so macOS/BSD UDP wakes
-            // promptly on teardown and idle half-open TCP sockets never leak.
-            int ready = wait_fd_readable(fd, down_poll_slice, &down_done, last_activity_sec,
-                                         kRelayIdleTimeoutSec);
-            if (ready <= 0) break;
+            if (!timed_recv && wait_fd_readable(fd, down_poll_slice, &down_done,
+                                                last_activity_sec, kRelayIdleTimeoutSec) <= 0) {
+                break;
+            }
 
             if (!down_buf.has_value()) down_buf.emplace();
             ssize_t n = ::recv(fd, down_buf->data, kRelayBufferSize, 0);
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (timed_recv && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                    !down_done.load(std::memory_order_relaxed) &&
+                    now_steady_sec() - last_activity_sec.load(std::memory_order_relaxed) <
+                        kRelayIdleTimeoutSec) {
+                    continue;
+                }
+                break;
+            }
             if (n == 0) {
                 down_clean_eof.store(true, std::memory_order_relaxed);
                 break;
             }
-            if (n < 0) break;
             last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
             size_t written = 0;
             try {
