@@ -237,15 +237,17 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 
 ### 6.4 零第三方依赖 Linux `io_uring` 原生 UAPI 双后端（`uring.hpp`）
 
-不引入任何外部 `liburing` 库依赖，直接对接 Linux 稳定内核头文件 `<linux/io_uring.h>` 与 3 个系统调用构建双后端引擎，动态探测协商 `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN`（彻底消除跨核 IPI 异步中断注入），遇老内核 `< 5.19`、容器 `seccomp` 拦截（`ENOSYS`/`EPERM`）、`RLIMIT_MEMLOCK` 受限（自动尝试 `256 -> 64` 深度降级）或 `KERLICO_NO_URING=1` 时 **100% 无缝回退 `epoll` + `recvmmsg`/`sendmmsg`**。
+不引入任何外部 `liburing` 库依赖，直接对接 Linux 稳定内核头文件 `<linux/io_uring.h>` 与 3 个系统调用构建双后端引擎，在单线程独占环（`single_issuer == true`）上优先协商 Linux 6.1+ **`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`**（将全部软中断 `task_work` 推迟至本线程 `io_uring_enter(GETEVENTS)` 当场执行，彻底消除跨核 IPI 与 `task_work` 缓存行乒乓），并按 `SINGLE_ISSUER | COOP_TASKRUN` $\to$ `COOP_TASKRUN` $\to$ `0` 自动逐级回退；遇老内核 `< 5.19`、容器 `seccomp` 拦截（`ENOSYS`/`EPERM`）、`RLIMIT_MEMLOCK` 受限（自动尝试 `256 -> 64` 深度降级）或 `KERLICO_NO_URING=1` 时 **100% 无缝回退 `epoll` + `recvmmsg`/`sendmmsg`**。
 
-任何协议接入 `io_uring` 时必须遵守以下经 Linux 6.12 实机检验的**五条硬准则**：
+任何协议接入 `io_uring` 时必须遵守以下经 Linux 6.12 实机检验的**七条硬准则**：
 
-1. **`SINGLE_ISSUER` 线程绑定铁律**：Linux 6.0+ 启用 `IORING_SETUP_SINGLE_ISSUER` 时，内核在 `io_uring_setup()` 当下就把 `ctx->submitter_task` 永久绑定为**调用 `setup` 的线程**。若在主线程 `init` 再由工作线程 `io_uring_enter`，内核直接返回 `-EEXIST`！单线程 Reactor 的 `uring_.init(..., /*single_issuer=*/true)` **必须在工作线程入口函数内调用**，且在 `th.join()` 后立即关闭；而由互斥锁保护、允许不同线程轮流担任 Combiner 提交的 ring（如异步发送合并器）必须传 `single_issuer = false`（仅启用 `COOP_TASKRUN`）。
-2. **`O_NONBLOCK` 唤醒管道严禁用 `IORING_OP_READ`**：部分 Linux 5.x 内核对空非阻塞管道提交 `IORING_OP_READ` 会立即完成返回 `-EAGAIN` 导致死循环自旋；唤醒管道必须统一提交 **`IORING_OP_POLL_ADD(wake_fd, POLLIN)`**，就绪后非阻塞排空再重挂 `POLL_ADD`。
-3. **双阶段 `IORING_OP_SENDMSG_ZC` DMA 钉页生命周期（`UringZcSlabTable`）**：零拷贝发送会产生**两条** CQE——首条带 `IORING_CQE_F_MORE` 仅表示内核入队，此时网卡 DMA 仍在直读用户态物理内存页，**绝不可释放或覆写该缓冲**！必须把 `RefWireSlabHandle` 保存在 `UringZcSlabTable` 槽位中，直至收到第二条带 `IORING_CQE_F_NOTIF` 的通知 CQE 方可释放引用；且内核单次 pin-page 有固定成本，**仅对 `>= 16 KiB` 的大块缓冲或 GSO 超数据报开启 `SENDMSG_ZC`**，小包走普通 `IORING_OP_SENDMSG`。
-4. **微突发阈值门控（Micro-Burst Crossover）**：`io_uring` 批量填 SQE 与 `io_uring_enter` 摊销优势仅在多包/多流并发时胜出。单会话单次写或零星 1~3 个小包直接调 `::writev` / `::sendto` 更快：实测上行在 `ucnt >= 2 && total_sqes >= 4` 时才走 `io_uring` 多会话 `WRITEV + SENDMSG(ACK)` 合批提交；下行非 GSO 包在 `pcnt >= 12`（或存在 `>= 16 KiB` GSO ZC 包）时才走 `io_uring` 批提交。
-5. **macOS 本机对 Linux 分支做 100% 编译校验**：通过 `PosixSimUringBackend` 在全平台单元测试双阶段 `F_MORE`/`F_NOTIF` 引用计数不变式，并在提交前可用预包含系统头 + Linux UAPI 桩头文件在 Clang `-Wall -Wextra -Werror` 下静态编译验证全部 Linux `#ifdef __linux__` 分支。
+1. **`SINGLE_ISSUER | DEFER_TASKRUN` 线程绑定铁律**：Linux 6.0+ 启用 `IORING_SETUP_SINGLE_ISSUER` 时，内核在 `io_uring_setup()` 当下就把 `ctx->submitter_task` 永久绑定为**调用 `setup` 的线程**（`DEFER_TASKRUN` 同样强制要求 `SINGLE_ISSUER`）。若在主线程 `init` 再由工作线程 `io_uring_enter`，内核直接返回 `-EEXIST`！单线程 Reactor 的 `uring_.init(..., /*single_issuer=*/true)` **必须在工作线程入口函数内调用**，且在 `th.join()` 后立即关闭；而由互斥锁保护、允许不同线程轮流担任 Combiner 提交的 ring（如异步发送合并器）必须传 `single_issuer = false`（仅启用 `COOP_TASKRUN`）。
+2. **持久 `IORING_POLL_ADD_MULTI` 读/写拆分 + 满读接力排空（`carry_reads`）**：常规一次性 `IORING_OP_POLL_ADD` 每收一波数据都要在内核销毁并重建 `io_poll`/`io_kiocb` 且反复争抢 `sk_wq` 锁，开销高于持久注册的 `epoll`。必须将读监听与写监听拆为**两条独立请求**：① 读监听（及 `wake_pipe_[0]`）使用持久 **`IORING_POLL_ADD_MULTI`**（仅当 CQE 未置 `IORING_CQE_F_MORE` 时重挂；老内核返回 `-EINVAL` 自动原子降级为一次性 `POLL_ADD`）；② 写监听使用**一次性 `POLLOUT`**，触发排空后自动卸除，彻底避免写背压开关时误拆重建持久读轮询（实测仅拆分读写轮询即令 VLESS XHTTP `stream-one` 1G 上行 Sys CPU 骤降 `2.15%`）。同时，由于 `POLL_ADD_MULTI` 属于边缘唤醒语义，任何有上限读循环（如 64 KiB/128 KiB 读满或 4 轮打满）必须将该 fd 推入 `carry_reads` / `requeue_read` 队列在下一轮继续排空（并在 `on_cqe` 与 `carry_reads` 之间去重），防止残留字节饿死。
+3. **单波次 `cq_head` 原子释放提交与缓冲对等**：消费 CQ 环时禁止每条 CQE 写一次 `__atomic_store_n(cq_head, ..., RELEASE)`，应通过 `for_each_cqe(...)` 一次读完当前 `[head, tail)` 波次后再单次发布 `cq_head`。此外，`io_uring` 批量读路径的每流缓冲大小必须**不小于** `epoll` 直读路径（TCP `64 KiB`、UDP `128 KiB`），避免因单次系统调用读长减半而拉高 `readv`/`writev` 频次。
+4. **`O_NONBLOCK` 唤醒管道严禁用 `IORING_OP_READ`**：部分 Linux 5.x 内核对空非阻塞管道提交 `IORING_OP_READ` 会立即完成返回 `-EAGAIN` 导致死循环自旋；唤醒管道必须统一提交 **`IORING_OP_POLL_ADD(wake_fd, POLLIN)`**（开启 `IORING_POLL_ADD_MULTI`），就绪后非阻塞排空。
+5. **双阶段 `IORING_OP_SENDMSG_ZC` DMA 钉页生命周期（`UringZcSlabTable`）**：零拷贝发送会产生**两条** CQE——首条带 `IORING_CQE_F_MORE` 仅表示内核入队，此时网卡 DMA 仍在直读用户态物理内存页，**绝不可释放或覆写该缓冲**！必须把 `RefWireSlabHandle` 保存在 `UringZcSlabTable` 槽位中，直至收到第二条带 `IORING_CQE_F_NOTIF` 的通知 CQE 方可释放引用；且内核单次 pin-page 有固定成本，**仅对 `>= 16 KiB` 的大块缓冲或 GSO 超数据报开启 `SENDMSG_ZC`**，小包走普通 `IORING_OP_SENDMSG`。
+6. **微突发阈值门控（Micro-Burst Crossover）**：`io_uring` 批量填 SQE 与 `io_uring_enter` 摊销优势仅在多包/多流并发时胜出。单会话或 1~3 条就绪流直接调 `::readv` / `::recv` / `::writev` / `::sendto`（配合载体 `tcp_cork` 合并写）更快：实测 Reactor 下行仅在 **`>= 4` 条同载体就绪流**时才走 `IORING_OP_READV` / `IORING_OP_RECV` 批提交；上行在 `ucnt >= 2 && total_sqes >= 4` 时走 `io_uring` 合批（且避免在热路径栈上默认构造 64 槽 `std::unique_lock` / 回调数组）；下行非 GSO 包在 `pcnt >= 12`（或存在 `>= 16 KiB` GSO ZC 包）时才走 `io_uring` 批提交。
+7. **macOS 本机对 Linux 分支做 100% 编译校验**：通过 `PosixSimUringBackend` 在全平台单元测试双阶段 `F_MORE`/`F_NOTIF` 引用计数与多发 `POLL_ADD_MULTI` 不变式，并在提交前可用预包含系统头 + Linux UAPI 桩头文件在 Clang `-Wall -Wextra -Werror` 下静态编译验证全部 Linux `#ifdef __linux__` 分支。
 
 ### 6.5 进程级内存驻留与套接字基线调优
 
@@ -290,6 +292,7 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 17. **共享线程池 `idle_workers_ == 0` 判定存在漏派发竞态**：当两个任务连续 `submit`（如 XHTTP `StreamUp` 紧接 `Download`）而首个被唤醒的工作线程尚未扣减 `idle_workers_` 时，仅判 `idle_workers_ == 0` 会误以为仍有空闲线程而不扩容，导致第二个任务饿死队列触发互锁。必须以 **`queue_.size() > idle_workers_ && total_workers_ < max_workers_`** 作为扩容条件。
 18. **`shared_ptr` 回调捕获宿主对象引发隐蔽环形引用泄漏**：如 `FullConeUdpLeg::sub` 的 `send_fn_` 直接按值捕获 `shared_ptr<FullConeUdpLeg>` 或 Reactor 会话反向强持有 `MuxSubStream`，会形成永久内存环。回调反向引用宿主一律使用 `std::weak_ptr`，并强制以 macOS `/usr/bin/leaks --atExit` 守门验证 `0 leaks`。
 19. **UDP 多路复用腿（XUDP）每包经过 `condvar` 会吃掉半数 Sys CPU**：500M 1200B UDP 约 `52,000 pps`，若每个数据包都要走 `mutex + ring + cv_.notify_one()` 唤醒专用转发线程再 `sendto`，每秒平白多出 5 万次 `futex` 系统调用。通过 `Outbound::dial_native` 的 `try_adopt_native_udp_fd` 零线程接管，上行由载体线程直发非阻塞 `::send(udp_fd)`、下行由 4 分片 Reactor 统一收包，单此一项将 500M XUDP CPU 从 `48.77%` 压至 `36.02%`（较官方 Xray `80.77%` 降低 **`2.24×~2.45×`**）。
+20. **`io_uring` Reactor 用一次性 `POLL_ADD`、合批读缓冲减半或读写混绑单 `POLL_ADD` 会反不如 `epoll`**：实测发现三类隐蔽劣化：① 一次性 `POLL_ADD` 每包拆建 `io_poll`/`io_kiocb`；② `io_uring` 批量读每流缓冲设为 `32 KiB`/`64 KiB`（仅为 `epoll` `64 KiB`/`128 KiB` 的一半）且绕过 `tcp_cork` 立即 `writev`，直接导致 1G `mieru` TCP 下行 `io_uring` 反而高于 `epoll`；③ 将 `POLLIN | POLLOUT` 合并进同一个 `POLL_ADD_MULTI` 请求，导致每次写背压开关都要 `POLL_REMOVE + POLL_ADD` 销毁重建持久读轮询。统一升级 `SINGLE_ISSUER | DEFER_TASKRUN` + 独立持久 `POLL_ADD_MULTI(POLLIN)` + 独立一次性 `POLLOUT` + `carry_reads` 满读接力排空 + 缓冲对等与 `>= 4` 流门限后，`mieru` TCP 1G 下行 `io_uring` 反超 `epoll`（`14.14%~14.44%` vs `14.64%~14.74%`），`vless` XHTTP `stream-one` 1G 上行 `io_uring` 较 `epoll` 再降 `1.82%` CPU（`21.39%` vs `23.21%`）。
 
 ### 7.3 验证纪律与 `mieru` 优化实测收益标尺
 
@@ -308,6 +311,8 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 | **TCP 上行 1000M** | `1001.4 Mbps` / CPU `38.30%` (`25.2u+13.1s`) / `24.4 MB` | `1001.2 Mbps` / CPU `17.50%` (`8.9u+8.6s`) / `12.8 MB` | `1001.3 Mbps` / **CPU `16.30%`** (`8.2u+8.1s`) / **`12.9 MB`** | **总 CPU 降低 `2.35×`，内存降低 `1.89×`** |
 | **UDP 下行 500M** | `495.9 Mbps` / CPU `84.90%` (`61.2u+23.7s`) / `20.8 MB` | `492.4 Mbps` / CPU `24.00%` (`12.2u+11.8s`) / `13.6 MB` | `493.8 Mbps` / **CPU `22.10%`** (`12.2u+9.9s`) / **`13.7 MB`** | **总 CPU 降低 `3.84×`（用户态 CPU 降低 `5.02×`）** |
 | **UDP 上行 1000M** | 触顶 `692.3 Mbps` / CPU `128.70%` / `112.5 MB` | `882.5 Mbps` / CPU `63.00%` / `13.3 MB` | **`1001.1 Mbps`** / **CPU `56.10%~62.80%`** / **`13.0 MB`** | **唯一跑满 1 Gbps（吞吐 `+44.6%`），单位带宽能效 `3.0×~3.3×`，内存降低 `8.6×`** |
+
+> **后续 `io_uring` 深度修复补充复测（Linux 6.12 同机 1 Gbps A/B）**：针对早期 `v2.3.0` 表中 `mieru` TCP 下行 1000M `io_uring (16.30%)` 略高于 `epoll (15.90%)` 的异常，完成 `SINGLE_ISSUER | DEFER_TASKRUN`、独立持久 `POLL_ADD_MULTI(POLLIN)` + 一次性 `POLLOUT` + `carry_reads` 满读排空、单波次 `cq_head` 提交与 `64 KiB`/`128 KiB` 缓冲对等及 `>= 4` 流门限修复后，同机 1 Gbps A/B 实测 **`io_uring` 全面反超或持平 `epoll`**：`mieru` TCP 下行 1000M **`14.14%~14.44%` vs `14.64%~14.74%`**（RSS `8.2~8.4 MB`）、TCP 上行 1000M **`32.09%~33.98%` vs `33.38%~34.33%`**、UDP 下行 500M **`24.90%` vs `25.96%`**、UDP 上行 1000M **`38.58%~49.96%` vs `39.40%~55.27%`**；`vless` XHTTP `stream-one` 上行 1000M **`21.39%` vs `23.21%`**（Sys CPU 降低 `2.15%`）。
 
 ### 7.4 `vless` 深度优化实测收益标尺（Linux 6.12 对比官方 `Xray 26.12.22`）
 
