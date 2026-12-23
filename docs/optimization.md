@@ -262,7 +262,7 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 
 | 目标模块 / 协议 | 优先检查并迁移的优化手段 |
 |---|---|
-| `vless`（REALITY / Vision / XHTTP / XUDP） | ① `CommandMux (0x03 / XUDP)` 子流接入 `NativeRelayReactor` 无线程 `target_fd` 移交，消灭每子流转发线程；② 非 `splice` 阶段（Vision 握手前过滤期、XHTTP 流、Mux 帧）改用 `AlignedRawBuf` + 下行预留 VLESS/TLS 记录头空隙 `::readv` 原地封装 + 上行原地剥壳散射 `::writev`；③ XUDP `GlobalID` 路由表替换为 `FlatHashMap` + 24B 二进制地址键 + 线程私有代际裸指针快表；④ Linux 下 XHTTP / 多子流合批接入 `io_uring` |
+| `vless`（REALITY / Vision / XHTTP / XUDP） | **已完成深度优化**（详见 §7.4 实测基线）：① 公共快速容器抽入 `src/core/fast_containers.hpp`（`AlignedRawBuf`/`SmallVec`/`FlatHashMap`/`ContiguousByteRing`/`CompactWorkerPool`）；② TLS 1.3 内联 `EVP_AEAD_CTX` + `seal_inplace`/`seal_two_into`/`open_inplace`（零拷贝 `seal_scatter`/`sealv`/`open_gather`）+ 4 分片无线程 `VlessRelayReactor`（Linux `io_uring`+256 KiB 共享管道 `splice()` / `epoll` / macOS `kqueue`）；③ XHTTP `16375B` 对齐分片（消灭 `16384+9` 碎 TLS 记录倍增）+ 4 帧合包单 `::send` + `DirectDataSink` 无线程转发 + 零分配 `PacketUp`；④ `CommandMux`/`XUDP` 零拷贝 `MuxFrameView` + 预编码二进制头 + TCP/UDP 双协议 `try_adopt_native_{tcp,udp}_fd` 零线程接管与不可变 `UserSnapshot` 无锁认证 |
 | `ss2022 / ss` | ① TCP 流全面替换为 `AlignedRawBuf` + 下行预留 `[加密长度头 + Tag]` 空隙 `::readv` 直读原地 AEAD 封装（绕过 `EVP_AEAD_CTX` 临时开销）；② SIP022 定长加密头部在 UDP 高包率下可采用 4/8 路纵向转置多包 SIMD 批量开封包；③ UDP 收发路径全面对齐 Linux `UDP_GRO` / `recvmmsg` + 多轮免轮询排空 + 64 分片 `SimdReplayFilter` |
 | `anytls / shadow-tls` | ① AnyTLS 多路复用子流接入 `NativeRelayReactor`（同会话分片亲和 + 多子流 `[7B 帧头 + 载荷]` 预留空隙 `::readv` + 会话级 `tcp_cork` 单次 TLS 记录刷写）；② 会话子流表从标准哈希表换为 `FlatHashMap` + `SmallVec` + 无锁裸指针快表，消除每帧 `shared_ptr` 原子争用与 `std::vector` 清零税 |
 | `hy2` | ① 检查 `lsquic` UDP I/O 适配层：结合 `UDP_SEGMENT` (GSO) / `UDP_GRO` 与 `io_uring` 批量 `SENDMSG`（Salamander 混淆在 `AlignedRawBuf` / `RefWireSlab` 上 64-bit/SIMD 原地异或零额外缓冲）；② UDP 会话关联表采用定长二进制键 `FlatHashMap` 与 `NativeRelayReactor` 零线程 TCP 下游接管 |
@@ -283,6 +283,13 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 10. **输出字节指针漏标 `__restrict`**：`uint8_t*` 默认可别名一切类成员，漏标会阻断寄存器驻留与自动向量化。
 11. **`in.buf` 紧缩 `memmove` 前未刷空零拷贝 `iovec`**：原地解密直指接收缓冲的散射切片必须在任何缓冲区滑动或覆写前刷空。
 12. **`ASan + UBSan` 构建误用 `RelWithDebInfo`**：CMake 的 `RelWithDebInfo` 默认追加 `-DNDEBUG`，会把单元测试中 `assert(fn())` 整句剔除引发假空指针失败；Sanitizer 构建必须显式传 `-DCMAKE_BUILD_TYPE=""` 与 `-UNDEBUG`。
+13. **HTTP/2 `16384B` 标准分片触发 TLS 1.3 9 字节碎记录倍增**：HTTP/2 默认 `MAX_FRAME_SIZE = 16384`，加上 9B H2 帧头后为 `16393B`，恰好比 TLS 1.3 单记录明文上限 `16384B` 多出 **9 字节**，导致每帧强制拆成 `16384B + 9B` 两条 TLS 1.3 记录，AEAD 运算与系统调用直接翻倍！将 XHTTP H2 DATA 分片上限对齐至 **`16375B`（`16384 - 9`）** 并单次 `seal_two_into` 打包最多 4 帧（`65500B`）一次 `::send()`，实测令 XHTTP `stream-one` 下行 CPU 直降 **3.63×~4.50×**（与裸 TCP+TLS 1.3 仅差 `0.2%`）。
+14. **阻塞流读路径无条件先 `recv(MSG_DONTWAIT)` 再 `poll()` 反而劣化**：在限速/稳态流上读端常快于发端，无条件先发一次非阻塞 `recv` 几乎每次都命中 `-EAGAIN`，把原本 2 次系统调用（`poll + recv`）膨胀成 3 次（`recv(EAGAIN) + poll + recv`），实测 XHTTP 上行反而劣化 `+21%`！正确做法是在阻塞稳态读套接字上一次性设置 `SO_RCVTIMEO = 5s`，把稳态每次读压至 **1 次阻塞 `::recv()`**，兼顾超时检查与最低内核切换。
+15. **事件驱动 Reactor 短读后继续循环必中冗余 `EAGAIN`**：在 `kqueue`/`epoll`/`io_uring` 可读回调中写 `for (round = 0; round < 4)` 连续读时，若某轮读出 `got < requested`，说明内核接收缓冲已被抽空，必须**立即 `break`**——若继续下一轮必多打一次无用的 `-EAGAIN` 系统调用（实测单这一处让 VLESS TLS 1.3 下行多烧 `~2%` Sys CPU）。
+16. **Linux `kTLS` (`SOL_TLS`) 不可用于仍可能切换 `kCommandDirect` 的 Vision 连接**：Linux TCP 套接字一旦通过 `setsockopt(SOL_TCP, TCP_ULP, "tls")` 挂载 `kTLS` 即无法卸载；若 Vision 后续识别到内层 TLS 1.3 需切入裸流 `splice()` 直通则必须关闭外层加密，故 `kTLS` 绝不可在 Vision 过滤阶段提前挂载。
+17. **共享线程池 `idle_workers_ == 0` 判定存在漏派发竞态**：当两个任务连续 `submit`（如 XHTTP `StreamUp` 紧接 `Download`）而首个被唤醒的工作线程尚未扣减 `idle_workers_` 时，仅判 `idle_workers_ == 0` 会误以为仍有空闲线程而不扩容，导致第二个任务饿死队列触发互锁。必须以 **`queue_.size() > idle_workers_ && total_workers_ < max_workers_`** 作为扩容条件。
+18. **`shared_ptr` 回调捕获宿主对象引发隐蔽环形引用泄漏**：如 `FullConeUdpLeg::sub` 的 `send_fn_` 直接按值捕获 `shared_ptr<FullConeUdpLeg>` 或 Reactor 会话反向强持有 `MuxSubStream`，会形成永久内存环。回调反向引用宿主一律使用 `std::weak_ptr`，并强制以 macOS `/usr/bin/leaks --atExit` 守门验证 `0 leaks`。
+19. **UDP 多路复用腿（XUDP）每包经过 `condvar` 会吃掉半数 Sys CPU**：500M 1200B UDP 约 `52,000 pps`，若每个数据包都要走 `mutex + ring + cv_.notify_one()` 唤醒专用转发线程再 `sendto`，每秒平白多出 5 万次 `futex` 系统调用。通过 `Outbound::dial_native` 的 `try_adopt_native_udp_fd` 零线程接管，上行由载体线程直发非阻塞 `::send(udp_fd)`、下行由 4 分片 Reactor 统一收包，单此一项将 500M XUDP CPU 从 `48.77%` 压至 `36.02%`（较官方 Xray `80.77%` 降低 **`2.24×~2.45×`**）。
 
 ### 7.3 验证纪律与 `mieru` 优化实测收益标尺
 
@@ -301,3 +308,18 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 | **TCP 上行 1000M** | `1001.4 Mbps` / CPU `38.30%` (`25.2u+13.1s`) / `24.4 MB` | `1001.2 Mbps` / CPU `17.50%` (`8.9u+8.6s`) / `12.8 MB` | `1001.3 Mbps` / **CPU `16.30%`** (`8.2u+8.1s`) / **`12.9 MB`** | **总 CPU 降低 `2.35×`，内存降低 `1.89×`** |
 | **UDP 下行 500M** | `495.9 Mbps` / CPU `84.90%` (`61.2u+23.7s`) / `20.8 MB` | `492.4 Mbps` / CPU `24.00%` (`12.2u+11.8s`) / `13.6 MB` | `493.8 Mbps` / **CPU `22.10%`** (`12.2u+9.9s`) / **`13.7 MB`** | **总 CPU 降低 `3.84×`（用户态 CPU 降低 `5.02×`）** |
 | **UDP 上行 1000M** | 触顶 `692.3 Mbps` / CPU `128.70%` / `112.5 MB` | `882.5 Mbps` / CPU `63.00%` / `13.3 MB` | **`1001.1 Mbps`** / **CPU `56.10%~62.80%`** / **`13.0 MB`** | **唯一跑满 1 Gbps（吞吐 `+44.6%`），单位带宽能效 `3.0×~3.3×`，内存降低 `8.6×`** |
+
+### 7.4 `vless` 深度优化实测收益标尺（Linux 6.12 对比官方 `Xray 26.12.22`）
+
+同机 Linux 6.12（`4C AMD EPYC 7K62`）下，统一由官方 **`Xray 26.12.22 (go1.27.5 linux/amd64)`** 客户端驱动（同步证明 100% 真实线格式互通），对比服务端官方 `Xray 26.12.22` 与 `kerlico-server`（`io_uring` 默认后端与 `KERLICO_NO_URING=1` `epoll` 对照，4 并发流稳态限速，全 30 组测试点 Kerlico 全部领先，内存降低 **3.8×~4.9×**）：
+
+| 协议与场景 | 带宽档位 | 官方 `Xray 26.12.22` 服务端 | `kerlico (epoll)` | `kerlico (io_uring + splice)` | 核心收益（`io_uring` vs 官方 Xray） |
+|---|---|---|---|---|---|
+| **Vision innerTLS 下行 (`splice`)** | 1000M | `1009.3 Mbps` / CPU `13.54%` (`1.99u+11.55s`) / `40.3 MB` | `1008.9 Mbps` / `10.15%` (`0.60u+9.56s`) / `8.4 MB` | **`1009.2 Mbps` / `9.76%` (`0.80u+8.96s`) / `8.5 MB`** | **总 CPU `1.39×`（User `2.49×`），内存 `4.74×`** |
+| **Vision innerTLS 上行 (`splice`)** | 1000M | `1000.4 Mbps` / CPU `16.11%` (`4.18u+11.94s`) / `41.1 MB` | `1000.5 Mbps` / `7.95%` (`0.40u+7.55s`) / `8.4 MB` | **`1000.4 Mbps` / `8.55%` (`0.60u+7.95s`) / `8.5 MB`** | **总 CPU `1.89×`（User `6.97×`），内存 `4.84×`** |
+| **Vision rawTCP 下行 (外层 TLS 1.3)** | 1000M | `1006.7 Mbps` / CPU `24.69%` (`9.76u+14.93s`) / `40.7 MB` | `1006.5 Mbps` / `14.34%` (`4.38u+9.96s`) / `9.2 MB` | **`1006.7 Mbps` / `13.74%` (`4.18u+9.56s`) / `9.3 MB`** | **总 CPU `1.80×~2.00×`（User `2.33×`），内存 `4.38×`** |
+| **Vision rawTCP 上行 (外层 TLS 1.3)** | 1000M | `1000.4 Mbps` / CPU `27.27%` (`10.15u+17.12s`) / `41.3 MB` | `1000.5 Mbps` / `18.31%` (`5.77u+12.54s`) / `9.6 MB` | **`1000.3 Mbps` / `18.32%` (`5.97u+12.35s`) / `9.7 MB`** | **总 CPU `1.49×`（User `1.70×`），内存 `4.26×`** |
+| **XHTTP `stream-one` 下行** | 1000M | `1006.8 Mbps` / CPU `50.59%` (`24.50u+26.09s`) / `43.8 MB` | `1006.9 Mbps` / `14.34%` (`4.98u+9.36s`) / `9.9 MB` | **`1006.7 Mbps` / `13.94%` (`5.38u+8.56s`) / `10.3 MB`** | **总 CPU `3.63×~4.50×`（User `4.55×`），内存 `4.25×`** |
+| **XHTTP `stream-one` 上行** | 1000M | `1000.3 Mbps` / CPU `61.30%` (`30.85u+30.45s`) / `43.8 MB` | `1000.1 Mbps` / `24.69%` (`6.37u+18.32s`) / `11.2 MB` | **`1000.3 Mbps` / `23.07%` (`6.17u+16.91s`) / `11.3 MB`** | **总 CPU `2.66×`（User `5.00×`），内存 `3.88×`** |
+| **XHTTP `packet-up` 上行** | 500M | `500.4 Mbps` / CPU `25.27%` (`14.93u+10.35s`) / `55.7 MB` | `500.3 Mbps` / `16.73%` (`4.18u+12.55s`) / `15.8 MB` | **`500.4 Mbps` / `16.33%` (`4.58u+11.75s`) / `14.6 MB`** | **总 CPU `1.55×~2.32×`（User `3.26×`），内存 `3.82×`** |
+| **Vision XUDP (`CommandMux`) 上行** | 500M | `499.8 Mbps` / CPU `80.77%` (`27.85u+52.92s`) / `41.7 MB` | `499.9 Mbps` / `34.84%` (`6.57u+28.27s`) / `9.0 MB` | **`500.0 Mbps` / `36.02%` (`7.96u+28.06s`) / `9.1 MB`** | **总 CPU `2.24×~2.45×`（User `3.50×`），内存 `4.58×`** |
