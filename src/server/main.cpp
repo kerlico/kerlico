@@ -22,7 +22,7 @@
 
 namespace {
 
-constexpr const char* kKerlicoVersion = "2.4.0";
+constexpr const char* kKerlicoVersion = "2.5.0";
 std::atomic<bool> g_stop_requested{false};
 
 void on_signal(int) {
