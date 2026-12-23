@@ -607,7 +607,7 @@ public:
             std::lock_guard<std::mutex> lock(mu_);
             if (stopping_) return;
             queue_.push_back(std::move(task));
-            if (idle_workers_ == 0 && total_workers_ < max_workers_) {
+            if (queue_.size() > idle_workers_ && total_workers_ < max_workers_) {
                 ++total_workers_;
                 spawn = true;
             }
