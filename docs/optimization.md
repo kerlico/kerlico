@@ -260,6 +260,14 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 - **抑制 Linux 驻留内存虚胖（`src/server/main.cpp`）**：启动期自动设置 `prctl(PR_SET_THP_DISABLE, 1)`（禁止 `khugepaged` 将稀疏内存块合并为 2 MiB 透明大页导致 RSS 暴涨数倍）、glibc `mallopt(M_ARENA_MAX, 2)` + `mallopt(M_MMAP_THRESHOLD, 64 * 1024)`（`>= 64 KiB` 缓冲释放即归还 OS，不钉死堆顶）及 30s 周期 `malloc_trim(0)`。
 - **TCP 套接字统一调优（`src/core/socket_tune.hpp`）**：统一开启 `TCP_NODELAY`、Keepalive（`45s/15s/4`）、`TCP_CONGESTION=bbr`（有 `tcp_bbr` 模块即生效，无需改宿主机全局 `sysctl`）与 `TCP_NOTSENT_LOWAT=128 KiB` 抗发送队列膨胀。
 
+### 6.6 零依赖 Linux eBPF `SOCKHASH` 内核直通（`src/protocols/vless/sockmap.hpp`）
+
+对于稳态退化为 1:1 裸 TCP 字节互导的连接（如 **VLESS XTLS-Vision `kCommandDirect`**），即使采用 `::splice()`，每个数据块仍需唤醒用户态线程、经过 pipe 并进出两次系统调用。Kerlico 在 `sockmap.hpp` 中内嵌 **19 条原生 `struct bpf_insn` 字节码**，直接经 `syscall(__NR_bpf, ...)` 加载 `BPF_MAP_TYPE_SOCKHASH` + `BPF_PROG_TYPE_SK_SKB`（`BPF_SK_SKB_STREAM_VERDICT`），零 `libbpf` 与运行期编译依赖：
+
+- **`SO_COOKIE` 无冲突单表路由**：以内核全局唯一 64-bit `SO_COOKIE` 为键双向写入 `sockhash[cookie(c)] = t`、`sockhash[cookie(t)] = c`，单次 `bpf_get_socket_cookie(skb)` + `bpf_sk_redirect_hash` 在内核中直接把 `sk_buff` 投递至对端发送队列；配套 `BPF_MAP_TYPE_HASH` 通过 `BPF_STX | BPF_XADD` 原子累加收发字节，1s 定时器同步至 `TrafficCounters` 与空闲超时检测。
+- **四条安全切换铁律**：① 仅在双向均进入 `kCommandDirect`、全部发送队列空闲且 `active_recv_gen == 0`（无在途异步 `IORING_OP_RECV`）时触发；② 挂载前后必须用 **`poll(fd, POLLIN, 0)`**（绝不能用 `ioctl(FIONREAD)`）确认内核 `sk_receive_queue` 无遗留预排队字节；③ 挂载期间将两 fd 切为 `kEvCloseOnly`（仅监听 `POLLRDHUP | POLLHUP | POLLERR`，完全不监听 `POLLIN`），数据面用户态 **0 唤醒、0 系统调用**；④ 收到任一端半关闭或错误事件即原子摘除 `SOCKHASH` 并无损回落 `::splice()` 排空尾字节与完成半关闭。遇无 `CAP_BPF`/`CAP_NET_ADMIN` 权限或 `KERLICO_NO_SOCKMAP=1` 自动静默降级至 `::splice()`。
+- **适用边界说明**：`mieru` 等私有加密/多路复用协议不具备 1:1 明文 TCP 形态，无法使用 `SOCKHASH` 或 `kTLS`；而标准云主机（无网卡物理 `tls-hw-tx-offload`）上的 Linux 软件 `kTLS`（`tls_sw`）实测反而慢于 BoringSSL AVX2 用户态 `12%~43%`（见反模式 #23），因此加密流继续保留 BoringSSL 零拷贝 Proactor 路径。
+
 ---
 
 ## 7. 向其他协议迁移的对照清单、避坑录与实测基线
@@ -301,6 +309,9 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 20. **`io_uring` Reactor 用一次性 `POLL_ADD`、合批读缓冲减半或读写混绑单 `POLL_ADD` 会反不如 `epoll`**：实测发现三类隐蔽劣化：① 一次性 `POLL_ADD` 每包拆建 `io_poll`/`io_kiocb`；② `io_uring` 批量读每流缓冲设为 `32 KiB`/`64 KiB`（仅为 `epoll` `64 KiB`/`128 KiB` 的一半）且绕过 `tcp_cork` 立即 `writev`；③ 将 `POLLIN | POLLOUT` 合并进同一个 `POLL_ADD_MULTI` 请求，导致每次写背压开关都要 `POLL_REMOVE + POLL_ADD` 销毁重建持久读轮询。
 21. **Linux 6.12 非阻塞套接字用 `IORING_OP_SPLICE` 会强制回退 `io-wq` 暴涨 3.4× Sys CPU**：内核 `io_splice()` 不支持 `io_poll`，对 `IO_URING_F_NONBLOCK` 套接字会直接抛入 `iou-wrk` 线程池跨核执行，500M Vision `innerTLS` 下行 Sys CPU 从 `~4.5s` 暴涨至 `15.93s`。直通管道转发必须走 `POLL_ADD_MULTI(FIXED_FILE)` + 直接 `::splice()`。
 22. **定长 `PBUF_RING` 不可用于非 2 次幂定界 TCP 流（如 `16406B` TLS 1.3 上行）且容量超 L2 Cache 会引发缓存抖动**：`16448 mod 16406 = 42` 令 99.75% 上行包失去整记录零拷贝而退化为三重 `memcpy`（多烧 `+2.5%~3.5%` User CPU）；单分片 `PBUF_RING` 超过单核 512 KiB L2 Cache（如 `64 × 16.5 KiB = 1.05 MiB`）会额外引发 `+1.6%` L2 Miss。正确做法是**仅对无界流/自定界 UDP 使用驻留 512 KiB L2 的 `PBUF_RING`（`32 × 16 KiB`）并配合波次合包 `IORING_OP_SENDMSG`**，定界 TCP 上行继续直读 128 KiB `wbuf` 原地解密。
+23. **无物理网卡 `tls-hw-tx-offload` 时，Linux 软件 `kTLS`（`tls_sw`）实测慢于 BoringSSL AVX2 用户态 `12%~43%`**：在 Linux 6.12（`AMD EPYC 7K62`，`generic-gcm-aesni-avx`）1 Gbps 同机压测中，`kTLS TX + splice` 消耗 `18.00%` 代理 CPU（高于 BoringSSL Proactor `io_uring` 的 `12.61%` 达 **43%**），`kTLS RX + splice` 消耗 `20.50%`（高于 BoringSSL 的 `18.32%`），原因是内核 `tls_sw` 需逐 16 KiB 记录分配 `struct tls_rec`、构造 `sg_table` 并执行 `kernel_fpu_begin()/end()` 保存恢复 FPU/YMM 现场。普通云主机严禁盲目开启软件 `kTLS`，仅在确认具备网卡硬件 kTLS 卸载或 `sendfile()` 静态页缓存直发时才具收益。
+24. **Linux `SOCKHASH` 挂载不会唤醒 `sk_receive_queue` 已入队数据，且挂载后严禁热态立即摘除**：`bpf_map_update_elem` 只挂接后续新到达包的 `sk_data_ready`，若队列已有未读字节会令请求-响应/回显流永久死锁；而挂载后内核 `tcp_bpf_ioctl(FIONREAD)` 与 `tcp_bpf_recvmsg(MSG_PEEK)` 仅检查 `psock->ingress_msg`，会误报 `0` / `EAGAIN`；同时若挂载后因热包到达立即 `detach_pair` 并切换 `::splice()`，会与内核 `sk_psock_backlog` 工作线程乱序竞争导致 TLS 1.3 `RECORD_LAYER_FAILURE`。正确做法是挂载**前**严格用 **`poll(fd, POLLIN, 0)`** 确保双端 `sk_receive_queue` 为空，挂载后绝不热态摘除，仅靠 1s 定时器无进展 + `POLLIN` 兜底恢复极罕见微秒级竞态。
+25. **`io_uring` 多发 `IORING_OP_RECV` 暂停重挂严禁重叠或按 `gen` 丢弃已收 TCP 数据，关套接字前须 `::shutdown(SHUT_RDWR)`**：多发 `RECV` 在 `ASYNC_CANCEL` 生效前若已完成读取，字节已从 TCP 接收队列永久消费，绝不可因 `recv_gen` 递增而丢弃；须用 `active_recv_gen` 串行化取消与重挂。且在异步取消 CQE 落地前 `::close(fd)` 不会立即发出 TCP FIN，析构/关闭时须先 `::shutdown(fd, SHUT_RDWR)` 并在 `close_owner_on_shard` 立即 `submit_now()` 刷出取消请求。
 
 ### 7.3 验证纪律与 `mieru` 优化实测收益标尺
 
@@ -336,3 +347,5 @@ C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元�
 | **XHTTP `stream-one` 上行** | 1000M | `1000.3 Mbps` / CPU `61.30%` (`30.85u+30.45s`) / `43.8 MB` | `1000.1 Mbps` / `24.69%` (`6.37u+18.32s`) / `11.2 MB` | **`1000.3 Mbps` / `23.07%` (`6.17u+16.91s`) / `11.3 MB`** | **总 CPU `2.66×`（User `5.00×`），内存 `3.88×`** |
 | **XHTTP `packet-up` 上行** | 500M | `500.4 Mbps` / CPU `25.27%` (`14.93u+10.35s`) / `55.7 MB` | `500.3 Mbps` / `16.73%` (`4.18u+12.55s`) / `15.8 MB` | **`500.4 Mbps` / `16.33%` (`4.58u+11.75s`) / `14.6 MB`** | **总 CPU `1.55×~2.32×`（User `3.26×`），内存 `3.82×`** |
 | **Vision XUDP (`CommandMux`) 上行** | 500M | `499.8 Mbps` / CPU `80.77%` (`27.85u+52.92s`) / `41.7 MB` | `499.9 Mbps` / `34.84%` (`6.57u+28.27s`) / `9.0 MB` | **`500.0 Mbps` / `36.02%` (`7.96u+28.06s`) / `9.1 MB`** | **总 CPU `2.24×~2.45×`（User `3.50×`），内存 `4.58×`** |
+
+> **Linux eBPF `SOCKHASH` 内核直通升级实测（Linux 6.12，官方 Xray 客户端驱动）**：在 Vision `kCommandDirect` 启用零依赖原生 eBPF `SOCKHASH`（`BPF_SK_SKB_STREAM_VERDICT` + `SO_COOKIE` + 原子字节统计）后：① **1000M Vision `innerTLS` 代理进程自身 CPU 从 `8.61%~10.12%`（Xray `14.43%~16.24%`）骤降至 `0.00%~1.83%`**（`RSS 6.8~7.2 MB` 较 Xray 降低 **`5.7×`**，整机 VM CPU 上行从 Xray `72.38%` 降至 **`63.61%~63.92%`**）；② 在更贴近真实公网 MTU 的 **16 流 `1400B` 分包 500M 压测**中，`eBPF SOCKHASH` 不仅将代理进程 CPU 从 `67.66%` 压至 **`0.00%`**，更将**整机 VM 总 CPU 从 `156.99%` 直降至 `121.33%`**（净省 `35.66%` 整机 CPU，内核 `softirq` 亦从 `55.66%` 降至 `48.33%`）。同时实测证伪了无硬件 kTLS 卸载网卡上的软件 `kTLS`（见反模式 #23：`kTLS TX + splice` `18.00%` 慢于 BoringSSL `12.61%` 达 43%）。
