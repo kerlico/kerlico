@@ -647,6 +647,39 @@ public:
         return inner_->read_sniff(buffer, capacity, timeout_ms);
     }
 
+    bool try_adopt_native_tcp_fd(int target_fd, const TrafficCounters& counters,
+                                 int idle_timeout_sec,
+                                 const uint8_t* initial_uplink = nullptr,
+                                 size_t initial_uplink_len = 0) override {
+        if (head_pos_ < head_.size()) {
+            const size_t rem = head_.size() - head_pos_;
+            if (initial_uplink != nullptr && initial_uplink_len > 0) {
+                std::vector<uint8_t> merged;
+                merged.reserve(rem + initial_uplink_len);
+                merged.insert(merged.end(), head_.data() + head_pos_,
+                              head_.data() + head_.size());
+                merged.insert(merged.end(), initial_uplink,
+                              initial_uplink + initial_uplink_len);
+                if (inner_->try_adopt_native_tcp_fd(target_fd, counters, idle_timeout_sec,
+                                                    merged.data(), merged.size())) {
+                    head_.clear();
+                    head_pos_ = 0;
+                    return true;
+                }
+                return false;
+            }
+            if (inner_->try_adopt_native_tcp_fd(target_fd, counters, idle_timeout_sec,
+                                                head_.data() + head_pos_, rem)) {
+                head_.clear();
+                head_pos_ = 0;
+                return true;
+            }
+            return false;
+        }
+        return inner_->try_adopt_native_tcp_fd(target_fd, counters, idle_timeout_sec,
+                                               initial_uplink, initial_uplink_len);
+    }
+
 private:
     std::shared_ptr<InboundStream> inner_;
     std::vector<uint8_t> head_;
@@ -2189,6 +2222,14 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
 
     if (!connect_already_reported) {
         flow.stream->report_connect(true);
+    }
+
+    if (destination.transport == Transport::Tcp &&
+        flow.stream->splice_read_fd() < 0 &&
+        flow.stream->splice_write_fd() < 0) {
+        if (flow.stream->try_adopt_native_tcp_fd(fd, counters, kRelayIdleTimeoutSec)) {
+            return true;
+        }
     }
 
     std::atomic<bool> down_done{false};

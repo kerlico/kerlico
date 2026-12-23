@@ -80,6 +80,23 @@ public:
         (void)timeout_ms;
         return -2;
     }
+    // Optional zero-thread native TCP socket adoption hook: called by
+    // `Outbound::dial_native` AFTER dialing `target_fd` and reporting connect
+    // when `splice_*_fd() < 0`. Returning true transfers ownership of
+    // `target_fd` (closing it on completion/error and crediting `counters`) to
+    // an event-driven kqueue/epoll relay reactor without per-stream threads.
+    virtual bool try_adopt_native_tcp_fd(int target_fd,
+                                         const TrafficCounters& counters,
+                                         int idle_timeout_sec,
+                                         const uint8_t* initial_uplink = nullptr,
+                                         size_t initial_uplink_len = 0) {
+        (void)target_fd;
+        (void)counters;
+        (void)idle_timeout_sec;
+        (void)initial_uplink;
+        (void)initial_uplink_len;
+        return false;
+    }
 };
 
 /// One flow handed from an inbound node to the outbound module.
