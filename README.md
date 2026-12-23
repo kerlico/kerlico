@@ -43,3 +43,7 @@ ctest --test-dir build --output-on-failure
 - `main`：C++20 服务端实现。
 - `archive/rust`：旧 Rust 实现历史归档（冻结，不再维护）。
 - `archive/unsupported-combinations`：裁剪前的更早历史归档。
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`)
