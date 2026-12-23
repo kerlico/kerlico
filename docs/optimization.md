@@ -1,0 +1,303 @@
+# Kerlico 数据面与协议深度优化指南
+
+本文档完整沉淀了 Kerlico 在将 `mieru` 协议从标准实现推进到代际性能飞跃（`v2.2.1` $\to$ `v2.3.0`，实测对比上游官方实现：1 Gbps TCP 总 CPU 降低 **2.35×~2.56×**、用户态 CPU 降低 **3.90×**；UDP 500M CPU 降低 **3.84×**；UDP 1 Gbps 上行唯一跑满线速且单位带宽能效提升 **3.0×~3.3×**、内存降低 **8.6×**）过程中验证过的全部底层算法、字节流架构、C++20 微架构技巧与操作系统内核卸载方法。
+
+> **维护约定**：优化仓库内任何协议（`vless`、`ss2022`、`anytls`、`hy2`、`wg`、`openvpn`、`socks5`）或共享热路径（`outbound`、`ipstack`、`dns`）前，先对照本文档逐项审视；在后续优化迭代中发现新的有效优化思路、微架构技巧或底层反模式时，**必须在同一次改动中同步更新本文档**。
+
+---
+
+## 0. 优化目标函数、边界铁律与三笔成本账
+
+### 0.1 目标函数与两条不可逾越的铁律
+
+1. **核心目标函数**：在相同带宽下将总 CPU 占用（`User + Sys`）压到物理极限；即在相同单核/多核 CPU 预算下榨出最大吞吐（Mbps / Mpps）。内存可以在合理上限内用于换取吞吐（如线程私有预分配池、定长环），但通过**虚拟页按需懒缺页（Demand Paging）+ 峰值滞回收缩**，稳态物理常驻内存（RSS）仍应显著低于上游 GC 语言实现。
+2. **铁律一：100% 线格式字节级互通**。任何外部官方客户端（`mita`、`Xray`、`sing-box`、`Hysteria 2`、`shadowsocks-rust`、`WireGuard`、`OpenVPN`）与远端第三方落地节点必须零感知直连。所有优化只改变**服务端内部代数求值路径、内存驻留拓扑、并发调度模型与内核 I/O 接口**，绝不改动 1 bit 线协议语义（含 TCP 半关闭 `EOF` 下行排空与双向空闲回收语义）。
+3. **铁律二：模块边界不破防**。协议入站只做认证与帧解封装并交出 `Handoff`，**拨号唯一归属 `src/outbound`**（即便采用事件驱动无线程接管 `target_fd`，也必须由 `Outbound::dial_native` 完成 FakeDNS 还原、嗅探、节点分流规则求值、私网防泄漏拦截、流量统计绑定与非阻塞 `connect` 后再移交描述符）；落地凭据绝不进入日志、API 与错误消息。
+
+### 0.2 数据面每一字节的“三笔成本账”
+
+任何代理协议的数据面开销本质上都由三部分相加，必须先通过满载采样（macOS `/usr/bin/sample`、Linux `perf record/report`）结合 `/usr/bin/time -v` 拆清 `User%` 与 `Sys%` 主导项再动刀：
+
+```mermaid
+flowchart LR
+    K_IN["内核收包<br/>Sys: syscall / so_lock / copyout"] --> U_PROC["用户态协议与密码加工<br/>User: AEAD / Hash / 容器 / 引用计数"]
+    U_PROC --> U_COPY["用户态倒手搬运 (目标: 归零)<br/>User: memmove / vector 清零 / 环形缓冲中转"]
+    U_COPY --> K_OUT["内核发包<br/>Sys: syscall / GSO / io_uring / ZC DMA"]
+```
+
+- **第一笔：用户态算力税（User Processing）**——AEAD 加解密、KDF/Hash、混淆位运算、会话查表、容器分配、原子引用计数增减、缓冲区隐式 `memset(0)`。
+- **第二笔：用户态搬运税（User Relocation）**——字节在 `recv` 缓冲、解密临时块、`pipe_` 环形缓冲、转发线程 `io_buf`、加密拼包缓冲之间的反复 `memcpy`/`memmove` 及由此造成的 L1D/L2 Cache 污染。**终极目标是把这一项彻底归零。**
+- **第三笔：内核过关与同步税（Sys Syscall & Contention）**——每包一次 `sendto`/`recvfrom`/`read`/`write` 系统调用陷入、多线程争抢同一套接字内核 `so_lock`、每流双线程 `condvar`/`futex` 跨核唤醒、高频 `epoll_ctl` 红黑树增删。
+
+---
+
+## 1. 密码学代数消元、融合汇编直调与多包纵向转置 SIMD
+
+代码参考：`src/protocols/mieru/mieru.hpp`、`src/protocols/mieru/mieru.cpp`。
+
+### 1.1 代数子密钥提公因式（Subkey Factoring & Invariant Caching）
+
+许多现代协议使用长 Nonce AEAD 或基于每包盐派生子密钥。以 `XChaCha20-Poly1305(K, N[0..24))` 为例，其代数定义等价于两步：
+
+$$K_{\text{sub}} = \operatorname{HChaCha20}(K,\, N[0..16)), \qquad C = \operatorname{ChaCha20-Poly1305}(K_{\text{sub}},\, 0^{32} \parallel N[16..24))$$
+
+由此可直接推导出两项零妥协消元：
+
+- **流式 $2^{64}$ 子密钥不变量（`StreamAead`）**：TCP 流每帧 Nonce 按大端递增 `+1`。除非低 64 位 `N[16..24)` 发生全 `0xFF -> 0x00` 进位（每 $2^{64}$ 帧才发生一次），否则前 16 字节 `N[0..16)` 在整条流生命周期内**恒定不变**！在 `StreamAead` 中缓存当前 $K_{\text{sub}}$ 与小端 `uint64_t nonce_lo_`，每帧仅用一条 `bswap64` 递增低 64 位（仅在 `nonce_lo_ == 0` 进位时重算一次 `HChaCha20`），直接**消除 99.999% 的 `HChaCha20` 调用开销**。
+- **同包多段子密钥共享（`PacketSubkeyAead`）**：当同一 UDP 数据报内的加密帧头（32B metadata）与加密载荷共享同一 24B Nonce（或共享前 16B 前缀）时，每包仅派生一次 $K_{\text{sub}}$ 供两段复用，**立省 50% 子密钥派生开销**。
+
+### 1.2 绕过通用 `EVP_AEAD_CTX` 直调 BoringSSL 融合汇编
+
+- **痛点**：BoringSSL 的通用 `EVP_AEAD_CTX` 高达 **584 字节**；每次临时包上下文 `init` + `cleanup` 都要经历函数指针表间接跳转、`CRYPTO_IOVEC` 通用分支检查，且析构时强制调用不可被编译器优化掉的 `OPENSSL_cleanse`（`volatile` 循环清零 584B 栈内存）。在小包高频路径上，包装层开销甚至超过加密本身。
+- **解法**：直接调用 BoringSSL 内部已由 CPU 特性分派好的融合汇编入口 `chacha20_poly1305_seal` / `chacha20_poly1305_open`（栈上仅构造 48B / 64B 紧凑参数 `union chacha20_poly1305_{seal,open}_data`）。包级 AEAD 上下文缩小至 **45 字节平凡可析构（trivially destructible）栈结构体**，单这一项在微基准下令单核小包吞吐跃升 **+76%**（`1.81 -> 3.19 Mpps`）。
+- **分离 Tag 原地解密（`open_gather`）**：当线格式在密文与 Tag 之间或前后插有随机 Padding 时，直接使用支持分离 `ciphertext_ptr` 与 `tag_ptr` 的入口原地解密，无需先把离散片段 `memcpy` 拼成连续缓冲。
+
+### 1.3 定长短帧头的 4/8 路纵向转置多包 SIMD（Multi-Buffer Vertical Transposition）
+
+- **核心洞察**：BoringSSL 的单包 AVX2/NEON 汇编采用**横向向量化**——在**同一个包**内部并行计算 4~8 个 64B ChaCha20 块（256~512B）。这对 1400B 大载荷极快，但面对代理协议中普遍存在的 **16B~32B 定长加密帧头**（如 `mieru` 32B metadata、`ss2022`/AEAD 加密长度头、控制包/独立 ACK），单包不足 1 个 64B 块，导致单包 SIMD **75%~87.5% 的向量通道完全空转**！
+- **纵向转置（AoS $\to$ SoA in Registers）**：将 4 个包（ARM64 NEON `uint32x4_t` / x86 SSE2 `__m128i`）或 8 个包（x86 AVX2 `__m256i`）的对应状态字 `state[0..15]` 纵向装入 16 个 SIMD 寄存器（寄存器 `v[i]` 同时持有 8 个不同包的第 `i` 个 32-bit 状态字）：
+  1. **零对角线 Shuffle**：单包横向 ChaCha20 每轮后必须做跨通道对角移位（`pshufd` / `EXT`），而纵向布局下所有 16 个状态字各自在独立寄存器中，列轮与对角线轮**纯靠寄存器编号重映射完成，跨通道 Shuffle 指令数为 0**！16-bit / 8-bit 循环旋转直接化为单条硬件字节重排（`REV32`/`TBL` 或 `_mm256_shuffle_epi8`），12-bit / 7-bit 化为移位插入（NEON `USHR + SLI`）。
+  2. **双半块 + 展开 128-bit 基数 $2^{44}$ `Poly1305`**：实现 `hchacha20_subkey_batch4/8` 与 `chacha20_poly1305_{seal,open}_meta32_batch4/8`，一次批量产出 `counter=0` 的 Poly1305 一次性密钥与 `counter=1` 的 32B 密钥流，配合完全展开 3 块、利用 `__uint128_t` 硬件 `MUL + UMULH` 的 $2^{44}$ 基数 `Poly1305` MAC。
+  3. **跨端口同密钥指针聚簇（`WindowKeyEntry*` Clustering）**：多端口客户端虽发往不同本地端口、拥有不同会话，但底层共享同一个用户时间窗主密钥。在收包批处理入口按 `const WindowKeyEntry*` 指针相等性跨端口聚簇后再送入 8 路 AVX2 引擎，确保端口交错到达时 8 通道依然 100% 满载。
+  4. **1..3 尾包掩码补齐（Tail-Masked 100% SIMD）**：批次余数 `1..3` 个包**绝不回退标量 C++**（实测标量尾包在非整批流量下会吃掉 `6.0%` CPU），而是用第 0 个合法包补齐 4 槽跑一次 4 路 SIMD，仅将前 `rem` 个槽位结果写回。
+  5. **出口控制包延迟攒批封包**：收包循环期间触发的纯帧头响应（如独立 ACK）先推入 `reactor_tx_meta_` 待发数组，在批次末尾统一走 8/4 路纵向 SIMD 批量加密后集中发出。
+
+### 1.4 哈希中间态预计算与寄存器级 KDF
+
+- **前缀中间态驻留（`UserHintHasher`）**：当协议需要对 `StaticKeyPrefix || DynamicNonce` 高频求 SHA-256 时，若固定前缀跨过一个或多个完整 64B 分组，构造期预先算好前 `N*64` 字节的 SHA-256 中间态 `midstate_[8]`，并预填好尾部 64B 分组模板（静态余数 + 动态槽空位 + `0x80` 终止字节 + 大端总位长）。每包仅向模板写入 16B 动态 Nonce，直接调用一次硬件分派的 `SHA256_TransformBlocks(state, block, 1)`（自动命中 ARMv8 `SHA2` 或 x86 `SHA-NI` 指令）；批量接口 `apply_batch` 更将尾块模板拷贝外提到包循环之外。
+- **预置密钥寄存器级 PBKDF2（`PreKeyedPbkdf2`）**：对固定密码预先算好 HMAC 的 `ipad_state[8]` 与 `opad_state[8]`，将 64 轮 PBKDF2-HMAC-SHA256 彻底化简为 130 次纯寄存器/栈驻留的单块 `SHA256_TransformBlocks`，零堆分配、零 `EVP_MD_CTX`。
+
+### 1.5 代数循环群轨道分解与并行前缀位置换 SIMD
+
+- **轨道周期折叠**：对含旋转掩码的位交织算法，利用恒等式 $\operatorname{rot}_{64}(H \parallel H, s) = \operatorname{rot}_{32}(H, s \bmod 32) \parallel \operatorname{rot}_{32}(H, s \bmod 32)$ 将轨道周期严格限制在 32 以内，启动期预计算全部轨道掩码。
+- **5 级并行前缀“羊群与山羊” SIMD + CPUID 精确门控 BMI2**：将 $O(\text{bits})$ 逐比特分支循环改写为 *Hacker's Delight* §7-4 的 5 步无分支并行前缀压缩/展开算法，用 NEON / SSE2 双 64-bit 车道并发求值（吞吐提升 **15.2×**）。在 x86_64 上通过运行时 CPUID 动态启用单指令硬件 `_pdep_u64` / `_pext_u64`，但**必须显式排除 AMD Family `<= 0x17`（Zen 1 / Zen 2 及更早架构）**——这些处理器上 `PDEP`/`PEXT` 由 18~300 周期的微码模拟实现，开启后反而不如 SSE2 并行前缀！
+
+### 1.6 线程私有 16 KiB SIMD ChaCha20 CSPRNG 池
+
+每包抽取随机 Padding 字节与随机 Nonce 时，避免逐包调用 `RAND_bytes`（含 DRBG 状态更新开销）。使用 `thread_local` 16 KiB 随机池：池空时调用一次 `CRYPTO_chacha_20`（AVX2/NEON）批量刷出 16 KiB 密钥流，每消耗 256 KiB 自动从 `RAND_bytes` 重新注入 32B 真随机种子，随机字节生成开销下降 **>95%**。
+
+---
+
+## 2. 字节级“零挪窝”（零用户态拷贝）内存管线
+
+代码参考：`src/protocols/mieru/inbound.cpp`、`src/outbound/outbound.cpp`。
+
+**核心设计准则**：载荷字节自内核 `readv`/`recv` 落入用户态起，至通过 `writev`/`sendmsg` 进入对端内核套接字止，**在用户态内存中的物理地址绝不移动一次（零 `memcpy`/`memmove`），全部加解密均在 `in == out` 同一地址原地完成**。
+
+### 2.1 TCP 下行：预留帧头空隙 `::readv` 直读 + 原地加密
+
+传统写法先 `read(target_fd, io_buf)`，再为每段拼帧头把明文 `memcpy` 到 `tx_buf` 加密后 `send`，平白多出整包用户态搬运。零挪窝管线（`recv_and_seal_tcp_downlink_direct` + `StreamAead::seal_frame_inplace`）：
+
+1. **预抽随机空隙**：在载体连接的 `tcp_tx_buf_` 中预先为最多 4 个 16 KiB 分片抽好随机前后缀 Padding 长度，精确预留每段前部的 `[nonce24?] + meta32 + tag16 + prefix_pad` 字节空隙；
+2. **散射直读到位**：构造 `struct iovec iov[4]` 直接指向上述 4 段空隙之后的**最终密文落点**，执行单次 `::readv(target_fd, iov, 4)`（或 `io_uring` `IORING_OP_READV`），由内核 `copyout` 一步把明文写到最终位置；
+3. **热缓存原地封包**：对填满的前若干段与最后一个短读段，就地回填帧头并执行 `in == out` 原地 AEAD 加密（此时数据刚离开内核写进 L1D Cache，缓存命中率接近 100%），紧贴最后一个分片的**实际读出末尾**写入 `tag16 + suffix_pad`（短读不留任何未初始化空洞），随后单次 `::send` 直发客户端。
+
+### 2.2 TCP 上行：接收缓冲原地解密 + `iovec` 散射 `::writev` + `MSG_DONTWAIT` 跨界尾追加
+
+1. **原地解密切片收集**：在 256 KiB `BufferedTcpInput` (`in.buf`) 上原地解密收到的每一帧，不把明文拷入中间 `pipe_` 环形缓冲，而是将位于 `in.buf` 内部的明文切片 `{plain_ptr, plain_len}` 推入栈内联 `struct iovec tcp_direct_iov_[32]`（物理相邻切片自动合并延长 `iov_len`）；
+2. **`MSG_DONTWAIT` 免滑动尾追加**：当 `in.buf` 解析至末尾遇到半包残帧且尾部剩余容量 `cap - tail >= 16 KiB` 时，**先不调用 `memmove` 把残帧滑回缓冲区头部**，而是立刻发起一次非阻塞 `::recv(..., MSG_DONTWAIT)` 将内核套接字里紧随其后的字节追加进 `[tail .. cap)`，继续解包并并入同一批 `tcp_direct_iov_`；
+3. **直散射出站与惰性回退**：一次性调用 `::writev(target_fd, tcp_direct_iov_, cnt)` 从 `in.buf` 直接散射写入目标 `target_fd`！仅当 `target_fd` 内核发送缓冲满返回 `EAGAIN` / 部分写时，才**惰性分配** `pipe_` 暂存未写完的尾数并注册可写事件异步排空（通畅链路上 `pipe_` 终生不分配，占用 0 字节）。
+4. **生命周期硬约束**：在执行任何 `in.buf` 残帧向头部的 `memmove` 紧缩、或发起可能覆写已消费前缀的新一轮 `recv` 之前，**必须先强制刷空全部挂起的 `tcp_direct_iov_`**，严防悬垂指针。该管线在实测采样中将原本占 `6.4%` 的 `_platform_memmove` 直接压至 **`0` 采样**。
+
+### 2.3 阻塞流消费者的 Parked-Reader 零缓冲直写绕过
+
+当下游不是原生 `target_fd` 而是同步调用 `read_app(user_buf, cap)` 的阻塞消费者（例如经由远端代理协议链式转发的 Landing 流）时，若 `pipe_` 为空，读线程在 `rx_mu_` 下登记 `parked_dst_ = user_buf` 后睡眠；生产者线程收到并解密出按序数据后，直接在锁内写入 `parked_dst_` 并唤醒读线程，彻底省去 `生产者 -> pipe_ -> 消费者` 的双倍拷贝。
+
+### 2.4 侵入式引用计数线帧池（`RefWireSlabPool`）与“罕见丢包反向解密恢复”
+
+- **多消费者零拷贝共享**：针对需要驻留重传窗的协议（如 `mieru` UDP ARQ），构建 64B 对齐的 2 KiB `RefWireSlab` 池（含 `std::atomic<uint32_t> refs`、每线程 64 槽无锁快表 + 全局弹栈池）。下行封包直接将完整线格式密文写入 `RefWireSlab`，随后 `flights_` 重传窗、96B 异步发送槽位（从原先内嵌 16 KiB 缓冲的 `16.4 KiB/槽` 缩小 **170×** 至 `96 B/槽`，整条队列常驻 L2 Cache）、Linux GSO 聚合器与 `IORING_OP_SENDMSG_ZC` 内核 DMA 钉页表**共享同一个 `RefWireSlabHandle` 引用计数**，零二次拷贝。
+- **绝不为 `< 0.1%` 的丢包率预拷明文备份**：若担心重传或 MTU 变化需要重新以新序号/新包头重封装，传统做法会在 `tx_mu_` 锁内为每个包额外 `memcpy` 一份明文副本——这相当于为 0.1% 的概率让 99.9% 的正常包付出双倍内存与拷贝税！更优解是**只存这一份已加密的 `RefWireSlab`**；仅当真正发生丢包重传或 TLP 探测时，才用会话密钥将该 `RefWireSlab` 原地反向解密还原出明文再重封包。
+
+### 2.5 纯流剥壳后的内核 `splice()` 管道直通
+
+对于已完成握手剥壳、后续数据面无需用户态逐帧改写的 TCP 协议（如 `socks5` TCP CONNECT，或 `vless` Vision 进入 `kCommandDirect` 裸 TLS 直通态），通过 `InboundStream` 暴露底层 `fd`，在 Linux `src/outbound/outbound.cpp` 中直接走 256 KiB 管道 `splice()`，让字节全程留在内核页缓存内零用户态往返。
+
+### 2.6 内层代理帧的定长二进制键与预编码模板
+
+消除内层 UDP 多路复用（如 `0x03`、`socks5` UDP、`XUDP`）中每包 `inet_ntop` 格式化 `"ip:port"` `std::string` 查表和 `std::vector` 头部插入：统一采用 24B 定长二进制 `UdpTargetKey`（含预混合哈希）作为平面哈希表键，并在关联建立时一次性预编码好二进制目标地址头模板（如 `cached_udp_hdr[22]`），后续每包直接双段 `iovec` 发送或固定偏移写入。
+
+---
+
+## 3. C++20 容器去抽象化与编译器微架构级榨取
+
+代码参考：`src/protocols/mieru/containers.hpp`、`src/protocols/mieru/inbound.cpp`、`src/protocols/mieru/mieru.cpp`。
+
+### 3.1 废除字节缓冲 `std::vector<uint8_t>` 的强制清零税（`AlignedRawBuf`）
+
+C++ 标准规定 `std::vector<uint8_t>(N)` 与 `.resize(N)` 必须将新增元素值初始化为 `0`（触发整段 `memset(0)`），哪怕紧接着下一行就是 `recv()` 或 AEAD 加密全覆盖写入；同时默认分配器仅保证 8/16B 对齐。所有热路径字节缓冲统一使用 `AlignedRawBuf`（底层 `::operator new[](cap, std::align_val_t{64})`）：
+
+- **零初始化税**：分配与扩容不写任何内存字节；
+- **64B 缓存行与 AVX2 自然对齐**；
+- **虚拟内存懒缺页友好**：预留 256 KiB 连续地址空间只要未实际触碰高地址页，操作系统不分配物理页帧，空闲连接 RSS 零浪费。
+
+### 3.2 栈内联免默认构造数组（`SmallVec<T, InlineN>`）与热路径大栈数组禁零铁律
+
+- 热路径局部动态集合（待重传包列表、批次脏会话列表、cork 链路列表、微聚合切片）一律使用基于未初始化字节存储 `alignas(T) unsigned char storage_[InlineN * sizeof(T)]` 的 `SmallVec<T, InlineN>`：稳态零堆分配、未用槽位零默认构造，`clear()` 对平凡类型仅是 `size_ = 0` 单条寄存器写。
+- **严禁在每包/每批次函数内对大栈数组写 `= {}`**：Linux 6.12 实机压测证实，对 64 槽 `msghdr[64]` + `sockaddr_storage[64]` + `iovec[64]`（约 `15.4 KiB`）随手加 `= {}` 零初始化，在 100M~500M 中小批次下会凭空烧掉 **4%~7% CPU**！热路径大栈数组必须声明为未初始化，**只按实际活跃元素数 `[0 .. active_cnt)` 精确赋值**；同理，将 `std::string`、`UserHintHasher` 等重对象严格下沉到 `[[unlikely]]` 新握手慢分支内部按需构造。
+
+### 3.3 线程私有代际缓存裸指针化（消灭稳态 `std::shared_ptr` 原子引用计数）
+
+每包查表若拷贝一次 `std::shared_ptr<Session>`，就会在会话控制块上产生一对 `lock xadd` / `ldaddal` 原子读改写，多核或高频单核下开销显著。通过由容器变更代际号 `epoch` 校验的线程私有缓存（`ReactorRxCache`），只要 `epoch` 未变，底层会话表必持有强引用存活：热路径查表、解包、聚簇全程传递裸指针 `Session*` / `const WindowKeyEntry*`，仅在将会话首次标记进当前批次脏集合（每批次至多 1 次）或跨线程投递异步工作项时才获取一次 `shared_ptr`。
+
+### 3.4 数据面禁用树与链表哈希：平面开放寻址、位图环与 SIMD 过滤器
+
+数据面每包路径**严禁使用 `std::map`、`std::set`、`std::unordered_map`、`std::list`**（每次增删伴随堆分配与指针追逐 Cache Miss），统一替换为以下高局部性结构：
+
+| 场景 | 淘汰的标准库结构 | 高性能替代结构（`containers.hpp`） | 关键微架构特性 |
+|---|---|---|---|
+| 键值查找 / 路由映射 | `std::unordered_map` | `FlatHashMap` + 两级 `PeerContext` | 2 的幂开放寻址线性探测（高墓碑率原地自紧缩）；同源端口单会话命中 `PeerContext::hot_session` 单指针快路 |
+| 线程热会话快表 | 直接映射单槽数组 | `64 × 2` 路组相联 `ReactorRxCache` | 2 路组相联 + MRU 交换，彻底化解多端口（8~16 端口）客户端哈希桶生日碰撞抖动 |
+| 序号重传窗 / 乱序重组窗 | `std::map<uint32_t, Pkt>` | `FlightRing` / `ReorderRing` (`SeqRing`) | 2 的幂回绕掩码 $O(1)$ 寻址 + `uint64_t` 占用位图，用单条 `__builtin_ctzll(~word)` 指令 $O(1)$ 扫出连续按序区间；64 $\to$ 4096 槽按需生长 |
+| 流式异步回退缓冲 | `std::deque<uint8_t>` | `ContiguousByteRing` | 单/双连续跨度支持零拷贝 `writev`；空闲且历史连计 8 次未超阈值才从 `>64 KiB` 缩回 `16 KiB`（滞回防 `munmap`/缺页抖动） |
+| 细粒度 RTO/TLP 定时器 | `std::priority_queue` + 惰性删除 | 4 叉内联索引堆 `MicroTimerHeap` | 会话内维护 `heap_idx`，$O(\log_4 N)$ 原地更新/取消定时器，零堆节点分配 |
+| 滑动窗口防重放 | 全局锁 `std::unordered_set` / 双缓冲清空 | 64 分片 16 路 `SimdReplayFilter` | 每分片占独立 64B 缓存行防伪共享；每桶恰好 64B 含 16 个 1B 指纹 Tag，单条 SSE2/NEON 指令并行比对 16 路，满桶淘汰最旧项无清空盲区 |
+
+### 3.5 编译器代码生成（Codegen）细节榨取
+
+1. **`uint8_t* __restrict` 解除严格别名枷锁**：C++ 标准 `[basic.lval]` 允许 `unsigned char*` / `uint8_t*` 合法别名任意对象（包括当前类的成员变量）！若输出缓冲指针不标 `__restrict`，每向缓冲区写一字节，编译器都必须假设类成员可能被篡改而被迫从内存重读字段并放弃循环向量化。所有核心编解码、帧头读写与密码封装指针形参均应加 `__restrict`。
+2. **静态函数指针跳板替代 `std::function`**：热路径回调一律使用 `void (*fn)(void* ctx, ...) noexcept` + `void* ctx`，消除 `std::function` 的间接虚调用与闭包溢出堆分配。
+3. **单遍寄存器字节序编解码与无除法抽样**：协议字段统一用定长 `memcpy` + `__builtin_bswap16/32/64`（编译为单条 `REV` / `BSWAP` 寄存器指令）；随机数取模避开 20~40 周期的整数除法 `%`，优先用 2 的幂区间位与 `& (2^k - 1)`。
+4. **时钟系统调用批次下沉**：将 `steady_now_ns()`（`clock_gettime(CLOCK_MONOTONIC)`）提升到每轮 I/O 排空批次入口仅调用 1 次，全批次 64 包共享时间戳；分钟级鉴权墙钟存入 50ms 刷新的 `thread_local` 粗缓存。
+5. **跨编译器 `target("avx2")` 多版本化规范**：在标有 `__attribute__((target("avx2")))` 的函数内，**严禁将调用 `__m256i` intrinsic 的子过程写成 C++ Lambda**——GCC 14 与 Clang 19 均不会将外层函数的 `target("avx2")` 属性继承给 Lambda 生成的 `operator()`，导致内联报错。必须提取为顶层 `static inline __attribute__((target("avx2"), always_inline))` 独立函数。
+
+---
+
+## 4. 事件驱动无线程转发与硬件亲和并发架构
+
+代码参考：`src/protocols/mieru/inbound.cpp`、`src/outbound/outbound.cpp`。
+
+### 4.1 事件驱动无线程原生 TCP 转发（`NativeRelayReactor`）
+
+- **痛点**：传统阻塞流接口为每条代理子流创建 2 个转发线程（上下行各一）配合 `poll()` 与 `condition_variable`。仅仅 8 条并发流就会产生 16+ 个高频抢占线程与每秒数万次跨核 `futex` 唤醒，在采样中吞噬近半总 CPU。
+- **架构兼容的零线程接管**：`Outbound::dial_native` 照常执行全部出站职责（FakeDNS 还原、嗅探、分流规则、私网校验、统计绑定、非阻塞 `connect`）；建连成功后调用虚接口 `InboundStream::try_adopt_native_tcp_fd(target_fd, stats)`。支持的协议将 `target_fd` 注册进进程内惰性启动的 4 分片 `NativeRelayReactor`（macOS `kqueue` / Linux `io_uring` + `epoll`），`dial_native` 随即直接返回——**0 个每流转发线程、0 次条件变量唤醒**，实测多流满载总 CPU 直接下降 **29%~56%**。
+
+### 4.2 载体连接分片亲和与多流 `tcp_cork`
+
+同一条多路复用载体连接（如 `MieruLink`）派生出的所有子流，按载体指针哈希固定分配到**同一个** `NativeRelayShard` 事件循环线程：
+
+- 同一载体的所有下行子流天然在单线程内串行封包写出，`send_mutex_` 几乎零跨核争用；
+- 单个 Reactor Tick 内有多条子流同时可读时，自动在载体上开启 `tcp_cork`：各子流原地加密帧连续排入同一块 `tcp_tx_buf_`，Tick 收尾时**合并为单次 `::send`** 刷入内核。
+
+### 4.3 `alignas(64)` 全双工收发锁物理隔离与全局指针序无死锁加锁
+
+- 会话接收锁 `rx_mu_` 与发送锁 `tx_mu_` 必须各自 `alignas(64)` 独占独立缓存行，根除双向同时跑满时的 **MESI 缓存行伪共享乒乓**。
+- 跨方向高频只读字段（如捎带 ACK 读取的 `atomic_next_recv_`、发送检查读取的 `atomic_adv_win_`）放在独立缓存行用 `acquire/release` 原子量无锁同步；**绝对禁止嵌套同时持有 `rx_mu_` 与 `tx_mu_`**。
+- 当批量异步提交（如 `io_uring` 多会话 `IORING_OP_WRITEV`）必须同时锁住一批会话的 `rx_mu_` 直至 `io_uring_enter` 返回时，先对 `Session*` 列表按 **`std::less<Session*>` 全局内存地址严格排序并去重**后顺序加锁，从根源上保证无死锁。
+
+### 4.4 L2 热缓存 TCP Flat-Combining 与 96B 槽异步 UDP Flat-Combining
+
+多线程同时对同一套接字调 `send`/`sendto` 会在内核态激烈争抢 `so_lock`（macOS 8 线程并发 1 Gbps UDP 时 `Sys CPU` 曾高达 `177%`）。采用 **Flat-Combining（扁平合并）**：
+
+- `try_lock` 未抢到发送权的线程**绝不阻塞等锁后再自己调系统调用**，而是把轻量发送请求（TCP 借用调用方栈缓冲 + 复用 `thread_local` 条件变量；UDP 投递 96B `RefWireSlabHandle` 槽位后立即返回不阻塞）挂入合并队列；
+- 当前唯一持有发送权的 **Combiner 线程**循环排空队列，在单线程 L2 热缓存下统一打包成 `writev` / `UDP_SEGMENT` GSO / `sendmmsg` / `io_uring` 批量下发内核（实测 UDP 1G `Sys CPU` 从 `177%` 降至 `45%`，吞吐提升 **3.29×**）。
+
+### 4.5 无锁三窗用户快照与 1024 槽源 IP 亲和预测
+
+- 用户目录采用不可变快照（`UserDirectory`）原子指针替换，预派生 `(W-120s, W, W+120s)` 三时间窗全部密钥，支持 gRPC `Users/Add`、`Users/Remove` 热增删而数据面**零读写锁**。
+- 多用户节点配合 1024 槽无锁 64-bit `(ip_tag32 << 32) | user_idx32` 原子亲和预测表：新会话/新端口首包按客户端源 IP 优先试探上次成功认证的用户槽位，将多并发连接客户端的握手复杂度从 $O(U)$ 降为 **$O(1)$ 单次命中**。
+
+### 4.6 1 MiB 紧凑栈工作池与确定性析构顺序
+
+淘汰每连接 `std::thread(...).detach()`，统一使用 1 MiB 栈 `CompactThread` 与有界可复用 `SessionWorkerPool`。组件关停严格执行四步序：**① 置 `stopping` 关监听并唤醒所有阻塞点 $\to$ ② `join()` 全部工作线程 $\to$ ③ 线程退出后立即关闭其专属 `io_uring` 描述符（冲刷在途内核引用）$\to$ ④ 最后销毁 ZC 钉页表、`RefWireSlabPool` 与会话对象**。
+
+---
+
+## 5. 100% 线兼容下的传输控制论升级
+
+代码参考：`src/protocols/mieru/bbr.hpp`、`src/protocols/mieru/inbound.cpp`。
+
+对于在 UDP 或不可靠载体上自建可靠传输的协议（如 `mieru` UDP、`hy2` QUIC、用户态协议栈 `libkerlico-ipstack`），线格式仅约定序号、确认号与窗口字段，**发送端拥塞控制、丢包探测与接收端 ACK 调度完全是服务端单侧可透明升级的纯算法空间**：
+
+1. **64-bit 纯定点 BBRv3 + 非阻塞读取预算源站自然反压**：
+   - 全程 64-bit 定点整数运算（零浮点状态切换），3 槽 Kathleen Nichols `WindowedMaxFilter` $O(1)$ 追踪带宽峰值与 `min_rtt`，内置 `extra_acked`（补偿无线/GRO 突发聚合 ACK 造成的窗口欠发）与单轮丢包 `> 2%` 时的 `inflight_hi` 浅缓冲区保护。
+   - **非阻塞预算反压（`query_downlink_budget_bytes`）**：下行转发前先向会话查询当前 `min(peer_wnd, bbr_cwnd) - inflight` 与 Pacing 令牌预算，**只从 `target_fd` 读取预算允许的字节数**。超出预算的数据直接留在内核 `target_fd` 的 `SO_RCVBUF` 中，由内核 TCP 协议栈自动向远端源站发出标准 TCP 窗口反压——**零线程 `futex` 睡眠、零用户态缓冲膨胀**。
+2. **RFC 8985 RACK-TLP（尾丢包单包探测）**：针对突发流末尾最后 1~2 包丢失无后续包触发 DupACK 的经典痛点，挂载单次探测定时器 $\operatorname{PTO} = \operatorname{clamp}(\max(1.5\,\text{SRTT},\ \text{SRTT} + 2\,\text{RTTVAR} + 2\text{ms}),\ 15\text{ms},\ 200\text{ms})$，超时立即重发最高在途尾包一次且不惩罚 BBR 拥塞窗口，将弱网尾丢包 P99 恢复延迟从 `200~350ms` RTO 压至 `~1.5 RTT (30~60ms)`。
+3. **RFC 9000 自适应 ACK 抽稀 + 反向数据捎带取消 + Reactor 私有无锁延迟 ACK**：慢启动期（前 64 包）每 2 包回一次 ACK 助推快速扩窗，稳态切换为每 **16 个连续按序包**或 `1.5ms` 才回一次独立 ACK（遇乱序间隙立即回 ACK），砍掉 **75%+** 反向控制包；反向发出任何数据包时自动捎带最新 `unack_sequence` 并取消待发独立 ACK；`1.5ms` 延迟队列完全保存在 Reactor 线程栈私有 `SmallVec` 中（零互斥锁、零定时堆抖动），且主循环通过 `next_timer_top_ns_` 原子快照跳过 99% 未到期批次的 `sessions_mutex_` 加锁。
+
+---
+
+## 6. OS 内核卸载、微聚合与零外部依赖 Linux `io_uring` 双后端
+
+代码参考：`src/protocols/mieru/uring.hpp`、`src/protocols/mieru/inbound.cpp`、`src/core/socket_tune.hpp`、`src/server/main.cpp`。
+
+### 6.1 定和随机切分 Padding 解锁 Linux `UDP_SEGMENT` (GSO) 与 `UDP_GRO`
+
+- **问题**：抗审查协议常要求每包附加随机前/后缀 Padding；若各包随机后总字节长度不等，Linux 内核 `UDP_SEGMENT`（要求同批前 $N-1$ 个分片线长严格等于 `gso_size`）直接无法使用。
+- **定和随机切分（Constant-Sum Random Split）**：对同批连续满载分片，取 $\text{prefix\_len} \sim \mathcal{U}[1, 8]$，并令 $\text{suffix\_len} = C - \text{prefix\_len}$（如 $C = 12$）。每个包内部密文起始偏移依然保持均匀随机，但整包线长恒定为同一 `gso_size`！
+- **收益**：直接解锁 **61 KiB / 44 包单次 `sendmsg(UDP_SEGMENT)` 超数据报发送卸载**，1 Gbps UDP 下行系统调用从 **97,000 次/秒骤降至 ~2,200 次/秒**，将分段推迟至内核 GSO / 网卡硬件 TSO 层（遇不支持内核返回 `EINVAL`/`ENOPROTOOPT` 自动原子降级回 `sendmmsg`）；接收端对称开启 `UDP_GRO`，单次系统调用收上 64 KiB 超数据报后按 `gro_stride` 零拷贝切片直喂 8 路 AVX2 解密引擎。
+
+### 6.2 自适应流式微聚合（`1.0 ms / 64 KiB`）且交互首包 `0 μs` 零延迟
+
+通过测量相邻接收批次间隔（`<= 600 μs` 判定为活跃高速流）自适应切换：DNS / SSH / 网页首包等交互稀疏包**当场直刷，附加延迟严格为 `0 μs`**；仅在持续高速流下开启上限 `1.0 ms` 或 `64 KiB` 的 `::writev` 微聚合（配合 `kqueue` 微秒定时器或 Linux `ppoll` `timespec` 精确唤醒，避开传统 `poll()` 1ms 整数粒度浪费）。
+
+### 6.3 连续多轮免轮询排空与 `SO_REUSEPORT` 跨平台铁律
+
+- 单次 `recvmmsg(..., 64)` 读满全部 64 槽时，直接在用户态紧接循环最多 `4~8` 轮非阻塞排空，省去高压突发期无意义的 `epoll_wait`/`kevent` 往返；Reactor 线程自身更新定时器绝不写 `wake_pipe_` 自唤醒。
+- **`SO_REUSEPORT` 平台铁律**：多 UDP 套接字 `SO_REUSEPORT` 并行分片**仅可在 `#ifdef __linux__` 下开启**（Linux 内核按四元组哈希分流）；macOS / BSD 的 `SO_REUSEPORT` 不做 UDP 四元组负载均衡，会把流量全部导向最后绑定的单个套接字！
+
+### 6.4 零第三方依赖 Linux `io_uring` 原生 UAPI 双后端（`uring.hpp`）
+
+不引入任何外部 `liburing` 库依赖，直接对接 Linux 稳定内核头文件 `<linux/io_uring.h>` 与 3 个系统调用构建双后端引擎，动态探测协商 `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN`（彻底消除跨核 IPI 异步中断注入），遇老内核 `< 5.19`、容器 `seccomp` 拦截（`ENOSYS`/`EPERM`）、`RLIMIT_MEMLOCK` 受限（自动尝试 `256 -> 64` 深度降级）或 `KERLICO_NO_URING=1` 时 **100% 无缝回退 `epoll` + `recvmmsg`/`sendmmsg`**。
+
+任何协议接入 `io_uring` 时必须遵守以下经 Linux 6.12 实机检验的**五条硬准则**：
+
+1. **`SINGLE_ISSUER` 线程绑定铁律**：Linux 6.0+ 启用 `IORING_SETUP_SINGLE_ISSUER` 时，内核在 `io_uring_setup()` 当下就把 `ctx->submitter_task` 永久绑定为**调用 `setup` 的线程**。若在主线程 `init` 再由工作线程 `io_uring_enter`，内核直接返回 `-EEXIST`！单线程 Reactor 的 `uring_.init(..., /*single_issuer=*/true)` **必须在工作线程入口函数内调用**，且在 `th.join()` 后立即关闭；而由互斥锁保护、允许不同线程轮流担任 Combiner 提交的 ring（如异步发送合并器）必须传 `single_issuer = false`（仅启用 `COOP_TASKRUN`）。
+2. **`O_NONBLOCK` 唤醒管道严禁用 `IORING_OP_READ`**：部分 Linux 5.x 内核对空非阻塞管道提交 `IORING_OP_READ` 会立即完成返回 `-EAGAIN` 导致死循环自旋；唤醒管道必须统一提交 **`IORING_OP_POLL_ADD(wake_fd, POLLIN)`**，就绪后非阻塞排空再重挂 `POLL_ADD`。
+3. **双阶段 `IORING_OP_SENDMSG_ZC` DMA 钉页生命周期（`UringZcSlabTable`）**：零拷贝发送会产生**两条** CQE——首条带 `IORING_CQE_F_MORE` 仅表示内核入队，此时网卡 DMA 仍在直读用户态物理内存页，**绝不可释放或覆写该缓冲**！必须把 `RefWireSlabHandle` 保存在 `UringZcSlabTable` 槽位中，直至收到第二条带 `IORING_CQE_F_NOTIF` 的通知 CQE 方可释放引用；且内核单次 pin-page 有固定成本，**仅对 `>= 16 KiB` 的大块缓冲或 GSO 超数据报开启 `SENDMSG_ZC`**，小包走普通 `IORING_OP_SENDMSG`。
+4. **微突发阈值门控（Micro-Burst Crossover）**：`io_uring` 批量填 SQE 与 `io_uring_enter` 摊销优势仅在多包/多流并发时胜出。单会话单次写或零星 1~3 个小包直接调 `::writev` / `::sendto` 更快：实测上行在 `ucnt >= 2 && total_sqes >= 4` 时才走 `io_uring` 多会话 `WRITEV + SENDMSG(ACK)` 合批提交；下行非 GSO 包在 `pcnt >= 12`（或存在 `>= 16 KiB` GSO ZC 包）时才走 `io_uring` 批提交。
+5. **macOS 本机对 Linux 分支做 100% 编译校验**：通过 `PosixSimUringBackend` 在全平台单元测试双阶段 `F_MORE`/`F_NOTIF` 引用计数不变式，并在提交前可用预包含系统头 + Linux UAPI 桩头文件在 Clang `-Wall -Wextra -Werror` 下静态编译验证全部 Linux `#ifdef __linux__` 分支。
+
+### 6.5 进程级内存驻留与套接字基线调优
+
+- **抑制 Linux 驻留内存虚胖（`src/server/main.cpp`）**：启动期自动设置 `prctl(PR_SET_THP_DISABLE, 1)`（禁止 `khugepaged` 将稀疏内存块合并为 2 MiB 透明大页导致 RSS 暴涨数倍）、glibc `mallopt(M_ARENA_MAX, 2)` + `mallopt(M_MMAP_THRESHOLD, 64 * 1024)`（`>= 64 KiB` 缓冲释放即归还 OS，不钉死堆顶）及 30s 周期 `malloc_trim(0)`。
+- **TCP 套接字统一调优（`src/core/socket_tune.hpp`）**：统一开启 `TCP_NODELAY`、Keepalive（`45s/15s/4`）、`TCP_CONGESTION=bbr`（有 `tcp_bbr` 模块即生效，无需改宿主机全局 `sysctl`）与 `TCP_NOTSENT_LOWAT=128 KiB` 抗发送队列膨胀。
+
+---
+
+## 7. 向其他协议迁移的对照清单、避坑录与实测基线
+
+### 7.1 仓库各协议可迁移优化落点速查表
+
+优化其他协议时，先识别其属于**分层组合型协议**（优化共享载体层或 Mux 层即可惠及整族组合）还是**垂直一体型协议**（全栈定制内存管线与批处理），按表索骥：
+
+| 目标模块 / 协议 | 优先检查并迁移的优化手段 |
+|---|---|
+| `vless`（REALITY / Vision / XHTTP / XUDP） | ① `CommandMux (0x03 / XUDP)` 子流接入 `NativeRelayReactor` 无线程 `target_fd` 移交，消灭每子流转发线程；② 非 `splice` 阶段（Vision 握手前过滤期、XHTTP 流、Mux 帧）改用 `AlignedRawBuf` + 下行预留 VLESS/TLS 记录头空隙 `::readv` 原地封装 + 上行原地剥壳散射 `::writev`；③ XUDP `GlobalID` 路由表替换为 `FlatHashMap` + 24B 二进制地址键 + 线程私有代际裸指针快表；④ Linux 下 XHTTP / 多子流合批接入 `io_uring` |
+| `ss2022 / ss` | ① TCP 流全面替换为 `AlignedRawBuf` + 下行预留 `[加密长度头 + Tag]` 空隙 `::readv` 直读原地 AEAD 封装（绕过 `EVP_AEAD_CTX` 临时开销）；② SIP022 定长加密头部在 UDP 高包率下可采用 4/8 路纵向转置多包 SIMD 批量开封包；③ UDP 收发路径全面对齐 Linux `UDP_GRO` / `recvmmsg` + 多轮免轮询排空 + 64 分片 `SimdReplayFilter` |
+| `anytls / shadow-tls` | ① AnyTLS 多路复用子流接入 `NativeRelayReactor`（同会话分片亲和 + 多子流 `[7B 帧头 + 载荷]` 预留空隙 `::readv` + 会话级 `tcp_cork` 单次 TLS 记录刷写）；② 会话子流表从标准哈希表换为 `FlatHashMap` + `SmallVec` + 无锁裸指针快表，消除每帧 `shared_ptr` 原子争用与 `std::vector` 清零税 |
+| `hy2` | ① 检查 `lsquic` UDP I/O 适配层：结合 `UDP_SEGMENT` (GSO) / `UDP_GRO` 与 `io_uring` 批量 `SENDMSG`（Salamander 混淆在 `AlignedRawBuf` / `RefWireSlab` 上 64-bit/SIMD 原地异或零额外缓冲）；② UDP 会话关联表采用定长二进制键 `FlatHashMap` 与 `NativeRelayReactor` 零线程 TCP 下游接管 |
+| `wg / openvpn` + `libkerlico-ipstack` | ① 数据包缓冲池全面换用 `RefWireSlabPool` / `AlignedRawBuf`（预留外层 WG/OpenVPN 头尾空隙，IP 包从 `ipstack` 产出即位于最终密文偏移，原地直调融合汇编 AEAD）；② WG `counter` 防重放窗与 Peer 查找采用无锁代际裸指针快表 + Linux `UDP_GRO` / `io_uring` 批收发；③ `libkerlico-ipstack` TCP 发送端引入 64-bit 定点 BBRv3 / RACK-TLP 与 4 叉 `MicroTimerHeap` |
+| `socks5` / `outbound` / `dns` | ① 非 Linux（macOS）或非 `splice` 转发路径复用 `NativeRelayReactor` / `AlignedRawBuf` 散射直通；② `socks5` UDP ASSOCIATE 接入 `recvmmsg`/`sendmmsg` 与 24B 二进制目标键；③ `dns` 缓存与并发上游查询保持定长栈缓冲与 `FlatHashMap` 零热路径堆分配 |
+
+### 7.2 实战反模式与踩坑录（Anti-Patterns）
+
+1. **热路径 `std::vector<uint8_t>(N)` 与大栈数组 `= {}`**：隐式 `memset(0)` 在百兆到千兆流量下轻松烧掉 `4%~10%` CPU，必须用 `AlignedRawBuf` 与按活跃槽位初始化的未初始化栈数组。
+2. **误把单包 SIMD 当作短帧头最优解**：16B~32B 定长加密帧头在单包横向 SIMD 下浪费 75%+ 通道，高 PPS 瓶颈下必须做 4/8 路**跨包纵向转置 SIMD**（配合跨端口同密钥聚簇与 `1..3` 尾包掩码补齐）。
+3. **x86 无差别开启 BMI2 `_pdep_u64`/`_pext_u64`**：必须在 CPUID 分派中剔除 AMD Family `<= 0x17`（Zen 1/Zen 2 微码慢指令）。
+4. **`__attribute__((target("avx2")))` 内嵌 AVX2 Lambda**：GCC 与 Clang 均不向 Lambda `operator()` 传播 `target` 属性，必须提为顶层 `always_inline` + `target("avx2")` 函数。
+5. **`IORING_SETUP_SINGLE_ISSUER` 跨线程初始化**：必须在真正调用 `io_uring_enter` 的那个工作线程内执行 `io_uring_setup`，否则 Linux 6.0+ 直接报 `-EEXIST`；多线程互斥共享的 ring 绝不可开 `SINGLE_ISSUER`。
+6. **`O_NONBLOCK` 管道挂 `IORING_OP_READ`**：在 Linux 5.x 上可能立即返回 `-EAGAIN` 死循环，必须改用 `IORING_OP_POLL_ADD(POLLIN)`。
+7. **`IORING_OP_SENDMSG_ZC` 首条 CQE 提前释放内存**：收到 `F_MORE` 时网卡 DMA 仍在读页，必须钉住 `RefWireSlabHandle` 直到收到 `F_NOTIF`；且仅对 `>= 16 KiB` 大块开启 ZC。
+8. **小突发（1~3 包）强走 `io_uring` 批构造**：单包/双包微突发直接调 `::writev`/`::sendto` 更快，必须设微突发合批门限。
+9. **macOS / BSD 对 UDP 开启 `SO_REUSEPORT`**：非 Linux 内核不会按四元组均衡分流 UDP，会令所有包坍缩到单 socket。
+10. **输出字节指针漏标 `__restrict`**：`uint8_t*` 默认可别名一切类成员，漏标会阻断寄存器驻留与自动向量化。
+11. **`in.buf` 紧缩 `memmove` 前未刷空零拷贝 `iovec`**：原地解密直指接收缓冲的散射切片必须在任何缓冲区滑动或覆写前刷空。
+12. **`ASan + UBSan` 构建误用 `RelWithDebInfo`**：CMake 的 `RelWithDebInfo` 默认追加 `-DNDEBUG`，会把单元测试中 `assert(fn())` 整句剔除引发假空指针失败；Sanitizer 构建必须显式传 `-DCMAKE_BUILD_TYPE=""` 与 `-UNDEBUG`。
+
+### 7.3 验证纪律与 `mieru` 优化实测收益标尺
+
+每次深度优化提交前必须通过四道验证门槛：
+
+1. **全量协议回归**：`ctest --test-dir build --output-on-failure` 全部通过（覆盖短读、半关闭 `EOF`、重放拦截、时间窗切换、乱序/丢包恢复与跨实现互通测试向量）。
+2. **内存与描述符零泄漏**：macOS `/usr/bin/leaks --atExit` `0 leaks` + 高并发建连/断连压测前后活动 fd 数严格归零。
+3. **未定义行为与并发边界**：独立临时目录构建 `-fsanitize=address,undefined -fno-omit-frame-pointer -UNDEBUG` 跑通全套单测与边界畸形帧/并发析构压测（本机压测统一加 `nice -n 15` 与限速，构建目录避开 Spotlight 索引路径）。
+4. **同机受控 A/B 压测**：固定 `100M / 200M / 500M / 1000M × TCP/UDP 上下行` 阶梯（每档 10s），同时采集吞吐、`User CPU%`、`Sys CPU%` 与 `MaxRSS`。
+
+作为后续其他协议优化的参考标尺，上述方法体系在 Linux 6.12 实机（`4C AMD EPYC 7K62` AVX2，对比上游官方 `mita v3.41.0`，每档 10.0s 双向 8 流）取得的终态收益如下：
+
+| 场景 | 上游官方 `mita v3.41.0` | `kerlico v2.3.0 (epoll)` | `kerlico v2.3.0 (io_uring)` | 核心代际收益 |
+|---|---|---|---|---|
+| **TCP 下行 1000M** | `1000.9 Mbps` / CPU `40.70%` (`27.3u+13.4s`) / `18.5 MB` | `1001.1 Mbps` / **CPU `15.90%`** (`7.0u+8.9s`) / `12.6 MB` | `1001.2 Mbps` / **CPU `16.30%`** (`7.0u+9.3s`) / `12.9 MB` | **总 CPU 降低 `2.56×`（用户态 CPU 降低 `3.90×`）** |
+| **TCP 上行 1000M** | `1001.4 Mbps` / CPU `38.30%` (`25.2u+13.1s`) / `24.4 MB` | `1001.2 Mbps` / CPU `17.50%` (`8.9u+8.6s`) / `12.8 MB` | `1001.3 Mbps` / **CPU `16.30%`** (`8.2u+8.1s`) / **`12.9 MB`** | **总 CPU 降低 `2.35×`，内存降低 `1.89×`** |
+| **UDP 下行 500M** | `495.9 Mbps` / CPU `84.90%` (`61.2u+23.7s`) / `20.8 MB` | `492.4 Mbps` / CPU `24.00%` (`12.2u+11.8s`) / `13.6 MB` | `493.8 Mbps` / **CPU `22.10%`** (`12.2u+9.9s`) / **`13.7 MB`** | **总 CPU 降低 `3.84×`（用户态 CPU 降低 `5.02×`）** |
+| **UDP 上行 1000M** | 触顶 `692.3 Mbps` / CPU `128.70%` / `112.5 MB` | `882.5 Mbps` / CPU `63.00%` / `13.3 MB` | **`1001.1 Mbps`** / **CPU `56.10%~62.80%`** / **`13.0 MB`** | **唯一跑满 1 Gbps（吞吐 `+44.6%`），单位带宽能效 `3.0×~3.3×`，内存降低 `8.6×`** |

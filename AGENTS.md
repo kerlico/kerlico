@@ -6,7 +6,7 @@ C++20 重写。总体设计、协议范围与架构图在 `docs/project.md`，�
 
 ## 先读拥有这块的文档
 
-改任何模块前读 `docs/project.md` 对应章节。语言是 C++20，构建系统是 CMake。
+改任何模块前读 `docs/project.md` 对应章节；做协议或数据面性能优化前先读 `docs/optimization.md`。语言是 C++20，构建系统是 CMake。
 
 ## 改动的规则
 
@@ -15,7 +15,7 @@ C++20 重写。总体设计、协议范围与架构图在 `docs/project.md`，�
 - 多落地：命名端点 + 有序 policy，只做 failover，不做负载均衡；节点级 `landingAccess` 权限在启动时校验，拒绝时不静默回退。
 - 落地凭据不进日志、API 与错误消息。
 - TLS/加密用 `third_party/boringssl`（本机 cmake 独立构建）。
-- 设计变了就同一次改动更新 `docs/project.md`，不另写架构说明。
+- 设计变了就同一次改动更新 `docs/project.md`，不另写架构说明；优化协议或数据面热路径时参考 `docs/optimization.md`，发现新的有效优化思路、底层技巧或反模式时同一次改动更新 `docs/optimization.md`。
 
 ## 验证
 
