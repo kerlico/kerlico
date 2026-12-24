@@ -45,7 +45,10 @@ json parse_object(const std::string& text) {
 }  // namespace
 
 Server::Server(const ModuleRegistry& modules) : modules_(modules) {}
-Server::~Server() = default;
+Server::~Server() {
+    // Drain API callbacks while the node handlers and their mutex still exist.
+    api_server_.reset();
+}
 
 void Server::register_user_ops(
     const std::string& node_tag,

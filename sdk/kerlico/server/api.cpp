@@ -313,9 +313,8 @@ bool GrpcApiServer::start(const std::string& address, uint16_t port) {
         ::setsockopt(listen_fd_, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
     }
     if (::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
-        ::listen(listen_fd_, 64) < 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+        ::listen(listen_fd_, 64) < 0 || !prepare_listener(listen_fd_) || !stop_pipe_.open()) {
+        stop();
         return false;
     }
     sockaddr_storage bound{};
@@ -326,38 +325,69 @@ bool GrpcApiServer::start(const std::string& address, uint16_t port) {
                                 : reinterpret_cast<sockaddr_in6*>(&bound)->sin6_port);
     }
     stopping_.store(false);
-    accept_thread_ = std::thread(&GrpcApiServer::accept_loop, this);
+    try {
+        accept_thread_ = std::thread(&GrpcApiServer::accept_loop, this);
+    } catch (...) {
+        stop();
+        return false;
+    }
     return true;
 }
 
 void GrpcApiServer::stop() {
     stopping_.store(true);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
+    stop_pipe_.signal();
     if (accept_thread_.joinable()) accept_thread_.join();
+    {
+        // Serialize shutdown with normal worker close to avoid fd reuse.
+        std::lock_guard lock(clients_mutex_);
+        for (auto& client : clients_) {
+            if (client.fd >= 0) ::shutdown(client.fd, SHUT_RDWR);
+        }
+    }
+    for (auto& client : clients_) {
+        client.worker.join();
+        if (client.fd >= 0) ::close(client.fd);
+    }
+    clients_.clear();
+    if (listen_fd_ >= 0) ::close(listen_fd_);
+    listen_fd_ = -1;
+    stop_pipe_.reset();
 }
 
 void GrpcApiServer::accept_loop() {
-    while (!stopping_.load()) {
-        pollfd pfd{listen_fd_, POLLIN, 0};
-        if (::poll(&pfd, 1, 200) <= 0) continue;
-        int client = ::accept(listen_fd_, nullptr, nullptr);
-        if (client < 0) {
-            if (stopping_.load()) break;
-            continue;
+    for (;;) {
+        int fd = accept_client(listen_fd_, stop_pipe_);
+        if (fd < 0) break;
+        set_socket_opts(fd);
+        std::lock_guard lock(clients_mutex_);
+        // Only completed workers have released their fd and the lock.
+        clients_.remove_if([](Client& client) {
+            if (client.fd >= 0) return false;
+            client.worker.join();
+            return true;
+        });
+        try {
+            auto& client = clients_.emplace_back();
+            client.fd = fd;
+            client.worker = std::thread([this, &client, fd] {
+                serve_connection(fd);
+                std::lock_guard lock(clients_mutex_);
+                if (!stopping_.load()) {
+                    ::close(fd);
+                    client.fd = -1;
+                }
+            });
+        } catch (...) {
+            if (!clients_.empty() && !clients_.back().worker.joinable()) clients_.pop_back();
+            ::close(fd);
         }
-        set_socket_opts(client);
-        std::thread(&GrpcApiServer::serve_connection, this, client).detach();
     }
 }
 
 void GrpcApiServer::serve_connection(int fd) {
     uint8_t preface[24];
     if (!read_exact(fd, preface, 24) || std::memcmp(preface, kH2Preface, 24) != 0) {
-        ::close(fd);
         return;
     }
 
@@ -366,7 +396,6 @@ void GrpcApiServer::serve_connection(int fd) {
                                      static_cast<uint8_t>(kMaxStreams)};
     auto settings_frame = build_h2_frame(4, 0, 0, srv_settings, sizeof(srv_settings));
     if (!write_all(fd, settings_frame.data(), settings_frame.size())) {
-        ::close(fd);
         return;
     }
 
@@ -375,7 +404,6 @@ void GrpcApiServer::serve_connection(int fd) {
     lshpack_enc enc;
     if (lshpack_enc_init(&enc) != 0) {
         lshpack_dec_cleanup(&dec);
-        ::close(fd);
         return;
     }
     // Disable dynamic encoder table so responses never depend on peer table state.
@@ -643,7 +671,6 @@ void GrpcApiServer::serve_connection(int fd) {
 
     lshpack_enc_cleanup(&enc);
     lshpack_dec_cleanup(&dec);
-    ::close(fd);
 }
 
 }  // namespace kerlico

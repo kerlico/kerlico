@@ -5,5 +5,5 @@ Work that spans more than one change or more than one repository gets a plan her
 | Plan | Status |
 |---|---|
 | [2026-12-24 protocol repository split](2026-12-24-protocol-repository-split.md) | done |
-| [2026-12-24 sanitizer findings and Linux I/O verification](2026-12-24-sanitizers-and-linux-io.md) | proposed |
-| [2026-12-25 listener shutdown and data paths in six protocols](2026-12-25-protocol-io.md) | in progress |
+| [2026-12-24 sanitizer findings and Linux I/O verification](2026-12-24-sanitizers-and-linux-io.md) | in progress |
+| [2026-12-25 listener shutdown and data paths in six protocols](2026-12-25-protocol-io.md) | done |

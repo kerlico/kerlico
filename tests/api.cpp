@@ -15,6 +15,35 @@ using namespace kerlico;
 
 namespace {
 
+void test_api_shutdown() {
+    Stats stats;
+    GrpcApiServer api(stats, {}, {});
+    assert(api.start("127.0.0.1", 0));
+    const auto port = api.bound_port();
+    assert(port != 0);
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    // Receive SETTINGS so the worker is known to own this idle connection.
+    const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    assert(::send(fd, preface, 24, 0) == 24);
+    timeval timeout{5, 0};
+    assert(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    uint8_t settings[15];
+    assert(::recv(fd, settings, sizeof(settings), MSG_WAITALL) == sizeof(settings));
+    assert(settings[3] == 4);
+    api.stop();
+    assert(::recv(fd, settings, 1, 0) == 0);
+    ::close(fd);
+    assert(api.start("127.0.0.1", port));
+    assert(api.bound_port() == port);
+}
+
 uint16_t free_port() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};
@@ -269,6 +298,7 @@ private:
 }  // namespace
 
 int main() {
+    test_api_shutdown();
     uint16_t echo_port = start_echo();
     uint16_t socks_port = free_port();
     uint16_t api_port = free_port();
