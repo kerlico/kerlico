@@ -8,11 +8,14 @@
 /// Cannot modify landings, rules, DNS, or nodes, and never exposes credentials.
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/outbound/outbound.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <list>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -46,7 +49,14 @@ private:
     int listen_fd_{-1};
     uint16_t bound_port_{0};
     std::atomic<bool> stopping_{false};
+    StopPipe stop_pipe_;
     std::thread accept_thread_;
+    struct Client {
+        int fd;
+        std::thread worker;
+    };
+    std::mutex clients_mutex_;
+    std::list<Client> clients_;
 };
 
 }  // namespace kerlico
