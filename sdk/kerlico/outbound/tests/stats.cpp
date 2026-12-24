@@ -127,7 +127,8 @@ int main() {
           "hosts": {
             "v4cidr.test": "198.51.100.77",
             "v6cidr.test": "2001:db8:abcd::9",
-            "lanbox.test": "192.168.10.20"
+            "lanbox.test": "192.168.10.20",
+            "nomatch.test": "203.0.113.99"
           }
         })", dns_err);
         assert(dns_cfg.has_value());
@@ -167,7 +168,7 @@ int main() {
         check_route("v4cidr.test", "ep-cidr4");
         check_route("v6cidr.test", "ep-cidr6");
         check_route("lanbox.test", "ep-priv");
-        check_route("unmatched.invalid.test", "ep-default");
+        check_route("nomatch.test", "ep-default");
         // HTTP Host sniffing when destination is an IP literal:
         check_route("203.0.113.1", "ep-full",
                     "GET / HTTP/1.1\r\nHost: exact.example.com:8080\r\n\r\n");
