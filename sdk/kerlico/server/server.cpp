@@ -42,6 +42,22 @@ json parse_object(const std::string& text) {
     return j.is_object() ? j : json::object();
 }
 
+const ProtocolModule* find_inbound(const ModuleRegistry& modules, const std::string& alias,
+                                   std::string& error) {
+    const auto* module = modules.find(alias);
+    if (module && module->make_inbound) return module;
+    error = "protocol not compiled: " + alias;
+    return nullptr;
+}
+
+const ProtocolModule* find_landing(const ModuleRegistry& modules, const std::string& alias,
+                                   std::string& error) {
+    const auto* module = modules.find(alias);
+    if (module && module->make_landing) return module;
+    error = "landing protocol not compiled: " + alias;
+    return nullptr;
+}
+
 }  // namespace
 
 Server::Server(const ModuleRegistry& modules) : modules_(modules) {}
@@ -89,11 +105,8 @@ void Server::install_landings(const ServerConfig& config, std::string& error) {
 
     for (const auto& endpoint : config.landing_endpoints) {
         json s = parse_object(endpoint.settings_json);
-        const ProtocolModule* module = modules_.find(endpoint.protocol);
-        if (module == nullptr || !module->make_landing) {
-            error = "landing protocol not compiled: " + endpoint.protocol;
-            return;
-        }
+        const auto* module = find_landing(modules_, endpoint.protocol, error);
+        if (!module) return;
         LandingSpec spec;
         spec.name = endpoint.name;
         spec.protocol = endpoint.protocol;
@@ -159,11 +172,8 @@ bool Server::start(const ServerConfig& config, std::string& error) {
 
     // 3. Start inbound nodes.
     for (const auto& node : config.nodes) {
-        const ProtocolModule* module = modules_.find(node.protocol);
-        if (module == nullptr || !module->make_inbound) {
-            error = "protocol not compiled: " + node.protocol;
-            return false;
-        }
+        const auto* module = find_inbound(modules_, node.protocol, error);
+        if (!module) return false;
         InboundSpec spec;
         spec.tag = node.tag;
         spec.protocol = node.protocol;
@@ -204,13 +214,31 @@ bool Server::start(const ServerConfig& config, std::string& error) {
     return true;
 }
 
-bool Server::run(const std::string& config_text, std::string& error) {
+std::optional<ServerConfig> Server::check_config(const std::string& text,
+                                                  const ModuleRegistry& modules,
+                                                  std::string& error) {
     error.clear();
-    auto config = ServerConfig::parse(config_text, error);
-    if (!config.has_value()) return false;
+    std::optional<ServerConfig> config;
+    try {
+        config = ServerConfig::parse(text, error);
+    } catch (const json::exception&) {
+        // Parser diagnostics can include the contents of a landing setting.
+        error = "invalid configuration value";
+        return std::nullopt;
+    }
+    if (!config) return std::nullopt;
+    for (const auto& endpoint : config->landing_endpoints) {
+        if (!find_landing(modules, endpoint.protocol, error)) return std::nullopt;
+    }
+    for (const auto& node : config->nodes) {
+        if (!find_inbound(modules, node.protocol, error)) return std::nullopt;
+    }
+    return config;
+}
 
-    auto resolver = std::make_shared<DnsResolver>(config->dns);
-    outbound_.set_dns(resolver);
+bool Server::run(const std::string& config_text, std::string& error) {
+    auto config = check_config(config_text, modules_, error);
+    if (!config) return false;
 
     install_landings(*config, error);
     if (!error.empty()) return false;

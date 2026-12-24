@@ -357,6 +357,8 @@ Before optimizing another protocol, decide whether it is a **layered composite p
 50. **Respect QUIC callback budgets and buffer lifetimes.** Encode a fragment directly into the write callback's buffer. Fix its layout at the first usable budget and resume from the saved offset on partial writes. If experimenting with `readf`, copy at most the space available in the destination ring and report only the bytes consumed. A FIN on a partially consumed frame must wait until the last byte has been accepted. The borrowed frame expires on return. Hysteria 2 retained the direct UDP writer and dropped the combined TCP reader and ring changes after the [local comparison](#76-local-protocol-measurements).
 51. **Trim tunnel padding by shortening a borrowed view.** Pass the decrypted byte range to the [IP packet inspector](architecture.md#borrowed-ip-packets) as a `std::span<const uint8_t>`. This avoids constructing a temporary vector when the receive buffer already owns the bytes. Forward only the shortened range and finish using it before the next buffer refill.
 
+52. **Keep the HTTP/2 reader draining when both peers fill their send buffers.** In [VLESS XHTTP](../protocols/vless/docs/design.md#xhttp-full-duplex-writes), a reader that waits for the wire lock to send a window update can stall both directions. Queue control replies under the connection state lock and release it before transport I/O. One control worker per connection serializes output with DATA and HEADERS. DATA senders drain queued replies before each batch to prevent starvation. Account for receive credit when the writer takes the batch. Bound pending and in-flight control bytes to 16 KiB each and interrupt the transport on overflow. The extra worker requests a 256 KiB stack per connection. Test by blocking DATA writes on both sides and checking that control frames and payloads still progress after backpressure clears.
+
 ### 7.3 Verification discipline and the measured `mieru` gains as a yardstick
 
 Every deep-optimization commit must pass four verification gates:
@@ -431,3 +433,20 @@ These [development builds](plans/2026-12-25-protocol-io.md#candidate-build) used
 **macOS.** SOCKS, WireGuard, OpenVPN and Hysteria 2 UDP used SDK `da1411f`. Hysteria 2 ran both QUIC peers and drivers in one process for 10 s per run with BBRv3 and no Salamander. UDP sent bursts of eight 1,000-byte packets in baseline, candidate, candidate, baseline order. CPU includes user and system time per received payload byte.
 
 Hysteria 2 kept the direct UDP writer. In a separate 1 Gbit/s TCP uplink test on SDK `6b9a82a`, combining `lsquic_stream_readf` with rings that skip zero-initialization raised mean CPU cost from 8.39 to 9.03 ns/B (7.6%) over five runs per version. Both changes were dropped. The test did not isolate their individual costs.
+
+### 7.7 Native UDP receive timeouts
+
+When the inbound declines socket ownership, the outbound reader waits for the first reply before allocating its 128 KiB buffer. It then sets a 100 ms receive timeout once. A timeout checks cancellation and the 300 s idle deadline. If the socket rejects the option, the file status flags cannot be read or a declined handoff left the socket nonblocking, the reader keeps polling. The stream interface reserves zero for end of input. The reader drops empty replies without resetting the idle deadline and stops on shutdown. Adopted sockets and landing connections bypass this path.
+
+On macOS arm64 with AppleClang 21 and -O3, a separate IPv4 loopback sender paced bursts of six 1,400-byte datagrams. A test inbound declined adoption, checked sequence and contents and waited for a final one-byte reply after a 220 ms pause. In the initial experiment against `863d421`, process-wide Unix system calls fell from about two to one per delivered datagram. Forcing timeout setup to fail restored two calls and delivered all 17,857 packets at 100 Mbit/s.
+
+| Offered Mbit/s | Runs per build | Mean proxy CPU µs per delivered packet, before → after | Missing packets, before → after |
+|---:|---:|---:|---:|
+| 100 | 4 | 4.160 → 3.201 | 0 → 0 |
+| 200 | 4 | 3.772 → 3.346 | 0 → 0 |
+| 500 | 8 | 2.516 → 2.081 | 0 → 993 |
+| 1,000 | 2 | 1.959 → 1.521 | 0 → 0 |
+
+Each comparison ran both builds twice in opposite order for 2 or 3 s per run. All 993 losses occurred in one 500 Mbit/s run. Four additional runs per build at that rate delivered every packet. These results characterize CPU cost under local load and do not establish a change in loss rate or saturation throughput.
+
+After adding the descriptor flag check and empty datagram handling, a fresh 2 s baseline, candidate, candidate, baseline comparison delivered all packets at all four rates. Unix system calls still fell from about two to one per packet. Mean CPU at 100 Mbit/s increased from 5.13 to 6.20 µs per packet in this repeat. At 200, 500 and 1,000 Mbit/s it fell from 5.13 to 4.10, 2.07 to 1.67 and 2.02 to 1.50 µs per packet respectively. The CPU result at low load varied between runs.

@@ -444,6 +444,8 @@ sequenceDiagram
     participant O as Outbound
     M->>S: run(config_text)
     S->>S: ServerConfig::parse
+    S->>R: Check all aliases and required roles
+    R-->>S: Reject unsupported roles before any factory runs
     loop every landing endpoint
         S->>R: find(endpoint.protocol)
         R-->>S: ProtocolModule
@@ -458,6 +460,7 @@ sequenceDiagram
     end
 ```
 
+- `Server::check_config` runs the shared parser and checks the registry without calling either factory. Both `--check` and `Server::run` use it. Only startup validates protocol-specific settings and tries to bind listeners.
 - The server uses one entry point per protocol: `const kerlico::ProtocolModule& kerlico::modules::<name>()`. Its `src/module.cpp` turns node / landing JSON into the protocol's own objects; nothing else in the repository is called by the server.
 - `kerlico_add_protocol(NAME <name> TARGET <target>)` records the module. `kerlico_add_module_registry()` generates `builtin_modules()` over every recorded module, so adding a protocol never edits server code.
 - An unknown inbound alias fails startup with `protocol not compiled: <alias>`. An unknown landing alias fails with `landing protocol not compiled: <alias>`.
@@ -481,6 +484,8 @@ flowchart LR
 ```
 
 The root `CMakeLists.txt` adds the SDK once and visits the enabled submodules in `KERLICO_PROTOCOLS` order. Git records the commit for each `protocols/<name>` path. Run `git submodule update --init --recursive` after switching revisions. An enabled module needs a populated checkout. Disable one with `-DKERLICO_WITH_<NAME>=OFF`. The API integration test needs SOCKS. The server integration test also needs Shadowsocks.
+
+The main project and executable share the version in `sdk/cmake/KerlicoVersion.cmake`. The standalone build may set `KERLICO_SERVER_VERSION` to its own three-part numeric release version. The build helper passes the version only to the executable target.
 
 A standalone build produces `kerlico-<name>-server` using the same entry point and config format. `cmake/KerlicoSdk.cmake` first checks `KERLICO_SDK_DIR` for a local checkout or its `sdk/` directory. Use this option for unmerged SDK changes. Otherwise `FetchContent` shallow-clones `KERLICO_SDK_GIT_URL` (default `https://github.com/kerlico/kerlico.git`) at `KERLICO_SDK_REF` (default `main`) without submodules. The selected branch or tag must contain `sdk/`.
 

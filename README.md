@@ -48,7 +48,7 @@ ctest --test-dir build --output-on-failure
 ./build/kerlico-server -c config.json      # supply your deployment config
 ```
 
-After switching revisions in an existing clone, run `git submodule update --init --recursive` to check out the protocol commits pinned by that revision. Pass `-DKERLICO_WITH_OPENVPN=OFF` at configure time to omit OpenVPN, for example. Use `-v` to list the linked modules. The `-t` check parses the shared configuration without starting protocol modules.
+After switching revisions in an existing clone, run `git submodule update --init --recursive` to check out the protocol commits pinned by that revision. Pass `-DKERLICO_WITH_OPENVPN=OFF` at configure time to omit OpenVPN, for example. Use `-v` to list the linked modules. The `-t` check parses the shared configuration and verifies that every inbound and landing alias supports its configured role in this binary. It opens no listeners and makes no outbound connections. Protocol settings, certificate files and bind availability still require startup checks.
 
 ## Build one protocol
 
@@ -61,6 +61,8 @@ cmake --build build-socks -j8
 ctest --test-dir build-socks --output-on-failure
 ./build-socks/kerlico-socks-server -v
 ```
+
+Standalone binaries report the SDK version by default. For a protocol release, add `-DKERLICO_SERVER_VERSION=1.2.3` to the standalone configure command, using the protocol's numeric version without the tag's `v` prefix. The full server always reports the SDK version.
 
 In a separate protocol checkout, set `KERLICO_SDK_DIR` to the absolute path of a Kerlico checkout or its `sdk/` directory. If unset, CMake fetches `kerlico/kerlico` without protocol submodules. The default ref is `main`. Select a branch or tag containing the SDK with `-DKERLICO_SDK_REF=<ref>`. Use a fresh build directory when switching SDK sources.
 

@@ -22,7 +22,7 @@
 
 namespace {
 
-constexpr const char* kKerlicoVersion = "2.6.0";
+constexpr const char* kKerlicoVersion = KERLICO_SERVER_VERSION;
 
 std::string module_list() {
     std::string out;
@@ -119,12 +119,11 @@ int main(int argc, char** argv) {
     }
 
     std::string error;
-    auto parsed = kerlico::ServerConfig::parse(*text, error);
-    if (!parsed.has_value()) {
-        std::fprintf(stderr, "config invalid: %s\n", error.c_str());
-        return 1;
-    }
     if (check_only) {
+        if (!kerlico::Server::check_config(*text, kerlico::builtin_modules(), error)) {
+            std::fprintf(stderr, "config invalid: %s\n", error.c_str());
+            return 1;
+        }
         std::printf("config ok\n");
         return 0;
     }
