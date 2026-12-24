@@ -1,8 +1,8 @@
 # Listener shutdown and data paths in six protocols
 
-- Status: in progress
+- Status: done
 - Owner: Kerlico maintainers
-- Repositories: kerlico/kerlico, kerlico/socks, kerlico/shadowsocks, kerlico/anytls, kerlico/hysteria2, kerlico/wireguard, kerlico/openvpn
+- Repositories: kerlico/kerlico, kerlico/socks, kerlico/shadowsocks, kerlico/anytls, kerlico/hysteria2, kerlico/wireguard, kerlico/openvpn, kerlico/mieru
 
 ## Goal
 
@@ -33,13 +33,14 @@ Verify the SDK against the existing pins first. Then test candidate protocols in
 - [x] Compare DNS cache allocations for short and long names. Check both address families, the name length boundary and upstream query counts.
 - [x] Share [borrowed packet inspection](../architecture.md#borrowed-ip-packets) in the SDK. Compare the original vector and span interfaces on valid, padded and malformed IPv4 and IPv6 packets.
 - [x] Verify the assembled server and all eight pinned protocols against the SDK, including the two unchanged protocols.
-- [ ] SOCKS — check accept shutdown, UDP association retirement and relay copies. Test both authentication modes and TCP half-close.
-- [ ] Shadowsocks — check simultaneous large first writes, short reads from authenticated buffers and bounded UDP delivery. Test classic and 2022 framing separately.
-- [ ] AnyTLS — compare bounded frame reads and batching of ready writes. Test ordinary TLS, ShadowTLS and UDP encapsulation independently.
-- [ ] Hysteria 2 — check QUIC fragment accounting and callback buffer lifetimes under short writes, backpressure and FIN.
-- [ ] WireGuard — measure packet allocation and transfer between the IP stack and the existing wire buffer. Check peer isolation and packet delivery.
-- [ ] OpenVPN — check TCP accept shutdown, session cleanup and reuse of the wire buffer across writes. Exercise partial records and reconnects.
-- [ ] Merge reviewed changes in their owning repositories, update the main repository's pins in separate commits and rerun the assembled tests.
+- [x] SOCKS — check accept shutdown, UDP association retirement and relay copies. Test both authentication modes and TCP half-close.
+- [x] Shadowsocks — check simultaneous large first writes, short reads from authenticated buffers and bounded UDP delivery. Test classic and 2022 framing separately.
+- [x] AnyTLS — compare bounded frame reads and batching of ready writes. Test ordinary TLS, ShadowTLS and UDP encapsulation independently.
+- [x] Hysteria 2 — check QUIC fragment accounting and callback buffer lifetimes under short writes, backpressure and FIN.
+- [x] WireGuard — measure packet allocation and transfer between the IP stack and the existing wire buffer. Check peer isolation and packet delivery.
+- [x] OpenVPN — check TCP accept shutdown, session cleanup and reuse of the wire buffer across writes. Exercise partial records and reconnects.
+- [x] Retest the SDK and six protocols alongside the mieru descriptor fixes and unchanged VLESS in an assembled candidate build.
+- [x] Merge reviewed changes in their owning repositories, update the main repository's pins in separate commits and rerun the assembled tests.
 
 ## Verification
 
@@ -61,10 +62,33 @@ For a candidate, point the standalone configure command at its independent check
 
 ## Outcome
 
+### Original protocol pins
+
 On macOS arm64, the assembled build passed 31/31 tests with the protocol pins from `6b9a82a`. The eight standalone builds passed 21/21 tests in total. They reused the same vendored BoringSSL archives as the full build. The standalone QUIC build also reused its vendored lsquic archive.
 
 The `listener`, `dns` and `ip_stack` executables passed separate TSan and ASan + UBSan runs. The macOS `leaks` tool reported zero leaked bytes for each. The four pinned tunnel tests passed ASan + UBSan. Under TSan, `wg`, `wg_inbound` and `openvpn` passed. The `openvpn_inbound` test reproduced the known listener race between `stop` and `accept_loop` at pin `99ac528`.
 
 On the same platform with AppleClang and `-O3`, a local microbenchmark counted calls to `operator new` in 200,000 warm `DnsResolver::resolve` calls per run. An in-process exchange hook supplied one A and one AAAA answer on warm-up for each name. In five paired runs, each name required only those two upstream calls per run. At 40 bytes per normalized name the count fell from three to two allocations per lookup. At 10 bytes it stayed at two. The two result vectors still allocate. This measurement excludes network I/O.
 
-Protocol integration and end-to-end measurements remain open. The separate sanitizer plan tracks the pre-existing third-party alignment report and Linux backend verification.
+### Candidate build
+
+The three assembled builds used SDK sources identical to `d38b510`. Each merged protocol commit has the previous pin as its first parent, the tested revision as its second parent and the same source tree as the tested revision. VLESS stayed at its original pin. Each standalone Release build used the same SDK sources and registered just its own module.
+
+| Module | Tested revision | Final pin | Standalone tests passed |
+|---|---|---|---:|
+| SOCKS | `b5e6a02` | `3cab9dd` | 5/5 |
+| Shadowsocks | `918d7b4` | `4a33878` | 4/4 |
+| AnyTLS | `3bae71f` | `c1194ca` | 1/1 |
+| Hysteria 2 | `ae88e8d` | `65ce4af` | 1/1 |
+| WireGuard | `6cb2615` | `6b7e6a4` | 2/2 |
+| OpenVPN | `8b1d7f6` | `89c38a4` | 2/2 |
+| mieru | `1f9e360` | `00c4a27` | 3/3 |
+| VLESS | `aec22d9` | `aec22d9` | 5/5 |
+
+On macOS arm64 with assertions enabled, Release passed 23/23 standalone tests and 34/34 assembled tests (48.88 s assembled). All eight examples passed configuration checks in both layouts. The assembled server registered all eight modules. The [sanitizer runs](2026-12-24-sanitizers-and-linux-io.md#outcome) also passed, including `openvpn_inbound`.
+
+### Final pins
+
+A fresh default build from the checked-out submodules rebuilt BoringSSL and lsquic and passed 34/34 tests in 50.45 s on macOS arm64. The server registered all eight modules and accepted all eight example configurations.
+
+The [local measurements](../optimization.md#76-local-protocol-measurements) cover six protocols on macOS and SOCKS UDP on Linux. They include earlier development revisions where indicated. Linux sanitizer runs and direct verification of the VLESS and mieru backends remain in the [separate plan](2026-12-24-sanitizers-and-linux-io.md).

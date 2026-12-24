@@ -324,6 +324,18 @@ flowchart TB
 
 Only three methods: `Users/Add`, `Users/Remove`, `Stats/Get`. Hand-written HTTP/2 + HPACK, no TLS; listening on loopback only is recommended. It cannot modify landings, rules, DNS or nodes.
 
+The API owns the accept thread and one worker per active connection. The server stops the API before releasing the nodes and other state used by its callbacks.
+
+```mermaid
+flowchart LR
+    Wake["Signal the stop pipe"] --> Accept["Join the accept thread"]
+    Accept --> Interrupt["Shut down active client sockets"]
+    Interrupt --> Join["Join client workers"]
+    Join --> Release["Release callback state"]
+```
+
+Joining the accept thread prevents new workers from starting. The API serializes socket shutdown with worker close so a recycled descriptor cannot be interrupted by mistake. Shutdown wakes incomplete requests and waits for callbacks already in progress to return. A response in flight may be lost. Startup failure follows the same cleanup path, allowing a retry on the same port.
+
 ## 5. C++ project structure (server only)
 
 The project is one main repository (`github.com/kerlico/kerlico`) plus one repository per protocol. The main repository holds the SDK (`sdk/`), the integration tests (`tests/`) and the docs. Each `protocols/<name>` directory is a git submodule pointing at `github.com/kerlico/<name>`.

@@ -290,6 +290,8 @@ For connections that settle into 1:1 raw TCP byte forwarding (such as **VLESS XT
 
 ### 7.1 Quick reference: where each protocol in the repository can adopt these optimizations
 
+The table includes proposed work. See [§7.6](#76-local-protocol-measurements) for the changes measured on macOS.
+
 Before optimizing another protocol, decide whether it is a **layered composite protocol** (optimizing the shared carrier or mux layer benefits every combination in the family) or a **vertically integrated protocol** (it needs a fully custom memory pipeline and batching), then look it up in the table:
 
 | Target module / protocol | Optimizations to check and adopt first |
@@ -352,7 +354,7 @@ Before optimizing another protocol, decide whether it is a **layered composite p
 47. **Allocate DNS cache keys only on insertion.** A normalized DNS name fits in 253 bytes. Append one byte for the address family in a stack buffer, probe the owning string map with a temporary `std::string_view` and change only the tag between A and AAAA under one lock. Check the length before copying. The address vectors returned to callers still own their storage. Test both a short name and one longer than the standard library's inline string capacity when counting allocations.
 48. **Batch only ready data and respect carrier boundaries.** A bounded frame reader can lend the current payload to a synchronous consumer. Copy any bytes a consumer retains past the next refill. For ordinary TLS, up to four ready frames of 16,377 payload bytes plus a 7-byte header each fit in a 64 KiB write with one frame per 16 KiB record. Never wait to fill the batch. Keep independent writes when the carrier requires separate boundaries, as in ShadowTLS.
 49. **Release the handshake lock before a large first write.** If one direction holds a lock while its socket is full, the peer can block waiting for the other direction to drain. Publish the header state and wake the reader before proceeding with the remaining payload under the write lock. For short reads, hold the authenticated wire buffer until the unread tail is consumed. For UDP, hand a datagram directly to a waiting reader and bound the queue when the reader is busy.
-50. **Respect QUIC callback budgets and buffer lifetimes.** Encode a fragment directly into the write callback's buffer. Fix its layout at the first usable budget and resume from the saved offset on partial writes. Inside `readf`, copy at most the space available in the destination ring and report only the bytes consumed. A FIN on a partially consumed frame must wait until the last byte has been accepted. The borrowed frame expires on return.
+50. **Respect QUIC callback budgets and buffer lifetimes.** Encode a fragment directly into the write callback's buffer. Fix its layout at the first usable budget and resume from the saved offset on partial writes. If experimenting with `readf`, copy at most the space available in the destination ring and report only the bytes consumed. A FIN on a partially consumed frame must wait until the last byte has been accepted. The borrowed frame expires on return. Hysteria 2 retained the direct UDP writer and dropped the combined TCP reader and ring changes after the [local comparison](#76-local-protocol-measurements).
 51. **Trim tunnel padding by shortening a borrowed view.** Pass the decrypted byte range to the [IP packet inspector](architecture.md#borrowed-ip-packets) as a `std::span<const uint8_t>`. This avoids constructing a temporary vector when the receive buffer already owns the bytes. Forward only the shortened range and finish using it before the next buffer refill.
 
 ### 7.3 Verification discipline and the measured `mieru` gains as a yardstick
@@ -409,3 +411,23 @@ Topology: `Host 1 (aws-tyo, 2C Xeon 8259CL, Linux 6.12, official Xray 26.12.22 /
 | **Mieru TCP uplink** | — | **`953.9M` / proxy `19.00%` / machine `42.00%` / `16.6 MB`** | `958.7M` / proxy `18.24%` / machine `41.26%` / `21.9 MB` | **Full line rate at 954 Mbps, stable with low memory** |
 | **Mieru UDP downlink** | — | **`287.9~394.3M` / `11.9 MB`** (`RcvbufErrors` down `8×`) | `267.6M` / `14.6 MB` (faster with `epoll_pwait2`) | **Client loss with the default public-internet `rmem_max=212 KiB` `12% -> 1.5%`, throughput `+54%`** |
 | **Mieru UDP uplink** | — | **`698.5~709.9M` / proxy `47.8%` / `14.2 MB`** | `631.8~741.3M` / proxy `43.4~45.8%` / `12.4 MB` | **`+67 Mbps` after fixing the `fixed_files` leak** |
+
+### 7.6 Local protocol measurements
+
+These [development builds](plans/2026-12-25-protocol-io.md#candidate-build) used loopback or in-process tests. Unless marked Linux, tests ran on macOS arm64. The macOS rate sweeps offered 100, 200, 500 and 1,000 Mbit/s. Results do not predict public-network throughput or Linux offload performance.
+
+| Protocol and workload | Baseline → candidate | Limits |
+|---|---|---|
+| SOCKS on Linux x86-64, `550f242` → `b5e6a02`, SDK `d38b510`. One IPv4 UDP flow, 1,400 B, 100 and 200 Mbit/s | At 200 Mbit/s, proxy CPU per delivered packet fell from 25.643 to 8.207 µs upstream and 8.822 to 7.868 µs downstream. | All 428,568 datagrams in the main runs passed validation without gaps, duplicates or reordering. |
+| SOCKS on macOS, `550f242` → `ca2aeeb`. One UDP flow, 1,400 B, 10 s per rate | Uplink CPU fell 43–52%. At 1 Gbit/s, proxy CPU was 91.00% → 49.87% of one core. | Uplink misses at 500 Mbit/s rose from 202 to 824 and from 337 to 1,862 on repeat. At 1 Gbit/s they were 334 → 4,749, then 149 → 0 in reverse order. |
+| Shadowsocks, baseline `33db23e`. 1,000 sequential AES-128-GCM UDP round trips of 1,200 B | Process-wide `operator new` calls were 4,002 → 2,000 for classic and 1,002 → 0 for SIP022. | After 16 warmups, requests were spaced 150 µs apart. Bursts can still allocate queue storage. |
+| AnyTLS, four TCP streams, both directions | Process-wide Unix system calls fell 21–32% across the sweep. | The counter cannot isolate writes. UDP showed no comparable reduction. |
+| Hysteria 2, `5f31c1e` → `ae88e8d`. UDP uplink, 1 Gbit/s | CPU was 19.377 → 16.731 ns/B. Mean delivery was 929.95 → 955.01 Mbit/s. | Mean peak RSS rose from 9.355 to 9.798 MB. Two runs per version included both peers and drivers. |
+| WireGuard, baseline `b56095f`. Seal and open alternating 1,380 B and 40 B packets | Staging fell from 710 to 20 B per packet. Median CPU was 1,092 → 1,061 ns per iteration. | Four runs of 180,000 iterations excluded sockets and the IP stack. Staging stayed at 1,228 B for 1,228 B packets. |
+| OpenVPN, `99ac528` → `2e1a6e4`. One AES-256-GCM tunnel, MTU 1,400, 1 Gbit/s | TCP uplink server CPU per delivered byte rose 5.1% in 10 s and fell 11.7% in a 3.5 s reverse-order repeat. | Repeat UDP downlink delivery fell from 999.99 to 976.79 Mbit/s. Timed reads removed a poll and 16 KiB zero-fill per carrier receive. |
+
+**Linux SOCKS.** A shared two-vCPU host ran one low-priority test at a time during low load. Each pair of builds ran in baseline, candidate, candidate, baseline order for 2 s per run plus 60 ms to drain. CPU excludes the driver. A separate 200 Mbit/s uplink check measured 26.946 → 8.036 µs per packet and 821,612 → 248,971 µs of proxy system CPU per window. Voluntary context switches rose slightly and wakeups were not measured. These rates do not establish saturation throughput.
+
+**macOS.** SOCKS, WireGuard, OpenVPN and Hysteria 2 UDP used SDK `da1411f`. Hysteria 2 ran both QUIC peers and drivers in one process for 10 s per run with BBRv3 and no Salamander. UDP sent bursts of eight 1,000-byte packets in baseline, candidate, candidate, baseline order. CPU includes user and system time per received payload byte.
+
+Hysteria 2 kept the direct UDP writer. In a separate 1 Gbit/s TCP uplink test on SDK `6b9a82a`, combining `lsquic_stream_readf` with rings that skip zero-initialization raised mean CPU cost from 8.39 to 9.03 ns/B (7.6%) over five runs per version. Both changes were dropped. The test did not isolate their individual costs.
