@@ -31,6 +31,7 @@ Verify the SDK against the existing pins first. Then test candidate protocols in
 
 - [x] Add interruptible listener waits and drain active DNS clients in the SDK. Exercise concurrent waiters, incomplete TCP requests, repeated stops and restart.
 - [x] Compare DNS cache allocations for short and long names. Check both address families, the name length boundary and upstream query counts.
+- [x] Share [borrowed packet inspection](../architecture.md#borrowed-ip-packets) in the SDK. Compare the original vector and span interfaces on valid, padded and malformed IPv4 and IPv6 packets.
 - [x] Verify the assembled server and all eight pinned protocols against the SDK, including the two unchanged protocols.
 - [ ] SOCKS — check accept shutdown, UDP association retirement and relay copies. Test both authentication modes and TCP half-close.
 - [ ] Shadowsocks — check simultaneous large first writes, short reads from authenticated buffers and bounded UDP delivery. Test classic and 2022 framing separately.
@@ -60,7 +61,9 @@ For a candidate, point the standalone configure command at its independent check
 
 ## Outcome
 
-On macOS arm64, the assembled build passed 30/30 tests with the protocol pins from `6b9a82a`. The eight standalone builds passed 21/21 tests in total. They reused the same vendored BoringSSL archives as the full build. The standalone QUIC build also reused its vendored lsquic archive. The `listener` and `dns` executables passed separate TSan and ASan + UBSan runs. The macOS `leaks` tool reported zero leaked bytes for each. These sanitizer checks cover the two SDK executables only.
+On macOS arm64, the assembled build passed 31/31 tests with the protocol pins from `6b9a82a`. The eight standalone builds passed 21/21 tests in total. They reused the same vendored BoringSSL archives as the full build. The standalone QUIC build also reused its vendored lsquic archive.
+
+The `listener`, `dns` and `ip_stack` executables passed separate TSan and ASan + UBSan runs. The macOS `leaks` tool reported zero leaked bytes for each. The four pinned tunnel tests passed ASan + UBSan. Under TSan, `wg`, `wg_inbound` and `openvpn` passed. The `openvpn_inbound` test reproduced the known listener race between `stop` and `accept_loop` at pin `99ac528`.
 
 On the same platform with AppleClang and `-O3`, a local microbenchmark counted calls to `operator new` in 200,000 warm `DnsResolver::resolve` calls per run. An in-process exchange hook supplied one A and one AAAA answer on warm-up for each name. In five paired runs, each name required only those two upstream calls per run. At 40 bytes per normalized name the count fell from three to two allocations per lookup. At 10 bytes it stayed at two. The two result vectors still allocate. This measurement excludes network I/O.
 

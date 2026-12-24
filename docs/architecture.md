@@ -379,6 +379,12 @@ The executable and the integration tests both link the server library and genera
 
 Headers are included root-relative: `#include "kerlico/outbound/outbound.hpp"`.
 
+#### Borrowed IP packets
+
+`ip_stack::trim_and_extract_ips` accepts a read-only span over a decrypted packet. It checks the IPv4 header and total lengths or the IPv6 fixed header and payload length before extracting the addresses. Success shortens the view to the declared packet length. Failure leaves the view and both addresses unchanged. The vector overload uses the same checks and resizes its own storage on success.
+
+The caller owns the bytes and must keep them valid through inspection and delivery. Inbound nodes still check the source address against the authenticated peer before handing the trimmed packet to `UserSpaceStack::receive_ip_packet`.
+
 #### Listener lifetime
 
 `kerlico/core/listener.hpp` provides `StopPipe`, `prepare_listener` and `accept_client`. Each owner opens one pipe before starting its waiters. The owner retains the sockets and controls thread creation and cleanup.

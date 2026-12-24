@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -86,7 +87,8 @@ struct FlowTuple {
 
 // Inspects the IPv4/IPv6 header of a decrypted packet, trims any trailing
 // tunnel padding using the IP header length field, and extracts `(src_ip, dst_ip)`.
-// Returns false if malformed.
+// The span borrows the caller's storage. Failure leaves the packet and addresses unchanged.
+bool trim_and_extract_ips(std::span<const uint8_t>& packet, IpAddr& src_ip, IpAddr& dst_ip);
 bool trim_and_extract_ips(std::vector<uint8_t>& packet, IpAddr& src_ip, IpAddr& dst_ip);
 
 inline bool inspect_ip_packet(std::vector<uint8_t>& packet, IpAddr& src_ip, IpAddr& dst_ip) {

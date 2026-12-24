@@ -546,14 +546,14 @@ bool IpCidr::contains(const IpAddr& addr) const {
     return true;
 }
 
-bool trim_and_extract_ips(std::vector<uint8_t>& packet, IpAddr& src_ip, IpAddr& dst_ip) {
+bool trim_and_extract_ips(std::span<const uint8_t>& packet, IpAddr& src_ip, IpAddr& dst_ip) {
     if (packet.size() < 20) return false;
     uint8_t ver = packet[0] >> 4;
     if (ver == 4) {
         size_t ihl = static_cast<size_t>(packet[0] & 0x0Fu) * 4;
         uint16_t tot = static_cast<uint16_t>((uint16_t(packet[2]) << 8) | packet[3]);
         if (ihl < 20 || tot < ihl || tot > packet.size()) return false;
-        packet.resize(tot);
+        packet = packet.first(tot);
         src_ip.family = 4;
         src_ip.bytes.fill(0);
         dst_ip.family = 4;
@@ -567,7 +567,7 @@ bool trim_and_extract_ips(std::vector<uint8_t>& packet, IpAddr& src_ip, IpAddr& 
         uint16_t pay = static_cast<uint16_t>((uint16_t(packet[4]) << 8) | packet[5]);
         size_t tot = 40 + static_cast<size_t>(pay);
         if (tot > packet.size()) return false;
-        packet.resize(tot);
+        packet = packet.first(tot);
         src_ip.family = 6;
         dst_ip.family = 6;
         std::memcpy(src_ip.bytes.data(), packet.data() + 8, 16);
@@ -575,6 +575,13 @@ bool trim_and_extract_ips(std::vector<uint8_t>& packet, IpAddr& src_ip, IpAddr& 
         return true;
     }
     return false;
+}
+
+bool trim_and_extract_ips(std::vector<uint8_t>& packet, IpAddr& src_ip, IpAddr& dst_ip) {
+    std::span<const uint8_t> view(packet);
+    if (!trim_and_extract_ips(view, src_ip, dst_ip)) return false;
+    packet.resize(view.size());
+    return true;
 }
 
 std::vector<uint8_t> build_udp_ip_packet(const IpAddr& src_ip, uint16_t src_port,
