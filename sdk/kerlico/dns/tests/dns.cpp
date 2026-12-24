@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <netinet/in.h>
@@ -65,7 +66,7 @@ struct MockUpstream {
                                      static_cast<uint8_t>(sizeof(cname_rdata))});
             resp.insert(resp.end(), cname_rdata, cname_rdata + sizeof(cname_rdata));
             // RR2: A 203.0.113.42 referencing cname_rdata via compression pointer
-            resp.push_back(0xC0);
+            resp.push_back(static_cast<uint8_t>(0xC0 | (cname_pos >> 8)));
             resp.push_back(static_cast<uint8_t>(cname_pos));
             resp.insert(resp.end(), {0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 42});
         } else if (qtype == dns_wire::kTypeAAAA) {
@@ -143,6 +144,8 @@ struct MockUpstream {
 
     ~MockUpstream() {
         stop.store(true);
+        if (udp_th.joinable()) udp_th.join();
+        if (tcp_th.joinable()) tcp_th.join();
         if (udp_fd >= 0) {
             ::shutdown(udp_fd, SHUT_RDWR);
             ::close(udp_fd);
@@ -151,8 +154,6 @@ struct MockUpstream {
             ::shutdown(tcp_fd, SHUT_RDWR);
             ::close(tcp_fd);
         }
-        if (udp_th.joinable()) udp_th.join();
-        if (tcp_th.joinable()) tcp_th.join();
     }
 };
 
@@ -217,6 +218,28 @@ int main() {
         // Strategy override UseIPv4 only returns A.
         auto v4_only = resolver.resolve("app.mock.test", QueryStrategy::UseIPv4);
         assert(v4_only.v4.size() == 1 && v4_only.v6.empty());
+
+        // The final byte of the cache probe distinguishes A from AAAA at
+        // the maximum legal host length. Longer input must never alias it.
+        const std::string label(63, 'a');
+        const std::string longest = label + "." + label + "." + label + "." + std::string(61, 'b');
+        assert(longest.size() == 253);
+        auto both = resolver.resolve(longest);
+        assert(both.v4 == res.v4 && both.v6 == res.v6);
+        auto v6 = resolver.resolve(longest + ".", QueryStrategy::UseIPv6);
+        assert(v6.v4.empty() && v6.v6 == res.v6);
+        assert(resolver.resolve_for_listener(longest, dns_wire::kTypeA).addresses == res.v4);
+        assert(resolver.resolve(longest + "b").empty());
+        assert(mock.udp_queries.load() == first_count + 2);
+
+        // Static hosts precede wire validation, even for non-DNS names.
+        cfg->hosts[longest + "b"] = {"192.0.2.8"};
+        DnsResolver local(*cfg);
+        auto from_hosts = local.resolve(longest + "b..");
+        assert(from_hosts.v4 == cfg->hosts.at(longest + "b"));
+        assert(local.resolve_for_listener(longest + "b.", dns_wire::kTypeA).addresses ==
+               from_hosts.v4);
+        assert(mock.udp_queries.load() == first_count + 2);
     }
 
     // 4. Truncated UDP response (TC=1) automatically retries over TCP.
@@ -248,6 +271,11 @@ int main() {
         assert(listener.start("127.0.0.1", 0));
         uint16_t lport = listener.bound_udp_port();
         assert(lport != 0 && listener.bound_tcp_port() == lport);
+        DnsListener other(resolver);
+        assert(!other.start("127.0.0.1", lport));
+        assert(other.bound_udp_port() == 0 && other.bound_tcp_port() == 0);
+        assert(other.start("127.0.0.1", 0));
+        other.stop();
 
         auto q4 = dns_wire::build_query(0x1234, "video.example.com", dns_wire::kTypeA);
         assert(q4.has_value());
@@ -284,7 +312,36 @@ int main() {
         assert(!resolver->restore_fake_ip("fd00::1").has_value());
         assert(!resolver->restore_fake_ip("fc00:4000::1").has_value());
 
-        listener.stop();
+        // Each reply proves the worker is active. Leave the next prefix incomplete.
+        for (int round = 0; round < 4; ++round) {
+            assert(listener.start("127.0.0.1", lport));
+            assert(listener.bound_udp_port() == lport && listener.bound_tcp_port() == lport);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(listener.bound_tcp_port());
+            std::vector<uint8_t> request{0, static_cast<uint8_t>(q4->size())};
+            request.insert(request.end(), q4->begin(), q4->end());
+            request.push_back(0);
+            int sockets[4];
+            for (int& fd : sockets) {
+                fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+                assert(::send(fd, request.data(), request.size(), 0) == ssize_t(request.size()));
+                std::vector<uint8_t> reply(2 + r4_tcp->size());
+                assert(::recv(fd, reply.data(), reply.size(), MSG_WAITALL) == ssize_t(reply.size()));
+            }
+            listener.stop();
+            listener.stop();
+            for (int fd : sockets) {
+                pollfd pfd{fd, POLLIN, 0};
+                assert(::poll(&pfd, 1, 500) == 1);
+                char byte;
+                ssize_t n = ::recv(fd, &byte, 1, MSG_DONTWAIT);
+                assert(n == 0 || (n == -1 && errno == ECONNRESET));
+                ::close(fd);
+            }
+        }
     }
 
     // 6. Random TXID (non-sequential), CNAME loop failover (not cached as NODATA).

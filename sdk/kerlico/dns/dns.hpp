@@ -15,8 +15,9 @@
 ///   - Built-in default instance invoked by every node's outbound by default.
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/listener.hpp"
 
-#include <atomic>
+#include <condition_variable>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -26,8 +27,10 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace kerlico {
@@ -196,7 +199,10 @@ private:
         std::chrono::steady_clock::time_point expires_at;
     };
     mutable std::mutex cache_mutex_;
-    mutable std::unordered_map<std::string, CacheEntry> cache_;
+    struct CacheHash : std::hash<std::string_view> {
+        using is_transparent = void;
+    };
+    mutable std::unordered_map<std::string, CacheEntry, CacheHash, std::equal_to<>> cache_;
 
     mutable FakeDnsPool fake_pool_;
 };
@@ -216,6 +222,7 @@ private:
     void udp_loop();
     void tcp_accept_loop();
     void handle_tcp_client(int client_fd);
+    void release_client(int fd);
     std::optional<std::vector<uint8_t>> answer_packet(const uint8_t* query, size_t length,
                                                       size_t max_payload);
 
@@ -224,7 +231,10 @@ private:
     int tcp_fd_{-1};
     uint16_t udp_port_{0};
     uint16_t tcp_port_{0};
-    std::atomic<bool> stopping_{false};
+    StopPipe stop_pipe_;
+    std::mutex clients_mutex_;
+    std::condition_variable clients_done_;
+    std::unordered_set<int> clients_;
     std::thread udp_thread_;
     std::thread tcp_thread_;
 };

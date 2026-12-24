@@ -379,6 +379,33 @@ The executable and the integration tests both link the server library and genera
 
 Headers are included root-relative: `#include "kerlico/outbound/outbound.hpp"`.
 
+#### Borrowed IP packets
+
+`ip_stack::trim_and_extract_ips` accepts a read-only span over a decrypted packet. It checks the IPv4 header and total lengths or the IPv6 fixed header and payload length before extracting the addresses. Success shortens the view to the declared packet length. Failure leaves the view and both addresses unchanged. The vector overload uses the same checks and resizes its own storage on success.
+
+The caller owns the bytes and must keep them valid through inspection and delivery. Inbound nodes still check the source address against the authenticated peer before handing the trimmed packet to `UserSpaceStack::receive_ip_packet`.
+
+#### Listener lifetime
+
+`kerlico/core/listener.hpp` provides `StopPipe`, `prepare_listener` and `accept_client`. Each owner opens one pipe before starting its waiters. The owner retains the sockets and controls thread creation and cleanup.
+
+```mermaid
+sequenceDiagram
+    participant Owner
+    participant Pipe as StopPipe
+    participant Loops as TCP and UDP loops
+    participant Clients as TCP workers
+    Owner->>Pipe: signal once
+    Pipe-->>Loops: Persistent readability wakes every waiter
+    Loops-->>Owner: Join acceptors
+    Owner->>Clients: Shut down registered client sockets
+    Clients-->>Owner: Release sockets and report completion
+    Loops-->>Owner: Join remaining loops before releasing sockets
+    Owner->>Pipe: Reset after all waiters have exited
+```
+
+The signal stays readable because no waiter consumes the byte. A loop can finish work that was already in progress when the signal arrived. Stop accepting before draining clients so a late registration cannot outlive the owner. The DNS listener also waits for synchronous upstream exchanges to return before releasing its resolver.
+
 ### 5.2 Protocol repositories (`protocols/<name>`)
 
 | Directory | Repository | Config aliases | Landing | Private third-party |

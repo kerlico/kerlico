@@ -20,7 +20,7 @@ option(KERLICO_SDK_TESTS "Build the SDK unit tests" OFF)
 set(SDK ${CMAKE_CURRENT_SOURCE_DIR})
 set(K ${SDK}/kerlico)
 
-add_library(kerlico-core STATIC ${K}/core/domain.cpp)
+add_library(kerlico-core STATIC ${K}/core/domain.cpp ${K}/core/listener.cpp)
 target_include_directories(kerlico-core PUBLIC ${SDK})
 
 add_library(kerlico-json INTERFACE)
@@ -62,7 +62,10 @@ target_link_libraries(kerlico-server PUBLIC kerlico-module PRIVATE kerlico-lshpa
 
 if(KERLICO_SDK_TESTS)
   kerlico_add_test(core SOURCES ${K}/core/tests/domain.cpp LIBS kerlico-core)
+  kerlico_add_test(listener SOURCES ${K}/core/tests/listener.cpp LIBS kerlico-core)
+  set_tests_properties(listener PROPERTIES TIMEOUT 15)
   kerlico_add_test(dns SOURCES ${K}/dns/tests/dns.cpp LIBS kerlico-dns)
+  kerlico_add_test(ip_stack SOURCES ${K}/ip_stack/tests/packet.cpp LIBS kerlico-ipstack)
   foreach(t stats landing_failover default_exit)
     kerlico_add_test(outbound_${t} SOURCES ${K}/outbound/tests/${t}.cpp LIBS kerlico-outbound)
   endforeach()
