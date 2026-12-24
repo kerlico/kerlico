@@ -231,6 +231,15 @@ int main() {
         assert(resolver.resolve_for_listener(longest, dns_wire::kTypeA).addresses == res.v4);
         assert(resolver.resolve(longest + "b").empty());
         assert(mock.udp_queries.load() == first_count + 2);
+
+        // Static hosts precede wire validation, even for non-DNS names.
+        cfg->hosts[longest + "b"] = {"192.0.2.8"};
+        DnsResolver local(*cfg);
+        auto from_hosts = local.resolve(longest + "b..");
+        assert(from_hosts.v4 == cfg->hosts.at(longest + "b"));
+        assert(local.resolve_for_listener(longest + "b.", dns_wire::kTypeA).addresses ==
+               from_hosts.v4);
+        assert(mock.udp_queries.load() == first_count + 2);
     }
 
     // 4. Truncated UDP response (TC=1) automatically retries over TCP.
@@ -262,6 +271,11 @@ int main() {
         assert(listener.start("127.0.0.1", 0));
         uint16_t lport = listener.bound_udp_port();
         assert(lport != 0 && listener.bound_tcp_port() == lport);
+        DnsListener other(resolver);
+        assert(!other.start("127.0.0.1", lport));
+        assert(other.bound_udp_port() == 0 && other.bound_tcp_port() == 0);
+        assert(other.start("127.0.0.1", 0));
+        other.stop();
 
         auto q4 = dns_wire::build_query(0x1234, "video.example.com", dns_wire::kTypeA);
         assert(q4.has_value());
@@ -300,7 +314,8 @@ int main() {
 
         // Each reply proves the worker is active. Leave the next prefix incomplete.
         for (int round = 0; round < 4; ++round) {
-            assert(listener.start("127.0.0.1", 0));
+            assert(listener.start("127.0.0.1", lport));
+            assert(listener.bound_udp_port() == lport && listener.bound_tcp_port() == lport);
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

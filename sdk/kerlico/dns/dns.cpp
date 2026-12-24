@@ -1324,11 +1324,13 @@ bool DnsListener::start(const std::string& address, uint16_t port) {
     }
     sockaddr_storage bound_udp{};
     socklen_t blen = sizeof(bound_udp);
-    if (::getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&bound_udp), &blen) == 0) {
-        udp_port_ = ntohs(family == AF_INET
-                              ? reinterpret_cast<sockaddr_in*>(&bound_udp)->sin_port
-                              : reinterpret_cast<sockaddr_in6*>(&bound_udp)->sin6_port);
+    if (::getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&bound_udp), &blen) < 0) {
+        stop();
+        return false;
     }
+    udp_port_ = ntohs(family == AF_INET
+                          ? reinterpret_cast<sockaddr_in*>(&bound_udp)->sin_port
+                          : reinterpret_cast<sockaddr_in6*>(&bound_udp)->sin6_port);
     if (port == 0) {
         if (family == AF_INET) {
             reinterpret_cast<sockaddr_in*>(&ss)->sin_port = htons(udp_port_);
@@ -1341,13 +1343,7 @@ bool DnsListener::start(const std::string& address, uint16_t port) {
         stop();
         return false;
     }
-    sockaddr_storage bound_tcp{};
-    blen = sizeof(bound_tcp);
-    if (::getsockname(tcp_fd_, reinterpret_cast<sockaddr*>(&bound_tcp), &blen) == 0) {
-        tcp_port_ = ntohs(family == AF_INET
-                              ? reinterpret_cast<sockaddr_in*>(&bound_tcp)->sin_port
-                              : reinterpret_cast<sockaddr_in6*>(&bound_tcp)->sin6_port);
-    }
+    tcp_port_ = udp_port_;
 
     try {
         udp_thread_ = std::thread(&DnsListener::udp_loop, this);
@@ -1373,6 +1369,7 @@ void DnsListener::stop() {
     if (udp_fd_ >= 0) ::close(udp_fd_);
     if (tcp_fd_ >= 0) ::close(tcp_fd_);
     udp_fd_ = tcp_fd_ = -1;
+    udp_port_ = tcp_port_ = 0;
     stop_pipe_.reset();
 }
 
