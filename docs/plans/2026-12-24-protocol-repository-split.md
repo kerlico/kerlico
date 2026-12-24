@@ -1,6 +1,6 @@
 # Protocol repository split
 
-- Status: in progress
+- Status: done
 - Owner: kerlico maintainers
 - Repositories: kerlico/kerlico, kerlico/socks, kerlico/shadowsocks, kerlico/anytls, kerlico/mieru, kerlico/hysteria2, kerlico/vless, kerlico/wireguard, kerlico/openvpn
 
@@ -39,10 +39,9 @@ The main repository pins each protocol independently. Standalone tests use the S
 - [x] Define the [main repository workflow](../../.github/workflows/ci.yml) for the assembled server and standalone builds against the SDK under review.
 - [x] Prepare each protocol workflow on a separate local branch in its repository. All nine workflows passed `actionlint` locally.
 - [x] Run separate ASan+UBSan and TSan builds on macOS. See the findings below.
-- [ ] Merge the split into `kerlico/kerlico` after review and CI verification.
-- [ ] After the main repository merge, publish the protocol workflows and verify remote CI against `KERLICO_SDK_REF=main`.
-- [ ] Fix the unaligned reads and shutdown races, then rerun the sanitizer suites.
-- [ ] Run ASan, UBSan, TSan and the Linux `io_uring` checks on a Linux host ([optimization guide](../optimization.md)).
+- [x] Merge [PR #3](https://github.com/kerlico/kerlico/pull/3) after the [main repository CI checks](https://github.com/kerlico/kerlico/actions/runs/51607456855) passed.
+- [x] Publish each protocol workflow and verify standalone CI against `KERLICO_SDK_REF=main` on pull requests and on the eight resulting merge commits.
+- [x] Track the open sanitizer findings and Linux backend checks in a [separate plan](2026-12-24-sanitizers-and-linux-io.md).
 
 ## Verification
 
@@ -69,7 +68,9 @@ done
 
 Local verification on macOS arm64 with AppleClang 21 and CMake 4.5.1 passed 29/29 tests in the full build, 11/11 with only SOCKS (including the API test), 15/15 with SOCKS and Shadowsocks, and 21/21 across the eight standalone builds. The version checks and example parses passed.
 
-A clean SOCKS build also passed 4/4 tests using `FetchContent` against a temporary local Git repository with the split SDK on its `main` branch. It fetched no protocol submodules. The split is pending merge in [PR #3](https://github.com/kerlico/kerlico/pull/3). Verification against the published `kerlico/kerlico` default branch remains open.
+A clean SOCKS build also passed 4/4 tests using `FetchContent` against a temporary local Git repository with the split SDK on its `main` branch. It fetched no protocol submodules.
+
+The SDK and server assembly landed in `kerlico/kerlico` at [d16595e](https://github.com/kerlico/kerlico/commit/d16595eec91a7f01cbdf7b068dcd924cce1dc486). All eight protocol repositories then passed standalone CI using the published SDK, both before and after their workflow merges. Each updated submodule adds only `.github/workflows/ci.yml` relative to its original pin.
 
 The local sanitizer runs used `halt_on_error=1`. Nested third-party builds kept their usual Release settings.
 
@@ -79,3 +80,5 @@ The local sanitizer runs used `halt_on_error=1`. Nested third-party builds kept 
 | TSan | 18/29 | Eleven tests exposed races while closing listening sockets in SDK DNS, SOCKS, Shadowsocks, AnyTLS, OpenVPN and the `mieru_stress` test echo server. |
 
 The affected code paths existed before the split. The pre-split revision was not tested under sanitizers, so these results cannot establish whether the split introduced the failures.
+
+The [follow-up plan](2026-12-24-sanitizers-and-linux-io.md) covers investigation, fixes and retesting. Linux sanitizer runs and explicit verification of the `io_uring` and fallback paths remain open.
