@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    needs: protocols
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - run: cmake -S . -B build
+      - run: cmake --build build --parallel 4
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Check all pinned modules are registered
+        shell: bash
+        env:
+          PROTOCOLS: ${{ needs.protocols.outputs.names }}
+        run: |
+          version=$(./build/kerlico-server --version)
+          echo "$version"
+          modules=$(sed -n 's/^kerlico-server [^ ]* (modules: \(.*\))$/\1/p' <<< "$version")
+          diff -u <(jq -r '.[]' <<< "$PROTOCOLS" | sort) <(tr ',' '\n' <<< "$modules" | sort)
+
+  protocols:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        name: List pinned protocol submodules
+        shell: bash
+        run: |
+          names=$(git ls-tree HEAD:protocols | awk '$1 == "160000" {print $4}' | jq -Rnc '[inputs]')
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
+  standalone:
+    needs: protocols
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: ${{ fromJSON(needs.protocols.outputs.names) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PROTOCOL: ${{ matrix.protocol }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git submodule update --init --recursive --depth 1 -- "protocols/$PROTOCOL"
+      - run: cmake -S "protocols/$PROTOCOL" -B build -DKERLICO_SDK_DIR="$GITHUB_WORKSPACE"
+      - run: cmake --build build --parallel 4
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Check the built-in module and example configuration
+        shell: bash
+        run: |
+          server="./build/kerlico-$PROTOCOL-server"
+          "$server" -t -c "protocols/$PROTOCOL/examples/config.json"
+          version=$("$server" --version)
+          echo "$version"
+          [[ "$version" == "kerlico-server "?*" (modules: $PROTOCOL)" ]]
