@@ -52,9 +52,12 @@ int main(int argc, char** argv) {
     (void)::prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
 #endif
 #if defined(__linux__) && defined(__GLIBC__)
-    ::mallopt(M_ARENA_MAX, 2);
-    ::mallopt(M_TRIM_THRESHOLD, 64 * 1024);
-    ::mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+    // Keep 64..256 KiB data-plane slabs inside 4 low-contention arenas to avoid
+    // per-burst mmap/munmap page-fault + IPI TLB shootdown storms, while still
+    // unmapping >= 512 KiB transient spikes directly back to the kernel.
+    ::mallopt(M_ARENA_MAX, 4);
+    ::mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+    ::mallopt(M_MMAP_THRESHOLD, 512 * 1024);
 #endif
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);

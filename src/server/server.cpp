@@ -54,6 +54,12 @@ std::string json_str(const json& obj, const char* key, const char* alt = nullptr
     return {};
 }
 
+bool json_has_str(const json& obj, const char* key) {
+    if (!obj.is_object()) return false;
+    auto it = obj.find(key);
+    return it != obj.end() && it->is_string();
+}
+
 bool json_bool(const json& obj, const char* key, bool fallback = false) {
     if (!obj.is_object()) return fallback;
     auto it = obj.find(key);
@@ -352,7 +358,7 @@ void Server::install_landings(const ServerConfig& config, std::string& error) {
             lcfg.network = json_str(s, "network", "transport");
             if (lcfg.network.empty()) lcfg.network = "tcp";
             lcfg.flow = json_str(s, "flow");
-            if (lcfg.flow.empty() && (lcfg.network == "tcp" || lcfg.network == "raw")) {
+            if (!json_has_str(s, "flow") && (lcfg.network == "tcp" || lcfg.network == "raw")) {
                 lcfg.flow = "xtls-rprx-vision";
             }
             lcfg.xhttp_path = json_str(s, "path", "xhttpPath");
@@ -756,14 +762,15 @@ bool Server::run(const std::string& config_text, std::string& error) {
 
         bool is_xhttp = (opts.network == "xhttp" || opts.network == "splithttp");
         std::string node_flow = json_str(s, "flow");
-        if (node_flow.empty() && !is_xhttp) {
+        if (!json_has_str(s, "flow") && !is_xhttp) {
             node_flow = "xtls-rprx-vision";
         }
 
         auto inbound = std::make_unique<VlessInbound>(node.tag, outbound, stats);
         for (const auto& account : protocol_accounts(node)) {
-            std::string flow = json_str(account.fields, "flow");
-            if (flow.empty()) flow = node_flow;
+            std::string flow = json_has_str(account.fields, "flow")
+                                   ? json_str(account.fields, "flow")
+                                   : node_flow;
             std::string id = json_str(account.fields, "id", "uuid");
             if (!inbound->add_user({account.email, id, flow})) return false;
         }
@@ -775,8 +782,9 @@ bool Server::run(const std::string& config_text, std::string& error) {
         register_user_ops(
             node.tag,
             [ptr, node_flow](const std::string& email, const Settings& us) {
-                std::string flow = setting_of(us, "flow");
-                if (flow.empty()) flow = node_flow;
+                std::string flow = (us.find("flow") != us.end())
+                                       ? setting_of(us, "flow")
+                                       : node_flow;
                 return ptr->add_user({email, setting_of(us, "id", "uuid"), flow});
             },
             [ptr](const std::string& email) { return ptr->remove_user(email); });
