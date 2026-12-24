@@ -1,0 +1,70 @@
+# Kerlico SDK: the shared framework every protocol builds against and the
+# server assembly. Added by the main repository and, standalone, by each
+# protocol repository (see cmake/Kerlico.cmake and docs/architecture.md §5).
+#
+#   kerlico-core      domain types, socket tuning, containers, parallel crypto
+#   kerlico-dns       standalone DNS resolver / listener / FakeDNS
+#   kerlico-outbound  the only dialer: rules, exits, landings, stats
+#   kerlico-ipstack   user-space IPv4/IPv6 TCP/UDP stack
+#   kerlico-lshpack   HPACK for HTTP/2
+#   kerlico-module    ProtocolModule contract + JSON helpers
+#   kerlico-server    config, gRPC API, Server (protocol-agnostic)
+cmake_minimum_required(VERSION 3.21)
+
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/BuildBoringSSL.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/Kerlico.cmake)
+kerlico_build_boringssl()
+
+option(KERLICO_SDK_TESTS "Build the SDK unit tests" OFF)
+
+set(SDK ${CMAKE_CURRENT_SOURCE_DIR})
+set(K ${SDK}/kerlico)
+
+add_library(kerlico-core STATIC ${K}/core/domain.cpp)
+target_include_directories(kerlico-core PUBLIC ${SDK})
+
+add_library(kerlico-json INTERFACE)
+target_include_directories(kerlico-json INTERFACE ${SDK}/third_party)
+
+add_library(kerlico-dns STATIC ${K}/dns/dns.cpp)
+target_link_libraries(kerlico-dns PUBLIC kerlico-core kerlico-json)
+
+add_library(kerlico-outbound STATIC ${K}/outbound/outbound.cpp)
+target_link_libraries(kerlico-outbound PUBLIC kerlico-core kerlico-dns)
+
+add_library(kerlico-ipstack STATIC ${K}/ip_stack/ip_stack.cpp)
+target_include_directories(kerlico-ipstack PUBLIC ${K}/ip_stack)
+target_link_libraries(kerlico-ipstack PUBLIC kerlico-outbound PRIVATE kerlico-crypto)
+
+include(CheckIncludeFiles)
+check_include_files("sys/queue.h" KERLICO_HAVE_SYS_QUEUE_H)
+add_library(kerlico-lshpack STATIC
+  ${SDK}/third_party/lshpack/lshpack.c
+  ${SDK}/third_party/lshpack/deps/xxhash/xxhash.c)
+target_include_directories(kerlico-lshpack
+  PUBLIC ${SDK}/third_party/lshpack
+  PRIVATE ${SDK}/third_party/lshpack/deps/xxhash)
+if(NOT KERLICO_HAVE_SYS_QUEUE_H)
+  target_include_directories(kerlico-lshpack PUBLIC ${SDK}/third_party/lshpack/compat/queue)
+endif()
+target_compile_definitions(kerlico-lshpack PRIVATE XXH_HEADER_NAME="xxhash.h")
+target_compile_options(kerlico-lshpack PRIVATE -w)
+
+add_library(kerlico-module STATIC ${K}/module/module.cpp)
+target_link_libraries(kerlico-module PUBLIC kerlico-outbound kerlico-json)
+
+add_library(kerlico-server STATIC
+  ${K}/server/config.cpp
+  ${K}/server/api.cpp
+  ${K}/server/server.cpp
+  ${K}/server/server_default.cpp)
+target_link_libraries(kerlico-server PUBLIC kerlico-module PRIVATE kerlico-lshpack)
+
+if(KERLICO_SDK_TESTS)
+  kerlico_add_test(core SOURCES ${K}/core/tests/domain.cpp LIBS kerlico-core)
+  kerlico_add_test(dns SOURCES ${K}/dns/tests/dns.cpp LIBS kerlico-dns)
+  foreach(t stats landing_failover default_exit)
+    kerlico_add_test(outbound_${t} SOURCES ${K}/outbound/tests/${t}.cpp LIBS kerlico-outbound)
+  endforeach()
+  kerlico_add_test(config SOURCES ${K}/server/tests/config.cpp LIBS kerlico-server)
+endif()

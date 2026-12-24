@@ -1,48 +1,81 @@
 # Kerlico
 
-多协议代理**服务端**，C++20 从零实现（只做服务端，唯一可执行程序 `kerlico-server`，客户端不在本仓库范围内）。总体设计、支持协议范围与架构图见 [docs/project.md](docs/project.md)。
+A multi-protocol proxy **server**, written in C++20. It builds one executable, `kerlico-server`. Clients are any standard external implementation (Xray, sing-box, Hysteria 2, shadowsocks-rust, mita / mihomo, WireGuard, OpenVPN, …).
 
-连入本服务端的客户端由外部任意标准实现（`Xray`、`sing-box`、`Hysteria 2`、`shadowsocks-rust`、`mita`/`mihomo`、`WireGuard`、`OpenVPN` 等），各入站节点也可按节点级分流规则将流量转发至任意第三方服务端创建的远端落地节点。
+This is the main repository. It holds the SDK every protocol builds against and the integration tests. Each protocol lives in its own repository and is included here as a git submodule.
 
-## 支持协议矩阵
+```mermaid
+flowchart LR
+    subgraph MAIN["kerlico/kerlico"]
+        SDK["sdk/<br/>core · dns · outbound · ip_stack<br/>module contract · server"]
+        BIN["kerlico-server"]
+    end
+    subgraph P["protocol repositories (protocols/*)"]
+        socks & shadowsocks & anytls & mieru & hysteria2 & vless & wireguard & openvpn
+    end
+    P -->|"build against"| SDK
+    BIN --> SDK
+    BIN -->|"links every module"| P
+```
 
-### 服务端入站（11 种组合）
+## Protocols
 
-1. `ss2022`（`2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`，TCP + UDP）
-2. `ss` / `shadowsocks`（经典 AEAD：`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`，TCP + UDP）
-3. `socks5`（`noauth` / `password`，CONNECT + UDP ASSOCIATE）
-4. `vless + tcp + XTLS-Vision + REALITY`（含 `CommandMux` / `XUDP` 与 Linux 内核 `splice()` 零拷贝直通）
-5. `vless + xhttp + REALITY`（HTTP/2 载体，`stream-one` / `packet-up` / `auto`）
-6. `AnyTLS + TLS`（含 UoT v1/v2）
-7. `AnyTLS + ShadowTLS v1/v2/v3`
-8. `mieru`（TCP / UDP 外层载体，与官方 `mita` 互通）
-9. `hy2`（Hysteria 2 QUIC/HTTP3 + UDP Datagram 分片重组 + Salamander 混淆）
-10. `wg`（WireGuard Noise_IKpsk2 + 内置用户态 IPv4/IPv6 TCP/UDP 栈）
-11. `openvpn + tcp`（OpenVPN 2.x TLS-Crypt / AEAD 数据面 + 内置用户态 TCP/UDP 栈）
+| Repository | Server inbound | Landing |
+|---|---|---|
+| [`socks`](https://github.com/kerlico/socks) | SOCKS5 `noauth` / `password`, CONNECT + UDP ASSOCIATE | yes |
+| [`shadowsocks`](https://github.com/kerlico/shadowsocks) | `ss2022` (SIP022 2022-blake3-*) and classic AEAD `ss`, TCP + UDP | yes |
+| [`vless`](https://github.com/kerlico/vless) | `vless + tcp + XTLS-Vision + REALITY`, `vless + xhttp + REALITY`, CommandMux / XUDP | yes |
+| [`anytls`](https://github.com/kerlico/anytls) | `AnyTLS + TLS`, `AnyTLS + ShadowTLS v1/v2/v3`, UoT v1/v2 | yes |
+| [`mieru`](https://github.com/kerlico/mieru) | mieru over TCP / UDP, interoperable with official `mita` | yes |
+| [`hysteria2`](https://github.com/kerlico/hysteria2) | Hysteria 2 (QUIC/HTTP3, UDP datagrams, Salamander) | yes |
+| [`wireguard`](https://github.com/kerlico/wireguard) | WireGuard Noise_IKpsk2 + user-space IPv4/IPv6 stack | yes |
+| [`openvpn`](https://github.com/kerlico/openvpn) | `openvpn + tcp` (TLS-Crypt, AEAD data channel) | no |
 
-### 落地拨号器（8 种协议）
+Landings are named endpoints with ordered failover policies (`landingPolicies`), plus node-level `landingAccess` isolation.
 
-`vless`、`anytls`、`socks`、`ss2022`、`ss`（`shadowsocks`）、`mieru`、`hy2`、`wg`（支持命名端点与固定顺序多落地 `landingPolicies` 故障自动转移，以及节点级 `landingAccess` 权限隔离）。
+## Build
 
-### 核心组件
-
-- `src/dns`（`libkerlico-dns`）：独立 DNS 模块，节点通过出站模块默认调用；支持 `hosts`、`queryStrategy`、RFC 1035 上游（支持经指定出口/落地策略查询与 `TC=1` TCP 回退）、TTL 缓存、FakeDNS（规则匹配前自动还原）与 UDP/TCP 监听。
-- `src/outbound`（`libkerlico-outbound`）：唯一拨号模块、预编译节点级分流规则、TLS SNI / HTTP `Host` 嗅探、有序多落地 failover 与无锁流量统计。
-- `src/server`（`kerlico-server`）：配置校验（`-c <config.json>` / `-t`）与 gRPC over HTTP/2 管理接口（`Users/Add`、`Users/Remove`、`Stats/Get`）。
-
-## 构建与测试
+Use CMake 3.22 or newer, a C compiler, a C++20 compiler, Git, zlib development files and the `openssl` CLI. The SDK builds the vendored BoringSSL during configuration. Its CMake requirement sets the minimum for clean builds.
 
 ```bash
+git clone --recurse-submodules https://github.com/kerlico/kerlico.git
+cd kerlico
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j8
 ctest --test-dir build --output-on-failure
+./build/kerlico-server -v
+./build/kerlico-server -t -c protocols/socks/examples/config.json
+./build/kerlico-server -c config.json      # supply your deployment config
 ```
 
-## 分支说明
+After switching revisions in an existing clone, run `git submodule update --init --recursive` to check out the protocol commits pinned by that revision. Pass `-DKERLICO_WITH_OPENVPN=OFF` at configure time to omit OpenVPN, for example. Use `-v` to list the linked modules. The `-t` check parses the shared configuration without starting protocol modules.
 
-- `main`：C++20 服务端实现。
-- `archive/rust`：旧 Rust 实现历史归档（冻结，不再维护）。
-- `archive/unsupported-combinations`：裁剪前的更早历史归档。
+## Build one protocol
+
+From the main repository root, build a single-protocol server against the SDK in the same checkout. Use this form to test SDK changes before they reach `main`.
+
+```bash
+git submodule update --init --recursive -- protocols/socks
+cmake -S protocols/socks -B build-socks -DKERLICO_SDK_DIR="$PWD"
+cmake --build build-socks -j8
+ctest --test-dir build-socks --output-on-failure
+./build-socks/kerlico-socks-server -v
+```
+
+In a separate protocol checkout, set `KERLICO_SDK_DIR` to the absolute path of a Kerlico checkout or its `sdk/` directory. If unset, CMake fetches `kerlico/kerlico` without protocol submodules. The default ref is `main`. Select a branch or tag containing the SDK with `-DKERLICO_SDK_REF=<ref>`. Use a fresh build directory when switching SDK sources.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): the overall design, covering nodes, exits, multi-landing, DNS, the API, and repository layout.
+- [docs/optimization.md](docs/optimization.md): data-plane techniques, pitfalls and measured baselines.
+- [docs/standards.md](docs/standards.md): repository layout and documentation rules for every Kerlico repository.
+- [docs/plans/](docs/plans/) and [docs/adr/](docs/adr/): work plans and architecture decisions.
+
+## Branches
+
+- `main`: the C++20 server.
+- `archive/rust`: the old Rust implementation (frozen).
+- `archive/unsupported-combinations`: earlier history from before the protocol set was trimmed (frozen).
 
 ## License
 

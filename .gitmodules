@@ -1,0 +1,24 @@
+[submodule "protocols/socks"]
+	path = protocols/socks
+	url = https://github.com/kerlico/socks.git
+[submodule "protocols/shadowsocks"]
+	path = protocols/shadowsocks
+	url = https://github.com/kerlico/shadowsocks.git
+[submodule "protocols/anytls"]
+	path = protocols/anytls
+	url = https://github.com/kerlico/anytls.git
+[submodule "protocols/mieru"]
+	path = protocols/mieru
+	url = https://github.com/kerlico/mieru.git
+[submodule "protocols/hysteria2"]
+	path = protocols/hysteria2
+	url = https://github.com/kerlico/hysteria2.git
+[submodule "protocols/vless"]
+	path = protocols/vless
+	url = https://github.com/kerlico/vless.git
+[submodule "protocols/wireguard"]
+	path = protocols/wireguard
+	url = https://github.com/kerlico/wireguard.git
+[submodule "protocols/openvpn"]
+	path = protocols/openvpn
+	url = https://github.com/kerlico/openvpn.git

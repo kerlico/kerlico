@@ -1,19 +1,19 @@
-# 按需下载的上游只读源码缓存；固定来源记录在 reference/README.md。
-/reference/.upstream/
-
-# 机器清单、凭证及连接资料仅供本地使用，禁止提交。
+# Machine inventories, credentials and connection details stay local.
 /.private/
 
-# 个人环境与本地产物不进入仓库。
+# Personal environment and local artifacts.
 .DS_Store
 .env
 .env.*
 !.env.example
 *.log
-
-# Rust 构建及本地验证产物不提交。
-target/
 __pycache__/
 
-# C++ 构建产物不提交。
+# Build outputs.
 build/
+build-*/
+
+# BoringSSL's Go build helper is vendored source.
+!/sdk/third_party/boringssl/util/build/
+/sdk/third_party/boringssl/util/build/*
+!/sdk/third_party/boringssl/util/build/build.go

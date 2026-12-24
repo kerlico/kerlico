@@ -1,0 +1,492 @@
+# Kerlico Architecture
+
+This is the project's single overall design document. It describes what the project does, which protocol combinations it supports, and the architecture and key details of each part. All architecture diagrams are written in mermaid. The implementation language is C++20.
+
+> Branch conventions: the earlier Rust implementation is archived in full on branch `archive/rust` (and the even older `archive/unsupported-combinations`). The `old` branch is never consulted. The main branch is a from-scratch C++ rewrite, and this document is authoritative for it.
+
+> **Scope (since 2026-12-18): server only.** Clients (local SOCKS5/HTTP entry points, TUN devices, proxy-upstream entry points) are out of scope for this project. Protocol "client" code exists in exactly one case: as a server **landing** (the server acting as a client of that protocol to dial a remote proxy).
+
+## 1. What the project does
+
+The Kerlico server is a multi-protocol proxy server:
+
+- One process runs multiple inbound nodes at once (same or different protocols, different ports and credentials); each node can have its own routing rules and default exit.
+- A unified outbound module does all the dialing.
+- Multiple landings (multiple upstream exit nodes) with automatic failover (no load balancing).
+- A gRPC management API (add/remove users, traffic statistics).
+
+### 1.1 Supported protocol combinations (server inbound / landing)
+
+| # | Combination | Notes |
+|---|-------------|-------|
+| 1 | ss2022 | Shadowsocks 2022 (SIP022: `2022-blake3-aes-128-gcm` / `256-gcm` / `chacha20-poly1305`) |
+| 2 | ss / shadowsocks | Classic Shadowsocks AEAD (SIP004: `aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`, TCP + UDP) |
+| 3 | socks5 | Both password and no-auth authentication |
+| 4 | vless + tcp + XTLS-Vision + REALITY | tcp/raw transport |
+| 5 | vless + xhttp + REALITY | XHTTP (H2) transport |
+| 6 | AnyTLS + TLS | |
+| 7 | AnyTLS + ShadowTLS v1/v2/v3 | |
+| 8 | mieru | Interoperates with the official mita/mihomo |
+| 9 | hy2 | Hysteria 2 |
+| 10 | wg | WireGuard |
+| 11 | openvpn + tcp | TCP outer transport only |
+
+No other combination is supported (the historical implementations are archived in `archive/unsupported-combinations`).
+
+Landings (the server hands the whole stream to a remote proxy) are supported for: VLESS, AnyTLS, SOCKS5, SS2022, SS (AEAD), mieru, Hy2, WireGuard. OpenVPN has no landing capability.
+
+## 2. Overall architecture
+
+### 2.1 Process and module layout
+
+```mermaid
+flowchart TB
+    subgraph SERVER["kerlico-server process (the only executable)"]
+        subgraph NODES["Inbound nodes (multiple, same or different protocols)"]
+            N1["Node A vless:443<br/>rules/outbound"]
+            N2["Node B socks5:1080<br/>rules/outbound"]
+            N3["Node C hy2:8443<br/>rules/outbound"]
+        end
+        SCHED["Dispatch thread<br/>polls each node for ready streams"]
+        OUT["Unified outbound module<br/>sdk/kerlico/outbound"]
+        DNS["DNS module<br/>hosts/upstreams/listeners"]
+        FAKE["FakeDNS / sniffing"]
+        STATS["Stats counters"]
+        API["gRPC management API<br/>Users/Stats"]
+        subgraph EXITS["Five exits (Exit)"]
+            E1["NativeV4/V6"]
+            E2["WarpV4/V6"]
+            E3["Landing → multi-landing policy"]
+        end
+        LAND["Landing client pool<br/>vless/anytls/socks/ss2022/mieru/hy2/wg"]
+    end
+    PEER["Remote proxy client<br/>(any external implementation)"] -->|"Internet: protocol handshake"| NODES
+    NODES --> SCHED --> OUT
+    SCHED --> FAKE
+    FAKE --> OUT
+    OUT --> DNS
+    OUT --> E1 & E2
+    E3 --> LAND --> NET1["Internet<br/>upstream landing nodes"]
+    OUT --> STATS
+    API --> STATS
+```
+
+Key points:
+
+1. **Inbounds never dial**: after authentication a protocol inbound hands off a `Handoff` (node, user, target, byte stream); dialing happens only in the outbound module.
+2. **One process, many nodes**: each node has its own listener, credentials, rules and default exit.
+3. **Landing is one of the outbound module's exits**: behind the `Landing` exit sit the multi-landing policies and multiple named landing endpoints.
+
+### 2.2 Full lifecycle of a stream (server side)
+
+```mermaid
+sequenceDiagram
+    participant C as External proxy client
+    participant I as Inbound node
+    participant S as Dispatch thread
+    participant R as Routing (FakeDNS/sniffing/rules)
+    participant O as Outbound module
+    participant L as Landing policy
+    participant T as Target
+
+    C->>I: Protocol handshake + target request
+    I->>I: Authenticate, parse target
+    I->>S: Handoff(node, user, target, stream)
+    S->>R: Take ready stream
+    R->>R: Restore FakeDNS address (optional) / sniff hostname
+    R->>R: Match node rules in order (domain/full/keyword/regexp/geosite/geoip)
+    R->>R: No match → node default exit, then built-in private-network rule
+    R-->>O: Exit + DialTarget
+    alt Exit = Native/Warp
+        O->>T: Dial directly (once, terminate on failure)
+    else Exit = Landing
+        O->>L: Ordered endpoint list resolved from the policy
+        L->>L: Endpoint 1 fails → endpoint 2 … (only before user data is committed)
+        L-->>O: Established remote stream
+    end
+    O->>T: Bidirectional copy, counted
+    T-->>C: Return traffic written back via the same node
+```
+
+### 2.3 The five exits and default selection
+
+| Node choice | Target | Native connectivity on host | Exit |
+|---|---|---|---|
+| Manual (any) | Any | Any | The specified exit |
+| Default | Has IPv4 | Has v4 | NativeV4 |
+| Default | Has IPv4 | No v4 | WarpV4 |
+| Default | IPv6 only | Has v6 | NativeV6 |
+| Default | IPv6 only | No v6 | WarpV6 |
+
+Once an exit is chosen it is **dialed exactly once**; on failure the stream ends. There is no automatic fallback between exits. `Landing` is used only when a rule or the node explicitly selects it.
+
+```mermaid
+flowchart LR
+    F["Handoff"] --> P1{"Target is an IP literal?"}
+    P1 -->|"No / UDP session"| SN{"Hostname sniffed?"}
+    SN -->|"Yes"| RU["rule_host"]
+    P1 -->|"Yes"| NR["No rule hostname"]
+    SN -->|"No"| NR
+    RU & NR --> M{"Match node rules in order"}
+    M -->|"Hit"| CH["Rule OutboundChoice"]
+    M -->|"Miss"| FB["Node default OutboundChoice"]
+    CH & FB --> PV{"Private / local address?"}
+    PV -->|"Yes"| NAT["Native, same family"]
+    PV -->|"No"| FIN["Exit"]
+    FIN --> D{"Exit?"}
+    D -->|"NativeV4/V6"| DN["Native dial"]
+    D -->|"WarpV4/V6"| DW["WARP tunnel"]
+    D -->|"Landing"| DL["Landing policy → named endpoint → failover"]
+```
+
+## 3. Multi-landing extension (core new feature)
+
+### 3.1 Configuration model
+
+```json
+{
+  "landings": {
+    "hk-socks-a": { "protocol": "socks", "address": "203.0.113.10", "port": 1080, "settings": { "user": "u", "pass": "p" } },
+    "hk-socks-b": { "protocol": "socks", "address": "203.0.113.11", "port": 1080, "settings": { } },
+    "us-vless":   { "protocol": "vless", "address": "198.51.100.5", "port": 443, "settings": { "id": "...", "security": "reality", "flow": "xtls-rprx-vision", "serverName": "www.example.com", "publicKey": "...", "shortId": "12ab" } }
+  },
+  "landingPolicies": {
+    "pool-a": { "targets": ["hk-socks-a", "hk-socks-b", "us-vless"] }
+  },
+  "defaultLandingPolicy": "pool-a"
+}
+```
+
+Node-level permissions and defaults:
+
+```json
+{
+  "tag": "node1",
+  "protocol": "socks",
+  "listen": "0.0.0.0",
+  "port": 1080,
+  "outbound": "default",
+  "landingPolicy": "pool-a",
+  "landingAccess": ["pool-a", "hk-socks-b"],
+  "rules": [
+    { "geosite": ["netflix"], "outbound": "landing:pool-a" },
+    { "domain": ["example.com"], "outbound": "landing:hk-socks-b" }
+  ]
+}
+```
+
+Extended values for a rule's `outbound`:
+
+- `default` / `native-v4` / `native-v6` / `warp-v4` / `warp-v6`: unchanged.
+- `landing`: uses the node's `landingPolicy`; if unset, the global `defaultLandingPolicy`; if neither exists, the stream fails.
+- `landing:<name>`: references a landing policy or a single landing endpoint by name. Names are globally unique (a policy and an endpoint may not share a name).
+
+### 3.2 Resolution and permission model
+
+```mermaid
+flowchart TB
+    CFG["Config parsing"] --> EP["landings: named endpoint registry<br/>checks: unique names, protocol compiled in, port≠0"]
+    CFG --> POL["landingPolicies: named policies<br/>checks: targets non-empty and all exist, no clash with endpoint names"]
+    CFG --> DEF["defaultLandingPolicy: global default<br/>check: must point to an existing policy"]
+    CFG --> NODE["Per node: landingPolicy / landingAccess"]
+    NODE --> CHK1{"Node landingPolicy<br/>set?"}
+    CHK1 -->|"No, global default exists"| OK1["Use global default"]
+    CHK1 -->|"No, no default"| BARE["Bare landing on this node fails"]
+    NODE --> CHK2{"landingAccess set?"}
+    CHK2 -->|"Not set"| ALL["All policies and endpoints allowed"]
+    CHK2 -->|"Set"| STRICT["Only listed names allowed;<br/>empty list = no landing at all"]
+    CHK2 -->|"Invalid name"| REJECT["Startup fails (no silent fallback)"]
+    EP & POL --> REG["Registry inside the outbound module<br/>(endpoint → dial function + settings + associated pool)"]
+    DEF --> REG
+```
+
+Permission boundaries:
+
+1. **The inbound node is the authentication boundary.** Users belong only to a node; adding or removing users via the API affects only that node.
+2. **User or protocol settings cannot select a landing.** Only server administrator configuration (node-level fields and rules) can.
+3. **Landing credentials never leak**: not into logs, not into the API, not into error messages (errors only say "landing dial failed").
+4. **A node may only use the policies/endpoints it is authorized for**; unauthorized names are rejected at startup.
+5. **Recursion guard**: a landing client's transport dial may never select any `Landing` (the landing runtime with `landing_allowed=false` is kept and generalized to multiple landings).
+6. **The management API only reads traffic and adds/removes users**; it cannot change landings, rules or DNS.
+
+### 3.3 Failover (no load balancing)
+
+```mermaid
+flowchart TB
+    subgraph POLICY["policy: [e1, e2, e3] (fixed order)"]
+        T1["TCP, per connection"] --> L1{"land(e1) succeeds?"}
+        L1 -->|"Yes"| C1["report_connect(success)<br/>bind e1, start copying"]
+        L1 -->|"No"| L2{"land(e2) succeeds?"}
+        L2 -->|"Yes"| C1
+        L2 -->|"No"| L3{"land(e3) succeeds?"}
+        L3 -->|"Yes"| C1
+        L3 -->|"No"| FAIL["All failed<br/>report_connect(failure), stream ends"]
+        C1 --> MID["Failure during copy: no switch, no replay<br/>stream ends"]
+    end
+```
+
+- **TCP**: user data is committed only after `land()` succeeds and `report_connect(success)` has been sent to the inbound; until then each endpoint is tried in order. Once copying starts, a mid-stream failure never triggers a switch.
+- **UDP (bridged landings, no shared association)**: a UDP session (keyed by node/user/source/target) is bound to the endpoint of its first successful `land()`; once bound it never switches mid-session. The session resets after 300 seconds idle, and re-selection again follows the fixed order (bad endpoints are not remembered; there are no active health checks).
+- **UDP (shared-association landings: SOCKS5/AnyTLS/Hy2/SS2022/mieru/WireGuard)**: the association is attempted in order before the first datagram is committed; once bound it never switches mid-session.
+- **Always fixed order**: no round-robin, no weights, no randomization.
+- **DNS over landing**: a policy name resolves to its ordered endpoints, and each endpoint gets one DNS exchange attempt.
+
+### 3.4 Statistics
+
+Counter names follow the Xray style:
+
+```text
+user>>>email>>>traffic>>>uplink / downlink
+inbound>>>node>>>traffic>>>uplink / downlink
+outbound>>>exit-name>>>traffic>>>uplink / downlink      (native-v4/native-v6/warp-v4/warp-v6/landing)
+outbound>>>landing>>>endpoint>>>name>>>traffic>>>uplink / downlink   (extra breakdown per endpoint name)
+```
+
+When a stream is established, `Traffic::bind` fetches 6 atomic counter handles; the data path then accumulates without locks.
+
+## 4. Server component details
+
+### 4.0 Node granularity: one node = one combination of protocol × TCP/UDP × IPv4/IPv6
+
+An inbound node is the smallest deployment unit. A node carries exactly **one** fixed combination:
+
+- **One protocol** (vless / socks5 / ss2022 / …)
+- **One transport** (TCP or UDP): TCP and UDP protocols get separate nodes
+- **One address family** (listens on IPv4 only or IPv6 only; v6 listeners set `IPV6_V6ONLY`)
+
+To accept both families, or both TCP and UDP for the same protocol, create multiple nodes. Each node has its own port, credentials, rules and default exit; credentials are not reused across nodes. Every "node" below refers to such a single-combination node.
+
+Outbound is not bound by this constraint: one of the five exits is chosen per stream for each node, and the v4/v6 in an `Exit` is the **dial address family**, unrelated to the family the inbound listens on. A stream from a v4 node can perfectly well leave through a v6 exit, and vice versa.
+
+```mermaid
+flowchart LR
+    subgraph IN["Same server process"]
+        direction TB
+        A["Node: vless-tcp-v4<br/>listen 0.0.0.0:443"]
+        B["Node: vless-tcp-v6<br/>listen [::]:443"]
+        C["Node: hy2-udp-v4<br/>listen 0.0.0.0:8443"]
+        D["Node: socks-tcp-v4<br/>listen 0.0.0.0:1080"]
+    end
+    A & B & C & D --> OUT["Unified outbound module<br/>per each node's own rules/default<br/>assigns NativeV4/V6, WARP or Landing freely"]
+```
+
+### 4.1 Module diagram
+
+```mermaid
+flowchart LR
+    subgraph CORE["Server core"]
+        SRV["Server"]
+        SRV --> ND["Node{tag, protocol, transport,<br/>listen_family, inbound, rules,<br/>outbound, sniff, landing_policy,<br/>landing_access}"]
+        SRV --> OB["Outbound"]
+        SRV --> ST["Stats"]
+        SRV --> DM["dns::Config"]
+        SRV --> RT["runtime contexts<br/>(main / landing)"]
+    end
+    subgraph PROTO["Protocol inbounds (one instance per node)"]
+        direction TB
+        V["vless"] & A["anytls"] & S["socks"] & M["mieru"] & H["hy2"] & SS["ss2022"] & WG["wireguard"] & OVPN["openvpn"]
+    end
+    ND -.->|"Accept::accept → Handoff"| PROTO
+    PROTO -->|"Handoff"| SCHED["dispatch"]
+    SCHED --> OB
+    OB --> NATX["Native TCP/UDP"] & WARPX["WARP tunnel"] & LANDX["Multi-landing registry"]
+```
+
+### 4.2 Nodes and rules
+
+- A node carries exactly one "protocol × TCP/UDP × v4/v6" combination (see 4.0). To cover more combinations for the same protocol, create more nodes, each with its own port and credentials.
+- Rules belong only to nodes and are matched in order. `geosite:`, `geoip:`, `domain:`, `full:`, `keyword:`, `regexp:`, `geoip:!` and `ext:` use the same syntax as Xray.
+- The match target is the hostname/IP; URL paths, ports and sources are not matched.
+- No match → the node's default `OutboundChoice`. The built-in private-network rule is applied after user rules.
+- FakeDNS addresses are restored before rules are evaluated; sniffing only fills in the hostname and never changes the dial IP.
+
+### 4.3 UDP sessions and exit stickiness
+
+```mermaid
+flowchart TB
+    U["UDP Handoff (node, user, peer, host, port)"] --> K["Session key"]
+    K --> T["udp::Table"]
+    T --> FST{"First route selection?"}
+    FST -->|"Yes"| SEL["Rules/default pick Exit (+ landing endpoint)<br/>shared with concurrent packets via OnceLock"]
+    FST -->|"No"| KEEP["Reuse the session's first selection<br/>reset after 300s idle"]
+    SEL & KEEP --> DP["Outbound dials per Exit<br/>Native: shared local socket<br/>Landing: shared association"]
+```
+
+### 4.4 Standalone DNS module (`sdk/kerlico/dns`)
+
+- DNS is a standalone module, `libkerlico-dns` (`sdk/kerlico/dns`). Every inbound node calls it by default through `Outbound` (a node can also override the `dns` config individually).
+- `queryStrategy`: `UseIP` / `UseIPv4` / `UseIPv6`. Exact `hosts` matches take precedence; on a hit no upstream is queried.
+- RFC 1035 wire-format engine (EDNS0, CNAME chain following, validation of backward compression pointers, automatic TCP fallback on UDP `TC=1`, TTL cache).
+- Each upstream has its own `OutboundChoice` (including ordered failover via `landing` / `landing:<name>`). It can listen on UDP+TCP to serve DNS externally. With FakeDNS enabled, A/AAAA answers are assigned deterministically from the fake pools (`198.18.0.0/15` / `fc00::/18`) and automatically restored before node rules are matched.
+- Landings are not resolved locally: when a rule or node selects `Landing`, no local DNS query is made (the target hostname is passed to the remote as-is, except for the WireGuard landing, which resolves it to an IP with the server's DNS). Route selection and dialing for the same stream reuse a single DNS lookup result.
+
+### 4.5 Management API (gRPC over HTTP/2)
+
+Only three methods: `Users/Add`, `Users/Remove`, `Stats/Get`. Hand-written HTTP/2 + HPACK, no TLS; listening on loopback only is recommended. It cannot modify landings, rules, DNS or nodes.
+
+## 5. C++ project structure (server only)
+
+The project is one main repository (`github.com/kerlico/kerlico`) plus one repository per protocol. The main repository holds the SDK (`sdk/`), the integration tests (`tests/`) and the docs. Each `protocols/<name>` directory is a git submodule pointing at `github.com/kerlico/<name>`.
+
+```mermaid
+flowchart TB
+    subgraph MAIN["kerlico/kerlico"]
+        subgraph SDK["sdk/"]
+            CORE["kerlico/core<br/>kerlico-core"]
+            DNS["kerlico/dns<br/>kerlico-dns"]
+            OUT["kerlico/outbound<br/>kerlico-outbound"]
+            IPS["kerlico/ip_stack<br/>kerlico-ipstack"]
+            MOD["kerlico/module<br/>kerlico-module<br/>ProtocolModule + ModuleRegistry"]
+            SRV["kerlico/server<br/>kerlico-server<br/>config / gRPC API / Server"]
+            APP["kerlico/app/main.cpp"]
+            CM["cmake/<br/>Kerlico.cmake / KerlicoSdk.cmake"]
+        end
+        GEN["generated kerlico-modules<br/>builtin_modules()"]
+        BIN["kerlico-server-bin<br/>output: kerlico-server"]
+        IT["tests/<br/>server + api integration"]
+    end
+    subgraph PROTOS["protocols/* (submodules, one repo each)"]
+        P["socks / shadowsocks / anytls / mieru /<br/>hysteria2 / vless / wireguard / openvpn"]
+    end
+    DNS --> CORE
+    OUT --> CORE & DNS
+    IPS --> OUT
+    MOD --> OUT
+    SRV --> MOD
+    P -->|"links"| MOD
+    P -.->|"kerlico_add_protocol()"| GEN
+    GEN --> MOD
+    BIN --> SRV & GEN
+    BIN --> APP
+    IT --> SRV & GEN
+```
+
+The executable and the integration tests both link the server library and generated registry. The server reaches protocols through the module contract. No SDK header names a protocol.
+
+### 5.1 The SDK (`sdk/`)
+
+| Path | Target | Contents |
+|---|---|---|
+| `sdk/kerlico/core` | `kerlico-core` | domain types (`Destination`, `Exit`, `OutboundChoice`, `Settings`), socket tuning, `AlignedRawBuf` / flat containers, `parallel_crypto.hpp` |
+| `sdk/kerlico/dns` | `kerlico-dns` | standalone DNS: hosts, RFC 1035 upstreams, TTL cache, FakeDNS, UDP/TCP listeners |
+| `sdk/kerlico/outbound` | `kerlico-outbound` | the only dialer: rules, exits, landings + failover, sniffing, stats |
+| `sdk/kerlico/ip_stack` | `kerlico-ipstack` | user-space IPv4/IPv6 TCP/UDP stack (wireguard, openvpn) |
+| `sdk/kerlico/module` | `kerlico-module` | `ProtocolModule`, `InboundSpec`, `LandingSpec`, `InboundNode`, `ModuleRegistry`, `modjson::` helpers |
+| `sdk/kerlico/server` | `kerlico-server` | `ServerConfig`, gRPC API, `Server` (protocol-agnostic) |
+| `sdk/kerlico/app/main.cpp` | — | the `main()` every server binary uses |
+| `sdk/third_party` | `kerlico-crypto`, `kerlico-ssl`, `kerlico-json`, `kerlico-lshpack` | BoringSSL, nlohmann JSON, ls-hpack |
+| `sdk/cmake` | — | `KerlicoDefaults.cmake`, `Kerlico.cmake` (helpers), `KerlicoSdk.cmake` (SDK locator for protocol repos), `BuildBoringSSL.cmake` |
+
+Headers are included root-relative: `#include "kerlico/outbound/outbound.hpp"`.
+
+### 5.2 Protocol repositories (`protocols/<name>`)
+
+| Directory | Repository | Config aliases | Landing | Private third-party |
+|---|---|---|---|---|
+| `protocols/socks` | `kerlico/socks` | `socks`, `socks5` | yes | — |
+| `protocols/shadowsocks` | `kerlico/shadowsocks` | `ss2022`, `ss`, `shadowsocks` | yes | BLAKE3 |
+| `protocols/anytls` | `kerlico/anytls` | `anytls` | yes | — |
+| `protocols/mieru` | `kerlico/mieru` | `mieru` | yes | — |
+| `protocols/hysteria2` | `kerlico/hysteria2` | `hy2`, `hysteria2` | yes | lsquic |
+| `protocols/vless` | `kerlico/vless` | `vless` | yes | — (uses SDK ls-hpack) |
+| `protocols/wireguard` | `kerlico/wireguard` | `wg`, `wireguard` | yes | — (uses `kerlico-ipstack`) |
+| `protocols/openvpn` | `kerlico/openvpn` | `openvpn` | no | — (uses `kerlico-ipstack`) |
+
+The [repository standard](standards.md#13-protocol-repositories-only) defines the protocol layout. Each repository supplies its own module, tests, example configuration and design document.
+
+### 5.3 The module contract
+
+```mermaid
+sequenceDiagram
+    participant M as main()
+    participant S as Server
+    participant R as ModuleRegistry
+    participant P as protocol module.cpp
+    participant O as Outbound
+    M->>S: run(config_text)
+    S->>S: ServerConfig::parse
+    loop every landing endpoint
+        S->>R: find(endpoint.protocol)
+        R-->>S: ProtocolModule
+        S->>P: make_landing(LandingSpec)
+        P-->>S: LandFn
+        S->>O: add_landing_endpoint
+    end
+    loop every inbound node
+        S->>R: find(node.protocol)
+        S->>P: make_inbound(InboundSpec, Outbound, Stats)
+        P-->>S: InboundNode (+ UserOps)
+    end
+```
+
+- The server uses one entry point per protocol: `const kerlico::ProtocolModule& kerlico::modules::<name>()`. Its `src/module.cpp` turns node / landing JSON into the protocol's own objects; nothing else in the repository is called by the server.
+- `kerlico_add_protocol(NAME <name> TARGET <target>)` records the module. `kerlico_add_module_registry()` generates `builtin_modules()` over every recorded module, so adding a protocol never edits server code.
+- An unknown inbound alias fails startup with `protocol not compiled: <alias>`. An unknown landing alias fails with `landing protocol not compiled: <alias>`.
+
+### 5.4 Builds
+
+```mermaid
+flowchart LR
+    subgraph FULL["main repo build"]
+        A1["CMakeLists.txt"] --> A2["add_subdirectory(sdk)"]
+        A1 --> A3["add_subdirectory(protocols/*)"]
+        A3 --> A4["kerlico_add_module_registry()"]
+        A4 --> A5["kerlico-server<br/>enabled modules"]
+    end
+    subgraph SOLO["protocol repo build"]
+        B1["CMakeLists.txt<br/>PROJECT_IS_TOP_LEVEL"] --> B2["cmake/KerlicoSdk.cmake<br/>KERLICO_SDK_DIR or FetchContent"]
+        B2 --> B3["add_subdirectory(sdk)"]
+        B1 --> B4["kerlico_add_module_registry()"]
+        B4 --> B5["kerlico-#lt;name#gt;-server<br/>one module"]
+    end
+```
+
+The root `CMakeLists.txt` adds the SDK once and visits the enabled submodules in `KERLICO_PROTOCOLS` order. Git records the commit for each `protocols/<name>` path. Run `git submodule update --init --recursive` after switching revisions. An enabled module needs a populated checkout. Disable one with `-DKERLICO_WITH_<NAME>=OFF`. The API integration test needs SOCKS. The server integration test also needs Shadowsocks.
+
+A standalone build produces `kerlico-<name>-server` using the same entry point and config format. `cmake/KerlicoSdk.cmake` first checks `KERLICO_SDK_DIR` for a local checkout or its `sdk/` directory. Use this option for unmerged SDK changes. Otherwise `FetchContent` shallow-clones `KERLICO_SDK_GIT_URL` (default `https://github.com/kerlico/kerlico.git`) at `KERLICO_SDK_REF` (default `main`) without submodules. The selected branch or tag must contain `sdk/`.
+
+### 5.5 General
+
+- Module boundaries: protocol inbounds never dial, there is one outbound, and landing clients are only used by the server.
+- No client: no local SOCKS5/HTTP front end, no TUN entry point, no `kerlico-client` executable. Clients are any external implementation (official mita, Xray, sing-box, …).
+- TLS/crypto: BoringSSL (built once per build tree at configure time, imported target); BLAKE2s (WireGuard) is implemented in-house per RFC 7693; lsquic (MIT) is the QUIC/HTTP3 stack for hy2.
+
+## 6. Current implementation status and data-plane optimization
+
+```mermaid
+flowchart LR
+    P1["Stage 1: core skeleton and standalone DNS<br/>libkerlico-core / libkerlico-dns /<br/>libkerlico-outbound"] --> P2["Stage 2: protocol modules<br/>generated registry and gRPC API"]
+    P2 --> P3["Stage 3: multi-host overseas cross-implementation interop<br/>Xray / sing-box / Hysteria2 /<br/>ss-rust / mita / WG / OpenVPN"]
+    P3 --> P4["Stage 4: data-plane performance optimization for all protocols<br/>Linux splice zero-copy / zero-allocation AEAD /<br/>recvmmsg batching / ring buffers"]
+```
+
+The full build includes the combinations in §1.1, VLESS `CommandMux (0x03 / XUDP)`, standalone DNS with FakeDNS and UDP/TCP listeners, sniffing and the gRPC management API. The [split plan](plans/2026-12-24-protocol-repository-split.md) tracks build verification.
+
+### 6.1 Protocol fidelity and data-plane performance architecture
+
+For every protocol combination, **the wire format, handshake and credential semantics follow the official implementation, while the internal data plane is deeply optimized for high throughput and low CPU/memory usage** (the cross-protocol low-level algorithms, zero-copy pipelines, C++20 micro-architecture techniques and the kernel `io_uring`/GSO/GRO optimization methodology are covered in [`docs/optimization.md`](optimization.md)):
+
+| Protocol | Authoritative wire-format reference | Key data-plane optimizations |
+|---|---|---|
+| ss2022 / ss | Shadowsocks 2022 (SIP022) and classic AEAD (SIP004) specs / shadowsocks-rust | TCP sends and receives with `AlignedRawBuf`; SIP022 chunks are at most 65535 B, classic AEAD chunks at most 16383 B. The receiver reserves room for the full wire frame and decrypts directly into the caller's buffer. Uses BLAKE3 context reuse and SIMD (AVX2/SSE4.1/NEON), HKDF-SHA1 classic subkey derivation, CoW user snapshots and in-place zero-copy UDP encapsulation. SIP022: uniform `SO_LINGER` stream close and a 60s two-generation window (inline fixed-length salt keys with zero heap allocation + automatic rotation on UDP idle). Classic SS: silent drain on failure to resist probing, coalesced first packet for landings (with a 50ms fallback for server-speaks-first protocols), a standalone capacity-driven ping-pong Bloom filter for TCP anti-replay, 300s bidirectional idle reclaim (downlink-only streams are not cut) and `reply_salt != request_salt` anti-reflection |
+| socks5 | RFC 1928 / RFC 1929 | `InboundStream` exposes the underlying fd so Linux uses a kernel `splice()` zero-copy pipe; zero-copy UDP encapsulation with a two-segment `iovec` `sendmsg`, same-source-IP check against the control connection, 15s handshake timeout, 300s bidirectional idle reclaim for UDP ASSOCIATE, and the relay fd is closed only after the receive thread has exited |
+| vless | Xray-core (VLESS / XUDP / REALITY / Vision / XHTTP) | Inline `EVP_AEAD_CTX` TLS 1.3 record engine with zero heap indirection (little-endian `bswap64` nonces; in-place zero-copy encryption/decryption with `EVP_AEAD_CTX_seal_scatter` / `sealv` / `open_gather`; batched sequence-number claiming via `claim_{write,read}_sequences` unlocks lock-free multi-core parallel AEAD on `ParallelCryptoPool`); non-zeroing `AlignedRawBuf` send/receive buffers (REALITY grows them on demand from `32 KiB -> 256 KiB` on both sides; when the tail cannot fit a maximum-size record only the partial frame is moved forward, the buffer is never grown just to retain an already-consumed prefix, and the handshake buffer is released as soon as the handshake completes) and single blocking reads with `SO_RCVTIMEO`; after Vision `kCommandEnd` the plaintext view decrypted in place is consumed directly. A threadless `VlessRelayReactor` with `4..16` adaptive shards (macOS `kqueue`; on Linux a zero-dependency true-proactor `io_uring` with `SINGLE_ISSUER\|DEFER_TASKRUN` + Fixed Files + an L2-resident `PBUF_RING` + multishot `IORING_OP_RECV` + cancel-first flushing and `256 KiB/64 KiB` high/low-watermark backpressure hysteresis, with automatic fallback to `epoll`) takes connections over from `Outbound::dial_native` without threads via `try_adopt_native_tcp_fd` / `try_adopt_native_udp_fd`. Vision uses zero-allocation `seal_write_into` and `filter_tls` in `8171B` chunks (a single write of a large ordinary plaintext block switches straight to `kCommandEnd` and destroys/frees the `VisionCodec` on the spot). Once both directions enter `kCommandDirect`, Linux prefers in-kernel zero-wakeup passthrough via zero-dependency native **eBPF `SOCKHASH` (`BPF_SK_SKB_STREAM_VERDICT` + `SO_COOKIE` + atomic byte counters; falls back automatically with `KERLICO_NO_SOCKMAP=1` or without privileges)** (on half-close it falls back losslessly to draining through a 256 KiB pipe with `::splice()`). Steady-state outer TLS 1.3 downlink uses `PBUF_RING` / 8-slot `128 KiB` `::readv` with in-place multi-core parallel `seal_inplace_at_seq` + non-blocking `sendmsg` (each direction is fed only by multishot `RECV`; the writable callback only drains the backlog, and half-close happens only after the send queue is fully flushed); uplink does 16-record in-place multi-core parallel `open_inplace_at_seq` with scatter `::writev` (stops at a short read, no redundant `EAGAIN`). XHTTP HTTP/2 uses `16375B`-aligned fragmentation (`16375+9=16384B` fills a TLS 1.3 record exactly, eliminating the doubling of 9 B fragment records) + multi-core parallel `seal_two_into_at_seq` coalesced into a single `::send`; a strictly enforced `1.5 MiB` H2 receive flow-control window (violations get `GOAWAY(FLOW_CONTROL_ERROR)` and a disconnect); a `FlatHashMap` + single-slot MRU stream table; copy-free frame-view parsing; `DirectDataSink` direct uplink writes and a threadless `VlessXhttpReactorSession` downlink (with `PacketUp` `2 MiB/8 MiB` backpressure caps); batched 26 B two-level `WINDOW_UPDATE`; and a zero-allocation `PacketUp` `AlignedRawBuf` path. `CommandMux (0x03 / XUDP)`: zero-copy `MuxFrameView` decoding, pre-encoded binary reply-header templates, a binary `MuxTargetKey` `FlatHashMap`+MRU, and threadless native socket adoption for both TCP and UDP (eliminating one thread per UDP leg and one `futex` wakeup per packet). Combined with an immutable `UserSnapshot` for lock-free user authentication, a 16-shard zero-false-positive `RealityReplayFilter` `ClientHello` anti-replay fallback filter, and a `CompactWorkerPool` that bounds in-flight handshakes. Fully preserves REALITY's 24 B encrypted fatal alert, startup post-handshake probing of the target site, the 15s request-header timeout, 300s bidirectional idle reclaim and XUDP `GlobalID` FullCone behavior |
+| anytls | enfein/anytls, shadow-tls (v1/v2/v3) | `[7B frame header + payload]` written as a single TLS record, non-blocking mux to avoid head-of-line deadlock, `CmdSynAck` deferred until the dial completes, 300s bidirectional idle reclaim (safe for long-lived downlink-only connections) and session-pool reuse for landings; ShadowTLS v3 supports TLS 1.3 `HelloRetryRequest` and untampered fallback on TLS 1.2 downgrade |
+| mieru | Official enfein/mieru `docs/protocol.md` | Calls BoringSSL's fused-assembly `chacha20_poly1305_seal/open` directly (no `EVP_AEAD_CTX` init/zeroing overhead) + a 16 KiB SIMD `ChaCha20` batched thread-private CSPRNG pool + 4-way transposed NEON/SSE2 and 8-way transposed AVX2 batched `HChaCha20` and 32B-metadata `ChaCha20-Poly1305` (unrolled 3-block radix-$2^{44}$ 128-bit `Poly1305` MAC + clustering of cross-client multi-port master keys `WindowKeyEntry*` to fill all 8 lanes + 8/4-way SIMD batch sealing at the egress of the Reactor's pending-ACK queue + 1..3 tail-packet mask padding for 100% SIMD coverage with zero scalar fallback) + TCP $2^{64}$ subkey-cached `StreamAead` (with `seal_frame_inplace`, 8/4-way SIMD streaming metadata batch sealing `seal_meta32_stream_batch` + batched nonce reservation for multi-core parallel in-place encryption on `ParallelCryptoPool`, and 16-frame look-ahead header stripping with multi-core parallel in-place decryption) and the UDP `PacketSubkeyAead` that shares one subkey across both segments of a packet (in-place / `open_gather` decryption with no intermediate buffer); `SHA256_TransformBlocks` hardware-midstate batched `UserHintHasher` and register-level pre-keyed PBKDF2; lock-free three-window key snapshots + peer-IP affinity prediction and a function-pointer direct-call SoA user directory; period-32 track + 5-level parallel-prefix SIMD/CPUID BMI2 zero-allocation low-entropy encoding/decoding; two-level open-addressing flat tables + Reactor/Reader thread-private 2-way set-associative lock-free raw-pointer session caches for $O(1)$ dispatch (resistant to multi-port birthday collisions; no `std::shared_ptr` atomic refcount modifications in steady state); a 64-shard 16-way SIMD anti-replay table; power-of-two ring sequence windows / bitmap reassembly windows; `alignas(64)` no-zero-init `AlignedRawBuf` / stack-inline no-default-construction `SmallVec<T, N>` / `ContiguousByteRing` + zero-copy direct writes into a blocked reader thread's buffer (Parked-Reader Direct Copy) + the refcounted zero-copy wire-frame pool `RefWireSlabPool` (page lifetimes shared by the `flights_` retransmit window, the async send pool and Linux `IORING_OP_SENDMSG_ZC` NIC-DMA zero-copy two-phase `F_MORE`/`F_NOTIF`; plaintext is recovered by in-place decryption only on rare packet loss); `alignas(64)` full-duplex lock decoupling; register-direct writing/decoding of 32B metadata and fixed-sum random-split UDP padding (making full-packet fragments equal-length to unlock Linux `UDP_SEGMENT` GSO super-datagram send offload, with automatic fallback to `sendmmsg`; the receiver likewise enables Linux `UDP_GRO` zero-copy super-datagram slicing); a **zero-third-party-dependency dual backend on the native Linux `io_uring` UAPI** (dynamically negotiates `SINGLE_ISSUER \| COOP_TASKRUN` and falls back seamlessly to `epoll`/`sendmmsg` on old kernels or under container `seccomp` blocking: `NativeRelayShard` memory-based submission with zero `epoll_ctl` + batched same-link multi-stream `IORING_OP_READV` with in-place encryption and 16-stream batched UDP `IORING_OP_RECV`; the UDP Reactor's multi-session uplink `IORING_OP_WRITEV` and ACK-reply `IORING_OP_SENDMSG` batched into a single `io_uring_enter`; UDP downlink `>= 16 KiB` GSO super-datagrams sent with `IORING_OP_SENDMSG_ZC` DMA zero-copy); a `4..16` adaptive-shard event-driven threadless native TCP forwarder `NativeRelayReactor` (receives `target_fd` from `Outbound::dial_native` once the dial completes; macOS `kqueue` / Linux `io_uring`+`epoll` with same-link shard affinity + **TCP downlink 8-segment `256 KiB` `::readv` reading directly into `tcp_tx_buf_` with reserved header space, in-place multi-core parallel encryption + multi-stream `tcp_cork` clustering** + **TCP uplink 16-frame look-ahead on `in.buf` with in-place multi-core parallel decryption, slices scattered directly via `::writev` across `MSG_DONTWAIT` boundaries, bypassing `pipe_` with zero user-space copies** + **UDP uplink `1.0 ms / 64 KiB` adaptive streaming micro-aggregation into `::writev` with zero delay for the first interactive packet**; no per-stream forwarding thread and no condition-variable context switches); TCP multi-shard clustering + single-buffer L2-hot Flat-Combining (`thread_local` condition-variable reuse); UDP multi-packet window batch claiming + a 96B compact-slot asynchronous Flat-Combining send pool; 64-bit fixed-point **BBRv3** (`minmax` filter + ACK-aggregation compensation + high-loss `inflight_hi`) + **RFC 8985 RACK-TLP** tail-loss probing + multi-round poll-free draining + Reactor thread-private lock-free adaptive ACK decimation / 1.5ms piggybacked ACKs + `kqueue`/`ppoll` microsecond wakeups and a batched UDP Reactor driven by a 4-ary timer heap (Linux `SO_REUSEPORT` `1..8` shards + `recvmmsg`/`sendmmsg`); zero-allocation binary inner UDP frame templates and a bounded reusable worker pool (fully preserving the graceful-close and bidirectional idle-reclaim semantics of upstream `#332` / `44524e35` / `b99dde99`) |
+| hy2 | Official apernet/hysteria protocol docs | `lsquic` user-space **BBRv3** enabled by default (`LSQUIC_CC_BBR3` + `Medium` loss level + pacing; `congestion`/`lossMode` configurable), contiguous 2-span `RingBuffer` (automatically reclaimed when idle) + true flow-control backpressure via `lsquic_stream_wantread` + zero-copy flushing via `lsquic_stream_writev`, low-residency 2 MiB/512 KiB flow-control windows, Linux `recvmmsg`/`sendmmsg` batched I/O, Salamander `-8B` MTU adjustment and isolation of unknown H3 streams |
+| wg | RFC 8436 / WireGuard whitepaper | Shared `libkerlico-ipstack` (RFC 9293 zero-window persist probes, `SND.WL1/WL2`, dispatch after the three-way handshake, RFC 6298 1s initial RTO), `TransportKeys` keeps a resident cached `EVP_AEAD_CTX`, 120s proactive rekey / 180s key expiry / two key slots / Type 3 `CookieReply` and `MAC2` |
+| openvpn | OpenVPN 2.x TCP transport and control/data frame formats | Shared `libkerlico-ipstack`, `EVP_AEAD_CTX_seal_scatter` writes reuse the send buffer, seamless renegotiation via hourly `key_id` soft reset with two data-key slots, 8-frame sliding retransmit window on the control channel, anti-spoofing of inner IPv4/IPv6 source addresses |
+
+Guarantees on the core outbound and DNS hot paths:
+
+1. **Byte-level interoperability**: any official external client (`Xray`, `sing-box`, `Hysteria 2`, `shadowsocks-rust`, `mita`, `WireGuard`, `OpenVPN`) can connect directly to the inbounds, and any inbound node can route, per its node rules, to remote landing nodes created by third-party servers.
+2. **Zero copy and low memory residency**: on Linux, `Outbound` forwards TCP streams that support passthrough descriptors with 256 KiB pipe `splice()` zero-copy, fully preserving TCP half-close (`close_write` / `SHUT_WR`) downlink-drain semantics on a normal remote `EOF`, while idle timeouts or transport errors use `abort()` to wake both directions immediately for reclaim. All inbound/outbound TCP sockets go through a single `tune_tcp_socket()` that enables `TCP_NODELAY`, TCP keepalive (`45s/15s/4`), `TCP_CONGESTION=bbr` (takes effect on Linux whenever `tcp_bbr` is available, no sysctl changes needed, silently skipped if unsupported) and `TCP_NOTSENT_LOWAT=128 KiB` against bufferbloat; connects are non-blocking with a 10s timeout and forwarding uses 300s bidirectional idle reclaim. Native blocking TCP downlink reads use `SO_RCVTIMEO` to check idleness periodically, keeping `poll` if setting it fails. Sniffing uses a bounded 200ms read (no deadlock for SOCKS5 direct-IP connections or server-speaks-first protocols). Connection/forwarding worker threads all use compact 1 MiB stacks (avoiding Linux's default 8 MiB stack bloat). On Linux the process disables transparent huge pages at startup (`PR_SET_THP_DISABLE`, preventing `khugepaged` 2 MiB `AnonHugePages` residency bloat), configures glibc `M_ARENA_MAX=4` + `M_TRIM_THRESHOLD=256 KiB` + `M_MMAP_THRESHOLD=512 KiB` (bursty blocks `>= 512 KiB` are returned to the OS via `munmap` directly, while regular `64~256 KiB` data-plane blocks stay in the arena for reuse to avoid cross-core TLB shootdowns), and every 30s purges expired DNS cache entries / sticky UDP sessions and triggers `malloc_trim(0)`.
+3. **Lock-free hot paths and safety boundaries**: node rules are precompiled at load time into binary CIDRs, precompiled regexes and lowercase domain views (read-shared under `std::shared_mutex`), and the production server enables, by default, a post-rule block on private/loopback IPs to prevent leaks. Traffic statistics bind atomic counters lock-free through a `thread_local` 8-slot MRU cache. DNS uses CSPRNG-random TXIDs, complete EDNS0 `OPT` responses and `SERVFAIL` semantics; FakeDNS follows `hosts`-first precedence, LRU eviction and blocking of unmapped fake addresses.
+
+## 7. Build requirements and verification
+
+Use C++20 and CMake 3.22 or newer on macOS or Linux. The Kerlico entry points declare CMake 3.21. A clean configuration also runs `sdk/cmake/BuildBoringSSL.cmake`, which configures and builds `sdk/third_party/boringssl` with the same CMake executable. BoringSSL requires 3.22 and supplies the imported `kerlico-crypto` and `kerlico-ssl` targets.
+
+Hysteria 2 builds its own lsquic against those targets and zlib. Shadowsocks owns BLAKE3. Shared HTTP/2 code uses `sdk/third_party/lshpack`. Tests that need certificates call `kerlico_test_certificate()`, which runs the `openssl` CLI during configuration and writes the test identity under the build directory.
+
+The [README](../README.md#build) gives the full and standalone commands. The [main repository CI workflow](../.github/workflows/ci.yml) runs on pull requests and pushes to `main`. It builds and tests the assembled server on Ubuntu and macOS. A separate Ubuntu job for each pinned protocol initializes just that submodule, builds against the checked-out SDK, runs CTest and parses the protocol's example with `-t -c`.

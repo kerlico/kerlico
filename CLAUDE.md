@@ -1,5 +1,3 @@
-# Kerlico
+Follow AGENTS.md.
 
-Follow `AGENTS.md`.
-
-Do not read or use git branch `old`.
+Do not read or use the git branch `old`.
