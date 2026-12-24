@@ -10,7 +10,35 @@
 
 using namespace kerlico;
 
+static void test_udp_error() {
+    StopPipe stop;
+    assert(stop.open());
+    int peer = ::socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto* address = reinterpret_cast<sockaddr*>(&addr);
+    socklen_t length = sizeof(addr);
+    assert(::bind(peer, address, length) == 0);
+    assert(::getsockname(peer, address, &length) == 0);
+    assert(::connect(fd, address, length) == 0);
+    ::close(peer);
+    assert(::send(fd, "x", 1, 0) == 1);
+    // Linux reports POLLERR alone on an ICMP port rejection. BSD may
+    // report POLLIN instead, and some systems suppress ICMP entirely.
+    int ready = stop.wait_readable(fd, 50);
+    assert(ready >= 0);
+    if (ready) {
+        char byte;
+        assert(::recv(fd, &byte, 1, MSG_DONTWAIT) == -1 && errno == ECONNREFUSED);
+    }
+    assert(stop.wait_readable(fd, 0) == 0);
+    ::close(fd);
+}
+
 int main() {
+    test_udp_error();
     StopPipe stop;
     stop.signal();
     assert(!prepare_listener(-1));

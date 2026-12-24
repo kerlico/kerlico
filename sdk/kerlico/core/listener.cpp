@@ -50,8 +50,18 @@ int StopPipe::wait_readable(int fd, int timeout_ms) const noexcept {
     for (;;) {
         int n = ::poll(events, 2, timeout_ms);
         if (n == 0) return 0;
-        if (n > 0) return !events[1].revents && (events[0].revents & POLLIN) ? 1 : -1;
-        if (errno != EINTR) return -1;
+        if (n > 0) {
+            if (events[1].revents) return -1;
+            if (events[0].revents & POLLIN) return 1;
+            // An asynchronous UDP error can surface as POLLERR alone.
+            // Clear it before polling again. Never retry a stuck event.
+            if (events[0].revents != POLLERR) return -1;
+            int error = 0;
+            socklen_t size = sizeof(error);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) < 0 || !error) return -1;
+        } else if (errno != EINTR) {
+            return -1;
+        }
         if (timeout_ms > 0) {
             auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
             if (left <= 0) return 0;
@@ -90,16 +100,16 @@ int accept_client(int listener, const StopPipe& stop, sockaddr* peer, socklen_t*
         switch (errno) {
             case EBADF: case ENOTSOCK: case EINVAL: case EFAULT:
                 return -1;
-            case EMFILE: case ENFILE: case ENOBUFS: case ENOMEM: {
-                // A pending connection keeps the listener readable under pressure.
+            case EINTR: case EAGAIN: case ECONNABORTED:
+                break;
+            default: {
+                // EMFILE, ENFILE and memory pressure leave the listener
+                // readable. Back off on unexpected persistent errors too.
                 pollfd wake{stop.fd(), POLLIN, 0};
                 int result = ::poll(&wake, 1, 100);
                 if (result > 0 || (result < 0 && errno != EINTR)) return -1;
                 break;
             }
-            default:
-                // A competing acceptor or a per-connection error consumed readiness.
-                break;
         }
     }
     return -1;
