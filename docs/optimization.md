@@ -431,3 +431,18 @@ These [development builds](plans/2026-12-25-protocol-io.md#candidate-build) used
 **macOS.** SOCKS, WireGuard, OpenVPN and Hysteria 2 UDP used SDK `da1411f`. Hysteria 2 ran both QUIC peers and drivers in one process for 10 s per run with BBRv3 and no Salamander. UDP sent bursts of eight 1,000-byte packets in baseline, candidate, candidate, baseline order. CPU includes user and system time per received payload byte.
 
 Hysteria 2 kept the direct UDP writer. In a separate 1 Gbit/s TCP uplink test on SDK `6b9a82a`, combining `lsquic_stream_readf` with rings that skip zero-initialization raised mean CPU cost from 8.39 to 9.03 ns/B (7.6%) over five runs per version. Both changes were dropped. The test did not isolate their individual costs.
+
+### 7.7 Native UDP receive timeouts
+
+When the inbound declines socket ownership, the outbound reader waits for the first reply before allocating its 128 KiB buffer. It then sets a 100 ms receive timeout once. A timeout checks cancellation and the 300 s idle deadline. If the socket rejects the option, the reader keeps polling. Adopted sockets and landing connections bypass this path.
+
+On macOS arm64 with AppleClang 21 and -O3, a separate IPv4 loopback sender paced bursts of six 1,400-byte datagrams. A test inbound declined adoption, checked sequence and contents and waited for a final one-byte reply after a 220 ms pause. Compared with `863d421`, process-wide Unix system calls fell from about two to one per delivered datagram. Forcing timeout setup to fail restored two calls and delivered all 17,857 packets at 100 Mbit/s.
+
+| Offered Mbit/s | Runs per build | Mean proxy CPU µs per delivered packet, before → after | Missing packets, before → after |
+|---:|---:|---:|---:|
+| 100 | 4 | 4.160 → 3.201 | 0 → 0 |
+| 200 | 4 | 3.772 → 3.346 | 0 → 0 |
+| 500 | 8 | 2.516 → 2.081 | 0 → 993 |
+| 1,000 | 2 | 1.959 → 1.521 | 0 → 0 |
+
+Each comparison ran both builds twice in opposite order for 2 or 3 s per run. All 993 losses occurred in one 500 Mbit/s run. Four additional runs per build at that rate delivered every packet. These results characterize CPU cost under local load and do not establish a change in loss rate or saturation throughput.
