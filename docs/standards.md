@@ -51,7 +51,7 @@ flowchart TB
 - `src/module.cpp` is the only entry point: it defines `kerlico::modules::<name>()` and nothing else is called from outside.
 - `cmake/KerlicoSdk.cmake` is a byte-identical copy of `sdk/cmake/KerlicoSdk.cmake` from the main repository.
 - `third_party/` holds only libraries no other repository needs (for example lsquic in `hysteria2`, BLAKE3 in `shadowsocks`). Anything two protocols need belongs in `sdk/third_party/`.
-- A repository builds and passes its tests standalone, and again as a submodule of the main repository.
+- A repository builds and passes its tests standalone, and again as a submodule of the main repository. Test pending SDK changes with `-DKERLICO_SDK_DIR=<path-to-checkout>`. For remote builds, select a branch or tag containing the SDK with `KERLICO_SDK_REF` (default `main`).
 
 ## 2. Documentation
 
@@ -149,7 +149,7 @@ Name files `NNNN-short-title.md`. Each record has Context, Decision, Alternative
 
 ## 3. Code
 
-- C++20, CMake ≥ 3.21. The compile flags come from `sdk/cmake/KerlicoDefaults.cmake` (`-Wall -Wextra`, asserts kept in every build type).
+- Use C++20 and CMake 3.22 or newer. The Kerlico entry points declare 3.21, but a clean build configures the vendored BoringSSL, which requires 3.22. The compile flags come from `sdk/cmake/KerlicoDefaults.cmake` (`-Wall -Wextra`, asserts enabled in Debug and Release).
 - Include headers root-relative: `#include "kerlico/outbound/outbound.hpp"` for the SDK, `#include "foo.hpp"` for the repository's own `src/`.
 - Rules from `docs/architecture.md` that every repository keeps:
   - Protocol inbounds only authenticate and hand off a flow; only `kerlico-outbound` dials.

@@ -342,7 +342,7 @@ flowchart TB
             CM["cmake/<br/>Kerlico.cmake / KerlicoSdk.cmake"]
         end
         GEN["generated kerlico-modules<br/>builtin_modules()"]
-        BIN["kerlico-server"]
+        BIN["kerlico-server-bin<br/>output: kerlico-server"]
         IT["tests/<br/>server + api integration"]
     end
     subgraph PROTOS["protocols/* (submodules, one repo each)"]
@@ -357,11 +357,11 @@ flowchart TB
     P -.->|"kerlico_add_protocol()"| GEN
     GEN --> MOD
     BIN --> SRV & GEN
-    APP --> BIN
-    IT --> BIN
+    BIN --> APP
+    IT --> SRV & GEN
 ```
 
-Arrows point from a component to what it depends on. Protocols depend only on the SDK; the server depends only on the module contract; no protocol depends on the server, and no SDK header names a protocol.
+The executable and the integration tests both link the server library and generated registry. The server reaches protocols through the module contract. No SDK header names a protocol.
 
 ### 5.1 The SDK (`sdk/`)
 
@@ -392,24 +392,7 @@ Headers are included root-relative: `#include "kerlico/outbound/outbound.hpp"`.
 | `protocols/wireguard` | `kerlico/wireguard` | `wg`, `wireguard` | yes | — (uses `kerlico-ipstack`) |
 | `protocols/openvpn` | `kerlico/openvpn` | `openvpn` | no | — (uses `kerlico-ipstack`) |
 
-Every protocol repository has the same shape:
-
-```text
-<name>/
-├── AGENTS.md            rules for agents and contributors
-├── CLAUDE.md            "Follow AGENTS.md."
-├── README.md
-├── LICENSE
-├── CMakeLists.txt       standalone or submodule build
-├── cmake/KerlicoSdk.cmake
-├── src/                 protocol sources + module.cpp (the only entry point)
-├── tests/               assert-based CTest executables
-├── examples/config.json
-├── docs/
-│   ├── design.md        wire format, state machines, data plane (mermaid)
-│   └── plans/           dated plans and their status
-└── third_party/         only libraries no other protocol needs
-```
+The [repository standard](standards.md#13-protocol-repositories-only) defines the protocol layout. Each repository supplies its own module, tests, example configuration and design document.
 
 ### 5.3 The module contract
 
@@ -436,9 +419,9 @@ sequenceDiagram
     end
 ```
 
-- A protocol exposes exactly one symbol: `const kerlico::ProtocolModule& kerlico::modules::<name>()`. Its `src/module.cpp` turns node / landing JSON into the protocol's own objects; nothing else in the repository is called by the server.
+- The server uses one entry point per protocol: `const kerlico::ProtocolModule& kerlico::modules::<name>()`. Its `src/module.cpp` turns node / landing JSON into the protocol's own objects; nothing else in the repository is called by the server.
 - `kerlico_add_protocol(NAME <name> TARGET <target>)` records the module. `kerlico_add_module_registry()` generates `builtin_modules()` over every recorded module, so adding a protocol never edits server code.
-- An unknown alias fails startup with `protocol not compiled: <alias>`; nothing falls back silently.
+- An unknown inbound alias fails startup with `protocol not compiled: <alias>`. An unknown landing alias fails with `landing protocol not compiled: <alias>`.
 
 ### 5.4 Builds
 
@@ -448,36 +431,36 @@ flowchart LR
         A1["CMakeLists.txt"] --> A2["add_subdirectory(sdk)"]
         A1 --> A3["add_subdirectory(protocols/*)"]
         A3 --> A4["kerlico_add_module_registry()"]
-        A4 --> A5["kerlico-server<br/>all modules"]
+        A4 --> A5["kerlico-server<br/>enabled modules"]
     end
     subgraph SOLO["protocol repo build"]
         B1["CMakeLists.txt<br/>PROJECT_IS_TOP_LEVEL"] --> B2["cmake/KerlicoSdk.cmake<br/>KERLICO_SDK_DIR or FetchContent"]
         B2 --> B3["add_subdirectory(sdk)"]
         B1 --> B4["kerlico_add_module_registry()"]
-        B4 --> B5["kerlico-&lt;name&gt;-server<br/>one module"]
+        B4 --> B5["kerlico-#lt;name#gt;-server<br/>one module"]
     end
 ```
 
-- Main repository: every submodule under `protocols/` is added; `-DKERLICO_WITH_<NAME>=OFF` drops one.
-- Protocol repository: the SDK comes from `-DKERLICO_SDK_DIR=<kerlico checkout>`, or is fetched from `kerlico/kerlico` at `KERLICO_SDK_REF` (default `main`). The result is a single-protocol `kerlico-<name>-server` that reads the same config format.
+The root `CMakeLists.txt` adds the SDK once and visits the enabled submodules in `KERLICO_PROTOCOLS` order. Git records the commit for each `protocols/<name>` path. Run `git submodule update --init --recursive` after switching revisions. An enabled module needs a populated checkout. Disable one with `-DKERLICO_WITH_<NAME>=OFF`. The API integration test needs SOCKS. The server integration test also needs Shadowsocks.
+
+A standalone build produces `kerlico-<name>-server` using the same entry point and config format. `cmake/KerlicoSdk.cmake` first checks `KERLICO_SDK_DIR` for a local checkout or its `sdk/` directory. Use this option for unmerged SDK changes. Otherwise `FetchContent` shallow-clones `KERLICO_SDK_GIT_URL` (default `https://github.com/kerlico/kerlico.git`) at `KERLICO_SDK_REF` (default `main`) without submodules. The selected branch or tag must contain `sdk/`.
 
 ### 5.5 General
 
 - Module boundaries: protocol inbounds never dial, there is one outbound, and landing clients are only used by the server.
 - No client: no local SOCKS5/HTTP front end, no TUN entry point, no `kerlico-client` executable. Clients are any external implementation (official mita, Xray, sing-box, …).
 - TLS/crypto: BoringSSL (built once per build tree at configure time, imported target); BLAKE2s (WireGuard) is implemented in-house per RFC 7693; lsquic (MIT) is the QUIC/HTTP3 stack for hy2.
-- Build system: CMake ≥ 3.21, C++20; verified with AppleClang 21.
 
 ## 6. Current implementation status and data-plane optimization
 
 ```mermaid
 flowchart LR
-    P1["Stage 1: core skeleton and standalone DNS<br/>libkerlico-core / libkerlico-dns /<br/>libkerlico-outbound"] --> P2["Stage 2: ten inbounds + seven landings<br/>all wired into the Server factory and gRPC API"]
+    P1["Stage 1: core skeleton and standalone DNS<br/>libkerlico-core / libkerlico-dns /<br/>libkerlico-outbound"] --> P2["Stage 2: protocol modules<br/>generated registry and gRPC API"]
     P2 --> P3["Stage 3: multi-host overseas cross-implementation interop<br/>Xray / sing-box / Hysteria2 /<br/>ss-rust / mita / WG / OpenVPN"]
     P3 --> P4["Stage 4: data-plane performance optimization for all protocols<br/>Linux splice zero-copy / zero-allocation AEAD /<br/>recvmmsg batching / ring buffers"]
 ```
 
-All 11 server inbound combinations, 8 landing dialers, VLESS `CommandMux (0x03 / XUDP)`, the standalone `libkerlico-dns` (including FakeDNS and UDP/TCP listeners), sniffing and the gRPC management API are complete and pass local `ctest` (29/29) as well as multi-host overseas cross-implementation routing tests.
+The full build includes the combinations in §1.1, VLESS `CommandMux (0x03 / XUDP)`, standalone DNS with FakeDNS and UDP/TCP listeners, sniffing and the gRPC management API. The [split plan](plans/2026-12-24-protocol-repository-split.md) tracks build verification.
 
 ### 6.1 Protocol fidelity and data-plane performance architecture
 
@@ -500,18 +483,10 @@ Guarantees on the core outbound and DNS hot paths:
 2. **Zero copy and low memory residency**: on Linux, `Outbound` forwards TCP streams that support passthrough descriptors with 256 KiB pipe `splice()` zero-copy, fully preserving TCP half-close (`close_write` / `SHUT_WR`) downlink-drain semantics on a normal remote `EOF`, while idle timeouts or transport errors use `abort()` to wake both directions immediately for reclaim. All inbound/outbound TCP sockets go through a single `tune_tcp_socket()` that enables `TCP_NODELAY`, TCP keepalive (`45s/15s/4`), `TCP_CONGESTION=bbr` (takes effect on Linux whenever `tcp_bbr` is available, no sysctl changes needed, silently skipped if unsupported) and `TCP_NOTSENT_LOWAT=128 KiB` against bufferbloat; connects are non-blocking with a 10s timeout and forwarding uses 300s bidirectional idle reclaim. Native blocking TCP downlink reads use `SO_RCVTIMEO` to check idleness periodically, keeping `poll` if setting it fails. Sniffing uses a bounded 200ms read (no deadlock for SOCKS5 direct-IP connections or server-speaks-first protocols). Connection/forwarding worker threads all use compact 1 MiB stacks (avoiding Linux's default 8 MiB stack bloat). On Linux the process disables transparent huge pages at startup (`PR_SET_THP_DISABLE`, preventing `khugepaged` 2 MiB `AnonHugePages` residency bloat), configures glibc `M_ARENA_MAX=4` + `M_TRIM_THRESHOLD=256 KiB` + `M_MMAP_THRESHOLD=512 KiB` (bursty blocks `>= 512 KiB` are returned to the OS via `munmap` directly, while regular `64~256 KiB` data-plane blocks stay in the arena for reuse to avoid cross-core TLB shootdowns), and every 30s purges expired DNS cache entries / sticky UDP sessions and triggers `malloc_trim(0)`.
 3. **Lock-free hot paths and safety boundaries**: node rules are precompiled at load time into binary CIDRs, precompiled regexes and lowercase domain views (read-shared under `std::shared_mutex`), and the production server enables, by default, a post-rule block on private/loopback IPs to prevent leaks. Traffic statistics bind atomic counters lock-free through a `thread_local` 8-slot MRU cache. DNS uses CSPRNG-random TXIDs, complete EDNS0 `OPT` responses and `SERVFAIL` semantics; FakeDNS follows `hosts`-first precedence, LRU eviction and blocking of unmapped fake addresses.
 
-## 7. Environment notes (this machine and cross-platform builds)
+## 7. Build requirements and verification
 
-- AppleClang 21.0.0 (macOS arm64) and GCC 11+ (Linux x86_64 / aarch64, glibc ≥ 2.34), C++20. On this machine cmake is installed under `/tmp/kerlico-cmake` (run `export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH` first).
-- BoringSSL lives in `sdk/third_party/boringssl`; `sdk/cmake/BuildBoringSSL.cmake` builds it inline at build time and exports `kerlico-crypto`/`kerlico-ssl`.
-- lsquic (with ls-qpack/ls-hpack) lives in `protocols/hysteria2/third_party/lsquic`; `protocols/hysteria2/cmake/BuildLsquic.cmake` builds it against the BoringSSL backend as `kerlico-quic`. lshpack lives in `sdk/third_party/lshpack`. BLAKE3 lives in `protocols/shadowsocks/third_party/blake3` (x86 SIMD or ARM NEON is enabled automatically for the target architecture).
-- Main repository build and verification (29/29 passing at the time of writing):
+Use C++20 and CMake 3.22 or newer on macOS or Linux. The Kerlico entry points declare CMake 3.21. A clean configuration also runs `sdk/cmake/BuildBoringSSL.cmake`, which configures and builds `sdk/third_party/boringssl` with the same CMake executable. BoringSSL requires 3.22 and supplies the imported `kerlico-crypto` and `kerlico-ssl` targets.
 
-  ```bash
-  git submodule update --init
-  export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH   # this machine only
-  cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build --output-on-failure
-  ```
+Hysteria 2 builds its own lsquic against those targets and zlib. Shadowsocks owns BLAKE3. Shared HTTP/2 code uses `sdk/third_party/lshpack`. Tests that need certificates call `kerlico_test_certificate()`, which runs the `openssl` CLI during configuration and writes the test identity under the build directory.
 
-- A protocol repository builds standalone with the same cmake commands, optionally passing `-DKERLICO_SDK_DIR=<path to a kerlico checkout>`. Without it, CMake uses FetchContent to pull `kerlico/kerlico` and builds against its `sdk/` directory.
-- Test certificates are generated by openssl during the configure step into `build/testdata/` (`test-cert.crt` / `test-cert.key`, via `kerlico_test_certificate()`).
+The [README](../README.md#build) gives the full and standalone commands. The [main repository CI workflow](../.github/workflows/ci.yml) runs on pull requests and pushes to `main`. It builds and tests the assembled server on Ubuntu and macOS. A separate Ubuntu job for each pinned protocol initializes just that submodule, builds against the checked-out SDK, runs CTest and parses the protocol's example with `-t -c`.

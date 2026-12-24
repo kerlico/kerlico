@@ -35,18 +35,34 @@ Landings are named endpoints with ordered failover policies (`landingPolicies`),
 
 ## Build
 
+Use CMake 3.22 or newer, a C compiler, a C++20 compiler, Git, zlib development files and the `openssl` CLI. The SDK builds the vendored BoringSSL during configuration. Its CMake requirement sets the minimum for clean builds.
+
 ```bash
 git clone --recurse-submodules https://github.com/kerlico/kerlico.git
 cd kerlico
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j8
 ctest --test-dir build --output-on-failure
-./build/kerlico-server -c config.json      # -t checks a config, -v prints version and modules
+./build/kerlico-server -v
+./build/kerlico-server -t -c protocols/socks/examples/config.json
+./build/kerlico-server -c config.json      # supply your deployment config
 ```
 
-In an existing clone, run `git submodule update --init` first. Leave a protocol out with `-DKERLICO_WITH_<NAME>=OFF`, for example `-DKERLICO_WITH_OPENVPN=OFF`.
+After switching revisions in an existing clone, run `git submodule update --init --recursive` to check out the protocol commits pinned by that revision. Pass `-DKERLICO_WITH_OPENVPN=OFF` at configure time to omit OpenVPN, for example. Use `-v` to list the linked modules. The `-t` check parses the shared configuration without starting protocol modules.
 
-Each protocol repository also builds on its own into a single-protocol `kerlico-<name>-server`; see that repository's README.
+## Build one protocol
+
+From the main repository root, build a single-protocol server against the SDK in the same checkout. Use this form to test SDK changes before they reach `main`.
+
+```bash
+git submodule update --init --recursive -- protocols/socks
+cmake -S protocols/socks -B build-socks -DKERLICO_SDK_DIR="$PWD"
+cmake --build build-socks -j8
+ctest --test-dir build-socks --output-on-failure
+./build-socks/kerlico-socks-server -v
+```
+
+In a separate protocol checkout, set `KERLICO_SDK_DIR` to the absolute path of a Kerlico checkout or its `sdk/` directory. If unset, CMake fetches `kerlico/kerlico` without protocol submodules. The default ref is `main`. Select a branch or tag containing the SDK with `-DKERLICO_SDK_REF=<ref>`. Use a fresh build directory when switching SDK sources.
 
 ## Documentation
 
