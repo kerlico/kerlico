@@ -1,0 +1,112 @@
+#pragma once
+
+/// Shadowsocks 2022 (SIP022 AEAD-2022) inbound node (TCP & UDP, IPv4 & IPv6,
+/// single-user & multi-user EIH) and landing client dialer.
+
+#include "kerlico/core/domain.hpp"
+#include "kerlico/dns/dns.hpp"
+#include "kerlico/outbound/outbound.hpp"
+#include "ss2022.hpp"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <vector>
+
+namespace kerlico {
+
+struct Ss2022Account {
+    std::string email;
+    std::string key_hex;  // base64 or hex raw key (or `iPSK:uPSK` for EIH)
+};
+
+class Ss2022Inbound {
+public:
+    Ss2022Inbound(std::string tag, Outbound& outbound, Stats& stats,
+                  std::string method);
+    ~Ss2022Inbound();
+
+    // Optional server iPSK for multi-user Extensible Identity Headers (EIH).
+    bool set_server_key(const std::string& key_text);
+
+    bool listen(const std::string& address, uint16_t port);
+    bool listen(const std::string& address, uint16_t port, Transport transport);
+    bool listen_udp(const std::string& address, uint16_t port);
+    uint16_t bound_port() const;
+
+    bool add_user(const Ss2022Account& account);
+    bool remove_user(const std::string& email);
+
+    // Test hook: overrides the Classic SS silent-drain handshake deadline (default 15000ms).
+    void set_classic_drain_timeout_ms_for_test(int timeout_ms);
+
+private:
+    struct AccountSnapshot;
+    struct UdpState;
+
+    void rebuild_snapshot_locked();
+    void serve();
+    void handle_connection(int fd);
+    void serve_udp();
+    void handle_udp_packet(const uint8_t* data, size_t length, const sockaddr_storage& from,
+                           uint32_t from_len, std::vector<uint8_t>& scratch);
+    void untrack_fd(int fd);
+
+    std::string tag_;
+    Outbound& outbound_;
+    Stats& stats_;
+    std::string method_;
+    ss2022::Method cipher_kind_{};
+
+    std::mutex accounts_mutex_;
+    std::vector<uint8_t> server_key_;
+    std::map<std::vector<uint8_t>, std::string> accounts_;  // user key -> email
+    std::map<std::array<uint8_t, 16>, std::pair<std::vector<uint8_t>, std::string>> by_hash_;
+    std::shared_ptr<const AccountSnapshot> account_snapshot_;
+
+    // Independent TCP and UDP replay filters so high-rate UDP traffic cannot
+    // evict TCP salts. Classic SS TCP uses a capacity-driven Ping-Pong Bloom
+    // filter (no 60s time eviction); SIP022 TCP and Classic SS UDP use 60s
+    // 2-generation sliding windows.
+    std::mutex tcp_replay_mutex_;
+    ss2022::SaltReplayFilter tcp_salt_filter_;
+    ss2022::ClassicSaltBloomFilter classic_tcp_salt_filter_;
+    std::mutex udp_replay_mutex_;
+    ss2022::SaltReplayFilter udp_salt_filter_;
+
+    std::atomic<int> classic_drain_timeout_ms_{15'000};
+
+    int listen_fd_{-1};
+    std::thread accept_thread_;
+
+    std::shared_ptr<UdpState> udp_state_;
+    std::thread udp_thread_;
+
+    std::mutex conn_mutex_;
+    std::condition_variable conn_cv_;
+    std::set<int> active_fds_;
+    size_t active_workers_{0};
+
+    std::atomic<bool> stopping_{false};
+};
+
+struct Ss2022LandingConfig {
+    std::string address;
+    uint16_t port{};
+    std::string method;
+    std::string password;  // base64 or hex key (or `iPSK:uPSK` for EIH)
+    std::shared_ptr<DnsResolver> dns;
+};
+
+LandFn make_ss2022_landing(Ss2022LandingConfig config);
+
+}  // namespace kerlico

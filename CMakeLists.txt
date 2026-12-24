@@ -1,35 +1,32 @@
-cmake_minimum_required(VERSION 3.20)
-project(kerlico LANGUAGES CXX C)
+# Kerlico main repository: the SDK, the server assembly and one git submodule
+# per protocol under protocols/. Builds the full `kerlico-server`.
+# See docs/architecture.md §5.
+cmake_minimum_required(VERSION 3.21)
+project(kerlico VERSION 2.6.0 LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+include(sdk/cmake/KerlicoDefaults.cmake)
+set(KERLICO_SDK_TESTS ON CACHE BOOL "" FORCE)
+add_subdirectory(sdk)
 
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Debug)
+# Protocol modules, in registry order. Each entry is a submodule that also
+# builds standalone; turn one off with -DKERLICO_WITH_<NAME>=OFF.
+set(KERLICO_PROTOCOLS socks shadowsocks anytls mieru hysteria2 vless wireguard openvpn)
+foreach(p IN LISTS KERLICO_PROTOCOLS)
+  string(TOUPPER "${p}" P)
+  option(KERLICO_WITH_${P} "Build the ${p} protocol module" ON)
+  if(KERLICO_WITH_${P})
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/protocols/${p}/CMakeLists.txt")
+      message(FATAL_ERROR "protocols/${p} is empty: run `git submodule update --init`")
+    endif()
+    add_subdirectory(protocols/${p})
+  endif()
+endforeach()
+
+kerlico_add_module_registry()
+kerlico_add_server_executable(kerlico-server-bin OUTPUT_NAME kerlico-server)
+
+# Integration tests over the assembled server (need socks + shadowsocks).
+if(KERLICO_WITH_SOCKS AND KERLICO_WITH_SHADOWSOCKS)
+  kerlico_add_test(server SOURCES tests/server.cpp LIBS kerlico-server kerlico-modules kerlico-socks)
+  kerlico_add_test(api SOURCES tests/api.cpp LIBS kerlico-server kerlico-modules kerlico-lshpack)
 endif()
-
-add_compile_options(-Wall -Wextra -Wno-unused-parameter)
-
-enable_testing()
-
-string(REPLACE "-DNDEBUG" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
-string(REPLACE "-DNDEBUG" "" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
-
-include(cmake/BuildBoringSSL.cmake)
-kerlico_build_boringssl()
-
-include(cmake/BuildLsquic.cmake)
-kerlico_build_lsquic()
-
-add_subdirectory(third_party/blake3)
-
-add_subdirectory(src)
-add_subdirectory(src/protocols/ss2022)
-add_subdirectory(src/protocols/anytls)
-add_subdirectory(src/protocols/mieru)
-add_subdirectory(src/protocols/hy2)
-add_subdirectory(src/protocols/vless)
-add_subdirectory(src/protocols/ip_stack)
-add_subdirectory(src/protocols/wg)
-add_subdirectory(src/protocols/openvpn)

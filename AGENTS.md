@@ -1,25 +1,47 @@
 # Kerlico
 
-C++20 重写。总体设计、协议范围与架构图在 `docs/project.md`，以该文档为准。
+Kerlico is a C++20 multi-protocol proxy server. This is the main repository: the SDK (`sdk/`), the integration tests (`tests/`), the docs, and one git submodule per protocol under `protocols/`. It builds the full `kerlico-server`.
 
-不要读、不要用 `old` 分支。旧 Rust 实现归档在 `archive/rust`（历史参考，不再维护）；裁剪前的更早历史在 `archive/unsupported-combinations`。
+Do not read or use the git branch `old`. The old Rust implementation is archived in `archive/rust`, and the history from before the protocol set was trimmed is in `archive/unsupported-combinations`. Both are frozen.
 
-## 先读拥有这块的文档
+## Read first
 
-改任何模块前读 `docs/project.md` 对应章节；做协议或数据面性能优化前先读 `docs/optimization.md`。语言是 C++20，构建系统是 CMake。
+| Before you change… | Read |
+|---|---|
+| anything | `docs/standards.md` (repository layout, documentation rules, git) |
+| module boundaries, config, exits, landings, DNS, API | `docs/architecture.md` |
+| data-plane or protocol hot paths | `docs/optimization.md` |
+| a protocol | that protocol's `AGENTS.md` and `docs/design.md` in `protocols/<name>` |
 
-## 改动的规则
+## What lives where
 
-- 一个行为只留一条路径。协议入站只做认证并交出 `Handoff`；拨号只在 `src/outbound`。
-- 分流规则只挂在节点上，结果是 `OutboundChoice`；不做全局路由表。
-- 多落地：命名端点 + 有序 policy，只做 failover，不做负载均衡；节点级 `landingAccess` 权限在启动时校验，拒绝时不静默回退。
-- 落地凭据不进日志、API 与错误消息。
-- TLS/加密用 `third_party/boringssl`（本机 cmake 独立构建）。
-- 设计变了就同一次改动更新 `docs/project.md`，不另写架构说明；优化协议或数据面热路径时参考 `docs/optimization.md`，发现新的有效优化思路、底层技巧或反模式时同一次改动更新 `docs/optimization.md`。
+- `sdk/kerlico/{core,dns,outbound,ip_stack}`: the shared framework.
+- `sdk/kerlico/module`: the `ProtocolModule` contract and `ModuleRegistry`.
+- `sdk/kerlico/server`: config, gRPC API and the protocol-agnostic `Server`.
+- `sdk/cmake/`: the build helpers used by this repository and by every protocol repository.
+- `protocols/<name>`: submodules. **Do not edit them here.** Change the protocol repository, merge it there, then bump the submodule pointer in this repository as its own commit.
 
-## 验证
+## Change rules
+
+- One behavior has one path. A protocol inbound only authenticates and hands off a flow; only `sdk/kerlico/outbound` dials.
+- The SDK never names a specific protocol. Protocols reach the server only through `kerlico::modules::<name>()` and `kerlico_add_protocol()`.
+- Routing rules belong to nodes and resolve to `OutboundChoice`. There is no global routing table.
+- Multiple landings are named endpoints plus ordered policies. They fail over and never load-balance. Node-level `landingAccess` is checked at startup, and a rejection never silently falls back.
+- Landing credentials never appear in logs, the API or error messages.
+- TLS and crypto use `sdk/third_party/boringssl`.
+- A design change updates `docs/architecture.md` in the same change. A new data-plane technique or anti-pattern goes into `docs/optimization.md` in the same change.
+- All docs, comments and commit messages are in English. Design docs use mermaid diagrams (`docs/standards.md` §2).
+
+## Verify
 
 ```bash
-export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH
+git submodule update --init
+export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH   # this machine only
 cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build --output-on-failure
+```
+
+A change to `sdk/` must also keep every protocol building standalone. For each one, run:
+
+```bash
+cmake -S protocols/<name> -B build-<name> -DKERLICO_SDK_DIR=$PWD && cmake --build build-<name> -j8 && ctest --test-dir build-<name>
 ```

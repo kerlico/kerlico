@@ -1,0 +1,19 @@
+{
+  "inbounds": [
+    {
+      "tag": "wg-in",
+      "protocol": "wg",
+      "listen": "0.0.0.0",
+      "port": 51820,
+      "settings": { "privateKey": "REPLACE_WITH_BASE64_PRIVATE_KEY", "mtu": 1420 },
+      "users": [
+        {
+          "email": "alice",
+          "publicKey": "REPLACE_WITH_PEER_PUBLIC_KEY",
+          "presharedKey": "REPLACE_WITH_PSK_OR_REMOVE",
+          "allowedIPs": ["10.10.0.2/32", "fd00::2/128"]
+        }
+      ]
+    }
+  ]
+}
