@@ -1335,7 +1335,7 @@ bool DnsListener::start(const std::string& address, uint16_t port) {
         }
     }
     if (::bind(tcp_fd_, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
-        ::listen(tcp_fd_, 32) < 0) {
+        ::listen(tcp_fd_, 32) < 0 || !prepare_listener(tcp_fd_) || !stop_pipe_.open()) {
         stop();
         return false;
     }
@@ -1347,26 +1347,31 @@ bool DnsListener::start(const std::string& address, uint16_t port) {
                               : reinterpret_cast<sockaddr_in6*>(&bound_tcp)->sin6_port);
     }
 
-    stopping_.store(false);
-    udp_thread_ = std::thread(&DnsListener::udp_loop, this);
-    tcp_thread_ = std::thread(&DnsListener::tcp_accept_loop, this);
+    try {
+        udp_thread_ = std::thread(&DnsListener::udp_loop, this);
+        tcp_thread_ = std::thread(&DnsListener::tcp_accept_loop, this);
+    } catch (...) {
+        stop();
+        return false;
+    }
     return true;
 }
 
 void DnsListener::stop() {
-    stopping_.store(true);
-    if (udp_fd_ >= 0) {
-        ::shutdown(udp_fd_, SHUT_RDWR);
-        ::close(udp_fd_);
-        udp_fd_ = -1;
-    }
-    if (tcp_fd_ >= 0) {
-        ::shutdown(tcp_fd_, SHUT_RDWR);
-        ::close(tcp_fd_);
-        tcp_fd_ = -1;
+    stop_pipe_.signal();
+    if (tcp_thread_.joinable()) tcp_thread_.join();
+    // No more registrations. The lock keeps shutdown from targeting a
+    // recycled descriptor while workers remove themselves and close.
+    {
+        std::unique_lock lock(clients_mutex_);
+        for (int fd : clients_) ::shutdown(fd, SHUT_RDWR);
+        clients_done_.wait(lock, [this] { return clients_.empty(); });
     }
     if (udp_thread_.joinable()) udp_thread_.join();
-    if (tcp_thread_.joinable()) tcp_thread_.join();
+    if (udp_fd_ >= 0) ::close(udp_fd_);
+    if (tcp_fd_ >= 0) ::close(tcp_fd_);
+    udp_fd_ = tcp_fd_ = -1;
+    stop_pipe_.reset();
 }
 
 std::optional<std::vector<uint8_t>> DnsListener::answer_packet(const uint8_t* query,
@@ -1555,18 +1560,12 @@ std::optional<std::vector<uint8_t>> DnsListener::answer_packet(const uint8_t* qu
 
 void DnsListener::udp_loop() {
     std::vector<uint8_t> buf(4096);
-    while (!stopping_.load()) {
-        pollfd pfd{udp_fd_, POLLIN, 0};
-        int r = ::poll(&pfd, 1, 200);
-        if (r <= 0) continue;
+    while (stop_pipe_.wait_readable(udp_fd_) == 1) {
         sockaddr_storage peer{};
         socklen_t peer_len = sizeof(peer);
-        ssize_t n = ::recvfrom(udp_fd_, buf.data(), buf.size(), 0,
+        ssize_t n = ::recvfrom(udp_fd_, buf.data(), buf.size(), MSG_DONTWAIT,
                                reinterpret_cast<sockaddr*>(&peer), &peer_len);
-        if (n <= 0) {
-            if (stopping_.load()) break;
-            continue;
-        }
+        if (n <= 0) continue;
         auto resp = answer_packet(buf.data(), static_cast<size_t>(n), /*max_payload=*/0);
         if (resp.has_value()) {
             ::sendto(udp_fd_, resp->data(), resp->size(), send_flags(),
@@ -1576,18 +1575,34 @@ void DnsListener::udp_loop() {
 }
 
 void DnsListener::tcp_accept_loop() {
-    while (!stopping_.load()) {
-        pollfd pfd{tcp_fd_, POLLIN, 0};
-        int r = ::poll(&pfd, 1, 200);
-        if (r <= 0) continue;
-        int client = ::accept(tcp_fd_, nullptr, nullptr);
-        if (client < 0) {
-            if (stopping_.load()) break;
-            continue;
-        }
+    for (;;) {
+        int client = accept_client(tcp_fd_, stop_pipe_);
+        if (client < 0) break;
         tune_tcp_socket(client);
-        spawn_detached_worker([this, client]() { handle_tcp_client(client); });
+        try {
+            {
+                std::lock_guard lock(clients_mutex_);
+                clients_.insert(client);
+            }
+            spawn_detached_worker([this, client] {
+                try {
+                    handle_tcp_client(client);
+                } catch (...) {
+                    // A failed resolver hook terminates only this connection.
+                }
+                release_client(client);
+            });
+        } catch (...) {
+            release_client(client);
+        }
     }
+}
+
+void DnsListener::release_client(int fd) {
+    std::lock_guard lock(clients_mutex_);
+    clients_.erase(fd);
+    ::close(fd);
+    if (clients_.empty()) clients_done_.notify_all();
 }
 
 void DnsListener::handle_tcp_client(int client_fd) {
@@ -1608,7 +1623,6 @@ void DnsListener::handle_tcp_client(int client_fd) {
         std::memcpy(framed.data() + 2, resp->data(), resp->size());
         if (!send_all_timeout(client_fd, framed.data(), framed.size(), 3000)) break;
     }
-    ::close(client_fd);
 }
 
 }  // namespace kerlico

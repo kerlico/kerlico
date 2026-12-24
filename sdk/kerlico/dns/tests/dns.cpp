@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <netinet/in.h>
@@ -143,6 +144,8 @@ struct MockUpstream {
 
     ~MockUpstream() {
         stop.store(true);
+        if (udp_th.joinable()) udp_th.join();
+        if (tcp_th.joinable()) tcp_th.join();
         if (udp_fd >= 0) {
             ::shutdown(udp_fd, SHUT_RDWR);
             ::close(udp_fd);
@@ -151,8 +154,6 @@ struct MockUpstream {
             ::shutdown(tcp_fd, SHUT_RDWR);
             ::close(tcp_fd);
         }
-        if (udp_th.joinable()) udp_th.join();
-        if (tcp_th.joinable()) tcp_th.join();
     }
 };
 
@@ -284,7 +285,35 @@ int main() {
         assert(!resolver->restore_fake_ip("fd00::1").has_value());
         assert(!resolver->restore_fake_ip("fc00:4000::1").has_value());
 
-        listener.stop();
+        // Each reply proves the worker is active. Leave the next prefix incomplete.
+        for (int round = 0; round < 4; ++round) {
+            assert(listener.start("127.0.0.1", 0));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(listener.bound_tcp_port());
+            std::vector<uint8_t> request{0, static_cast<uint8_t>(q4->size())};
+            request.insert(request.end(), q4->begin(), q4->end());
+            request.push_back(0);
+            int sockets[4];
+            for (int& fd : sockets) {
+                fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+                assert(::send(fd, request.data(), request.size(), 0) == ssize_t(request.size()));
+                std::vector<uint8_t> reply(2 + r4_tcp->size());
+                assert(::recv(fd, reply.data(), reply.size(), MSG_WAITALL) == ssize_t(reply.size()));
+            }
+            listener.stop();
+            listener.stop();
+            for (int fd : sockets) {
+                pollfd pfd{fd, POLLIN, 0};
+                assert(::poll(&pfd, 1, 500) == 1);
+                char byte;
+                ssize_t n = ::recv(fd, &byte, 1, MSG_DONTWAIT);
+                assert(n == 0 || (n == -1 && errno == ECONNRESET));
+                ::close(fd);
+            }
+        }
     }
 
     // 6. Random TXID (non-sequential), CNAME loop failover (not cached as NODATA).
