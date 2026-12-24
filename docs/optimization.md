@@ -434,9 +434,9 @@ Hysteria 2 kept the direct UDP writer. In a separate 1 Gbit/s TCP uplink test on
 
 ### 7.7 Native UDP receive timeouts
 
-When the inbound declines socket ownership, the outbound reader waits for the first reply before allocating its 128 KiB buffer. It then sets a 100 ms receive timeout once. A timeout checks cancellation and the 300 s idle deadline. If the socket rejects the option, the reader keeps polling. Adopted sockets and landing connections bypass this path.
+When the inbound declines socket ownership, the outbound reader waits for the first reply before allocating its 128 KiB buffer. It then sets a 100 ms receive timeout once. A timeout checks cancellation and the 300 s idle deadline. If the socket rejects the option, the file status flags cannot be read or a declined handoff left the socket nonblocking, the reader keeps polling. The stream interface reserves zero for end of input. The reader drops empty replies without resetting the idle deadline and stops on shutdown. Adopted sockets and landing connections bypass this path.
 
-On macOS arm64 with AppleClang 21 and -O3, a separate IPv4 loopback sender paced bursts of six 1,400-byte datagrams. A test inbound declined adoption, checked sequence and contents and waited for a final one-byte reply after a 220 ms pause. Compared with `863d421`, process-wide Unix system calls fell from about two to one per delivered datagram. Forcing timeout setup to fail restored two calls and delivered all 17,857 packets at 100 Mbit/s.
+On macOS arm64 with AppleClang 21 and -O3, a separate IPv4 loopback sender paced bursts of six 1,400-byte datagrams. A test inbound declined adoption, checked sequence and contents and waited for a final one-byte reply after a 220 ms pause. In the initial experiment against `863d421`, process-wide Unix system calls fell from about two to one per delivered datagram. Forcing timeout setup to fail restored two calls and delivered all 17,857 packets at 100 Mbit/s.
 
 | Offered Mbit/s | Runs per build | Mean proxy CPU µs per delivered packet, before → after | Missing packets, before → after |
 |---:|---:|---:|---:|
@@ -446,3 +446,5 @@ On macOS arm64 with AppleClang 21 and -O3, a separate IPv4 loopback sender paced
 | 1,000 | 2 | 1.959 → 1.521 | 0 → 0 |
 
 Each comparison ran both builds twice in opposite order for 2 or 3 s per run. All 993 losses occurred in one 500 Mbit/s run. Four additional runs per build at that rate delivered every packet. These results characterize CPU cost under local load and do not establish a change in loss rate or saturation throughput.
+
+After adding the descriptor flag check and empty datagram handling, a fresh 2 s baseline, candidate, candidate, baseline comparison delivered all packets at all four rates. Unix system calls still fell from about two to one per packet. Mean CPU at 100 Mbit/s increased from 5.13 to 6.20 µs per packet in this repeat. At 200, 500 and 1,000 Mbit/s it fell from 5.13 to 4.10, 2.07 to 1.67 and 2.02 to 1.50 µs per packet respectively. The CPU result at low load varied between runs.

@@ -2264,7 +2264,7 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
 
     CompactThread down([&]() {
         std::optional<RelayBuffer> down_buf;
-        // This thread owns reads on the blocking native socket. A receive
+        // This thread owns reads on the native socket. A receive
         // timeout preserves idle checks without a poll before every read.
         const timeval slice{down_poll_slice / 1000, (down_poll_slice % 1000) * 1000};
         auto enable_timeout = [&] {
@@ -2301,7 +2301,12 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             if (!down_buf.has_value()) {
                 // Keep the first UDP wait lazy for flows that never receive a reply.
                 // On timeout setup failure, keep polling for the whole flow.
-                if (destination.transport == Transport::Udp) timed_recv = enable_timeout();
+                if (destination.transport == Transport::Udp) {
+                    // A declined adoption may have changed the descriptor flags.
+                    // SO_RCVTIMEO does not block a nonblocking recv.
+                    const int flags = ::fcntl(fd, F_GETFL, 0);
+                    timed_recv = flags >= 0 && !(flags & O_NONBLOCK) && enable_timeout();
+                }
                 down_buf.emplace();
             }
             ssize_t n = ::recv(fd, down_buf->data, kRelayBufferSize, 0);
@@ -2314,6 +2319,14 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                     continue;
                 }
                 break;
+            }
+            if (n == 0 && destination.transport == Transport::Udp) {
+                // Zero denotes EOF in the stream contract. Drop an empty datagram
+                // without extending the idle deadline. Shutdown also returns zero.
+                if (down_done.load(std::memory_order_relaxed) ||
+                    now_steady_sec() - last_activity_sec.load(std::memory_order_relaxed) >=
+                        kRelayIdleTimeoutSec) break;
+                continue;
             }
             if (n == 0) {
                 down_clean_eof.store(true, std::memory_order_relaxed);
