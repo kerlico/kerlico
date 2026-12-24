@@ -1,7 +1,7 @@
 #pragma once
 
 /// Unified user-space IPv4/IPv6 L3/L4 (TCP, UDP, ICMP Echo) packet <-> InboundStream
-/// stack shared by WireGuard (Inbound + Landing) and OpenVPN (Inbound):
+/// stack shared by tunnel modules:
 ///   1. Server Inbound mode: terminates inner client TCP/UDP flows without root or
 ///      kernel TUN devices, completing the TCP 3-way handshake before dispatching
 ///      `Handoff` to `Outbound`, with per-peer connection caps.

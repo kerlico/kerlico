@@ -3,7 +3,7 @@
 /// The single dialing module. Inbounds hand off flows; only this module picks
 /// an exit, resolves domains via the standalone DNS module (`libkerlico-dns`),
 /// and dials. Supports the five exits, node rules, sniffing/FakeDNS restore,
-/// and the multi-landing failover model from docs/project.md §3.
+/// and the multi-landing failover model from docs/architecture.md §3.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/dns/dns.hpp"
@@ -60,16 +60,14 @@ public:
     virtual void close_write() {}
     // Aborts both directions on idle timeout or transport error, waking any blocked read().
     virtual void abort() { close_write(); }
-    // Optional zero-copy kernel splice hooks: when a TCP direction is in raw
-    // unencrypted passthrough with zero buffered user-space bytes (e.g. SOCKS5 TCP,
-    // XTLS-Vision after kCommandDirect, ShadowTLS v1 post-handshake), returning
-    // fd >= 0 lets Outbound splice() directly in kernel space on Linux.
+    // Return fd >= 0 for Linux splice() only when this TCP direction passes
+    // bytes through unchanged and has no buffered user-space data.
     virtual int splice_read_fd() const { return -1; }
     virtual int splice_write_fd() const { return -1; }
     // Reports the dial result to the client protocol before copying starts.
     virtual void report_connect(bool ok) { (void)ok; }
     // Returns true if the protocol requires a connect-accepted reply before
-    // the client will send initial payload bytes (e.g. SOCKS5 CONNECT).
+    // the client will send initial payload bytes.
     virtual bool needs_connect_reply_before_sniff() const { return false; }
     // Timed read used by protocol sniffing (timeout_ms > 0).
     // Returns >0 bytes read, 0 on EOF, -1 on timeout (no data available yet),
@@ -169,14 +167,14 @@ public:
     void set_dns(std::shared_ptr<DnsResolver> resolver);
     std::shared_ptr<DnsResolver> dns() const;
 
-    // --- post-rule private-IP guard (docs/project.md §2.3 & §4.2) ---
+    // --- post-rule private-IP guard (docs/architecture.md §2.3 & §4.2) ---
     // When enabled, private/loopback/link-local destinations routed to Landing
     // or Warp are overridden to the matching Native exit. Defaults to false on
     // bare Outbound instances so loopback landing unit tests remain unaffected.
     void set_bypass_private_ip(bool enabled);
     bool bypass_private_ip() const;
 
-    // --- UDP session stickiness TTL (docs/project.md §3.3 & §4.3, default 300s) ---
+    // --- UDP session stickiness TTL (docs/architecture.md §3.3 & §4.3, default 300s) ---
     void set_udp_session_ttl(std::chrono::milliseconds ttl);
 
     // Sweeps expired UDP sticky sessions and expired DNS cache entries.

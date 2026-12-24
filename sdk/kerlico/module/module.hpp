@@ -69,7 +69,7 @@ struct LandingSpec {
 };
 
 struct ProtocolModule {
-    /// Canonical module name; equals the repository name (`vless`, `shadowsocks`, …).
+    /// Canonical module name matching the protocol repository name.
     const char* name;
     /// Config `protocol` values this module answers to.
     std::vector<std::string> aliases;

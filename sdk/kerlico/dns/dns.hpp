@@ -2,7 +2,7 @@
 
 /// Standalone DNS module (libkerlico-dns).
 ///
-/// Features (docs/project.md §4.4):
+/// Features (docs/architecture.md §4.4):
 ///   - `hosts` exact matching first (case-insensitive, trailing-dot normalized)
 ///   - `queryStrategy`: UseIP (A+AAAA), UseIPv4 (A), UseIPv6 (AAAA)
 ///   - RFC 1035 wire-format UDP/TCP queries with EDNS0, CNAME chain following,

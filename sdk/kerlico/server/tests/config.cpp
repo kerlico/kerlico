@@ -21,14 +21,14 @@ int main() {
     {
         auto config = ok(R"({
           "landings": {
-            "hk-a": { "protocol": "socks", "address": "203.0.113.10", "port": 1080,
+            "hk-a": { "protocol": "mock", "address": "203.0.113.10", "port": 1080,
                       "settings": { "user": "u", "pass": "p" } },
-            "us-vless": { "protocol": "vless", "address": "198.51.100.5", "port": 443 }
+            "us-b": { "protocol": "other", "address": "198.51.100.5", "port": 443 }
           },
-          "landingPolicies": { "pool": { "targets": ["hk-a", "us-vless"] } },
+          "landingPolicies": { "pool": { "targets": ["hk-a", "us-b"] } },
           "defaultLandingPolicy": "pool",
           "inbounds": [{
-            "tag": "n1", "protocol": "socks", "listen": "0.0.0.0", "port": 1080,
+            "tag": "n1", "protocol": "mock", "listen": "0.0.0.0", "port": 1080,
             "outbound": "default",
             "rules": [
               { "domain": ["example.com"], "outbound": "landing:pool" },
@@ -51,27 +51,27 @@ int main() {
 
     // Access control: a node granting a restricted list cannot use others.
     assert(rejected(R"({
-      "landings": { "a": { "protocol": "socks", "address": "1.1.1.1", "port": 1 },
-                     "b": { "protocol": "socks", "address": "1.1.1.2", "port": 1 } },
+      "landings": { "a": { "protocol": "mock", "address": "1.1.1.1", "port": 1 },
+                     "b": { "protocol": "mock", "address": "1.1.1.2", "port": 1 } },
       "landingPolicies": { "pool": { "targets": ["a", "b"] } },
-      "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "0.0.0.0", "port": 1080,
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "0.0.0.0", "port": 1080,
                      "landingAccess": ["a"],
                      "rules": [{ "domain": ["x"], "outbound": "landing:b" }] }]
     })"));
 
     assert(ok(R"({
-      "landings": { "a": { "protocol": "socks", "address": "1.1.1.1", "port": 1 },
-                     "b": { "protocol": "socks", "address": "1.1.1.2", "port": 1 } },
+      "landings": { "a": { "protocol": "mock", "address": "1.1.1.1", "port": 1 },
+                     "b": { "protocol": "mock", "address": "1.1.1.2", "port": 1 } },
       "landingPolicies": { "pool": { "targets": ["a", "b"] } },
-      "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "0.0.0.0", "port": 1080,
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "0.0.0.0", "port": 1080,
                      "landingAccess": ["a"],
                      "rules": [{ "domain": ["x"], "outbound": "landing:a" }] }]
     })").has_value());
 
     // An empty landingAccess forbids all landing rules.
     assert(rejected(R"({
-      "landings": { "a": { "protocol": "socks", "address": "1.1.1.1", "port": 1 } },
-      "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "0.0.0.0", "port": 1080,
+      "landings": { "a": { "protocol": "mock", "address": "1.1.1.1", "port": 1 } },
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "0.0.0.0", "port": 1080,
                      "landingAccess": [],
                      "rules": [{ "domain": ["x"], "outbound": "landing" }] }]
     })"));
@@ -83,36 +83,46 @@ int main() {
         assert(ServerConfig::parse(R"({ "inbounds": [] })", error).has_value());
     }
     assert(rejected(R"({ "inbounds": [{}] })"));
+    // The parser checks the settings shape and leaves its contents to the module.
+    {
+        auto config = ok(R"({
+          "inbounds": [{ "tag": "a", "protocol": "mock", "listen": "127.0.0.1",
+                         "port": 1080, "settings": { "mode": "custom" } }]
+        })");
+        assert(config && config->nodes.size() == 1);
+        assert(config->nodes[0].protocol == "mock");
+        assert(config->nodes[0].settings_json == R"({"mode":"custom"})");
+        assert(rejected(R"({
+          "inbounds": [{ "tag": "a", "protocol": "mock", "listen": "127.0.0.1",
+                         "port": 1080, "settings": [] }]
+        })"));
+    }
     assert(rejected(R"({
-      "inbounds": [{ "tag": "a", "protocol": "socks", "listen": "0.0.0.0", "port": 1 }],
-      "inbounds2": []
-    })") || true);
-    assert(rejected(R"({
-      "landings": { "a": { "protocol": "socks", "address": "1.1.1.1", "port": 1 } },
+      "landings": { "a": { "protocol": "mock", "address": "1.1.1.1", "port": 1 } },
       "landingPolicies": { "a": { "targets": ["a"] } },
-      "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "0.0.0.0", "port": 1 }]
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "0.0.0.0", "port": 1 }]
     })"));  // policy name collides with endpoint name
     assert(rejected(R"({
-      "landings": { "a": { "protocol": "socks", "address": "1.1.1.1", "port": 1 } },
+      "landings": { "a": { "protocol": "mock", "address": "1.1.1.1", "port": 1 } },
       "landingPolicies": { "pool": { "targets": ["missing"] } },
-      "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "0.0.0.0", "port": 1 }]
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "0.0.0.0", "port": 1 }]
     })"));
     assert(rejected(R"({
       "landingPolicies": { "pool": { "targets": [] } },
-      "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "0.0.0.0", "port": 1 }]
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "0.0.0.0", "port": 1 }]
     })"));
     assert(rejected(R"({
-      "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "0.0.0.0", "port": 1 },
-                   { "tag": "n", "protocol": "socks", "listen": "0.0.0.0", "port": 2 }]
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "0.0.0.0", "port": 1 },
+                   { "tag": "n", "protocol": "mock", "listen": "0.0.0.0", "port": 2 }]
     })"));  // duplicate tag
     assert(rejected(R"({
-      "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "10.0.0.1", "port": 1 }]
-    })"));  // listen must be 0.0.0.0 or ::
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "10.0.0.1", "port": 1 }]
+    })"));  // Only wildcard and loopback addresses are accepted.
 
     // Default node outbound and rule defaults.
     {
         auto config = ok(R"({
-          "inbounds": [{ "tag": "n", "protocol": "socks", "listen": "::", "port": 1080 }]
+          "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "::", "port": 1080 }]
         })");
         assert(config.has_value());
         assert(config->nodes[0].outbound == "default");

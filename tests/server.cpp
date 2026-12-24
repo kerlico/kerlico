@@ -2,7 +2,6 @@
 // through both, and per-node traffic counting works.
 
 #include "kerlico/server/server.hpp"
-#include "socks.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>
@@ -203,9 +202,9 @@ int main() {
     // A config naming an uncompiled protocol is rejected without starting.
     Server broken;
     assert(!broken.run(R"({
-      "inbounds": [{ "tag": "n", "protocol": "vless", "listen": "0.0.0.0", "port": 1 }]
+      "inbounds": [{ "tag": "n", "protocol": "uncompiled-test", "listen": "0.0.0.0", "port": 1 }]
     })", error));
-    assert(!error.empty());
+    assert(error == "protocol not compiled: uncompiled-test");
 
     // Classic Shadowsocks (`ss` / `shadowsocks`) inbound + landing assembly,
     // and strict rejection of classic ciphers on `ss2022` nodes.
@@ -246,10 +245,11 @@ int main() {
         Server bad_ss2022;
         assert(!bad_ss2022.run(R"({
           "inbounds": [{
-            "tag": "bad", "protocol": "ss2022", "listen": "127.0.0.1", "port": 0,
+            "tag": "bad", "protocol": "ss2022", "listen": "127.0.0.1", "port": 1080,
             "settings": { "method": "aes-256-gcm", "password": "pw" }
           }]
         })", error));
+        assert(error == "node bad failed to start: ss2022 nodes need a 2022-blake3 method");
     }
 
     std::printf("server assembly tests ok\n");

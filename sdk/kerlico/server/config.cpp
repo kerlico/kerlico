@@ -21,7 +21,7 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
     ServerConfig config;
 
     // Named landing endpoints. Names are unique and never collide with a
-    // policy name (docs/project.md §3.2).
+    // policy name (docs/architecture.md §3.2).
     std::set<std::string> endpoint_names;
     if (root.contains("landings") && root["landings"].is_object()) {
         for (auto it = root["landings"].begin(); it != root["landings"].end(); ++it) {

@@ -1,6 +1,6 @@
 #pragma once
 
-/// gRPC management API over cleartext HTTP/2 + HPACK (docs/project.md §4.5).
+/// gRPC management API over cleartext HTTP/2 + HPACK (docs/architecture.md §4.5).
 /// Exposes strictly three methods:
 ///   - /kerlico.Users/Add
 ///   - /kerlico.Users/Remove

@@ -12,3 +12,8 @@ __pycache__/
 # Build outputs.
 build/
 build-*/
+
+# BoringSSL's Go build helper is vendored source.
+!/sdk/third_party/boringssl/util/build/
+/sdk/third_party/boringssl/util/build/*
+!/sdk/third_party/boringssl/util/build/build.go

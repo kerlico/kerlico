@@ -1,7 +1,7 @@
 #pragma once
 
 /// Server JSON configuration: DNS, nodes, landings, policies. See
-/// docs/project.md §3 for the multi-landing model and §4.0 for node granularity.
+/// docs/architecture.md §3 for the multi-landing model and §4.0 for node granularity.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/dns/dns.hpp"
@@ -17,7 +17,7 @@ namespace kerlico {
 struct NodeConfig {
     std::string tag;
     std::string protocol;
-    std::string listen;      // "0.0.0.0" or "::"
+    std::string listen;      // IPv4 or IPv6 wildcard or loopback address
     uint16_t port{};
     std::string outbound;    // textual OutboundChoice or "landing:<name>"
     OutboundChoice outbound_choice{OutboundChoice::Default};

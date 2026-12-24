@@ -448,7 +448,7 @@ bool is_private_v6(const in6_addr& v6) {
     return false;
 }
 
-// Post-rule private/loopback/link-local override (docs/project.md §2.3 & §4.2).
+// Post-rule private/loopback/link-local override (docs/architecture.md §2.3 & §4.2).
 // Does NOT trigger any new local DNS query so `Landing` no-local-DNS semantics hold.
 std::optional<Exit> private_ip_native_override(
     const Destination& destination, const std::optional<ResolvedAddresses>& resolved_cache) {
@@ -1888,7 +1888,7 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
                 }
             }
 
-            // 3. UDP 300s sticky session lookup (docs/project.md §3.3 & §4.3).
+            // 3. UDP 300s sticky session lookup (docs/architecture.md §3.3 & §4.3).
             const bool is_udp = (flow.destination.transport == Transport::Udp);
             std::string udp_key;
             std::optional<Exit> sticky_exit;
@@ -1921,7 +1921,7 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
                                                       croute->default_choice, flow.destination,
                                                       active_dns, resolved_cache, landing_name);
 
-            // 4. Optional post-rule private-IP guard (docs/project.md §2.3 & §4.2).
+            // 4. Optional post-rule private-IP guard (docs/architecture.md §2.3 & §4.2).
             if (bypass_private_ip_.load(std::memory_order_relaxed) &&
                 (exit == Exit::Landing || exit == Exit::WarpV4 || exit == Exit::WarpV6)) {
                 if (auto native_exit =

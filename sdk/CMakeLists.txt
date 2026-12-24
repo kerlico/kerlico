@@ -5,8 +5,8 @@
 #   kerlico-core      domain types, socket tuning, containers, parallel crypto
 #   kerlico-dns       standalone DNS resolver / listener / FakeDNS
 #   kerlico-outbound  the only dialer: rules, exits, landings, stats
-#   kerlico-ipstack   user-space IPv4/IPv6 TCP/UDP stack (wireguard, openvpn)
-#   kerlico-lshpack   HPACK (gRPC API, VLESS XHTTP)
+#   kerlico-ipstack   user-space IPv4/IPv6 TCP/UDP stack
+#   kerlico-lshpack   HPACK for HTTP/2
 #   kerlico-module    ProtocolModule contract + JSON helpers
 #   kerlico-server    config, gRPC API, Server (protocol-agnostic)
 cmake_minimum_required(VERSION 3.21)

@@ -25,8 +25,10 @@ endforeach()
 kerlico_add_module_registry()
 kerlico_add_server_executable(kerlico-server-bin OUTPUT_NAME kerlico-server)
 
-# Integration tests over the assembled server (need socks + shadowsocks).
+# Integration tests over the assembled server.
 if(KERLICO_WITH_SOCKS AND KERLICO_WITH_SHADOWSOCKS)
-  kerlico_add_test(server SOURCES tests/server.cpp LIBS kerlico-server kerlico-modules kerlico-socks)
+  kerlico_add_test(server SOURCES tests/server.cpp LIBS kerlico-server kerlico-modules)
+endif()
+if(KERLICO_WITH_SOCKS)
   kerlico_add_test(api SOURCES tests/api.cpp LIBS kerlico-server kerlico-modules kerlico-lshpack)
 endif()

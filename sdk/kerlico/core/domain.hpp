@@ -2,7 +2,7 @@
 
 /// Domain types shared by every module: settings, destinations, exits and
 /// outbound choices. Protocol inbounds hand off flows; only the outbound
-/// module dials. See docs/project.md.
+/// module dials. See docs/architecture.md.
 
 #include <cstdint>
 #include <map>
