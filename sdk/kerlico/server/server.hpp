@@ -43,6 +43,11 @@ public:
     // per-node routes, then runs every node.
     bool start(const ServerConfig& config, std::string& error);
 
+    // Checks shared configuration and compiled roles without invoking factories.
+    static std::optional<ServerConfig> check_config(const std::string& text,
+                                                     const ModuleRegistry& modules,
+                                                     std::string& error);
+
     // Parses config text, installs DNS & landings, and starts all nodes.
     bool run(const std::string& config_text, std::string& error);
 

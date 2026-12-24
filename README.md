@@ -48,7 +48,7 @@ ctest --test-dir build --output-on-failure
 ./build/kerlico-server -c config.json      # supply your deployment config
 ```
 
-After switching revisions in an existing clone, run `git submodule update --init --recursive` to check out the protocol commits pinned by that revision. Pass `-DKERLICO_WITH_OPENVPN=OFF` at configure time to omit OpenVPN, for example. Use `-v` to list the linked modules. The `-t` check parses the shared configuration without starting protocol modules.
+After switching revisions in an existing clone, run `git submodule update --init --recursive` to check out the protocol commits pinned by that revision. Pass `-DKERLICO_WITH_OPENVPN=OFF` at configure time to omit OpenVPN, for example. Use `-v` to list the linked modules. The `-t` check parses the shared configuration and verifies that every inbound and landing alias supports its configured role in this binary. It opens no listeners and makes no outbound connections. Protocol settings, certificate files and bind availability still require startup checks.
 
 ## Build one protocol
 

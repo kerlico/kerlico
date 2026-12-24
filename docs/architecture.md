@@ -444,6 +444,8 @@ sequenceDiagram
     participant O as Outbound
     M->>S: run(config_text)
     S->>S: ServerConfig::parse
+    S->>R: Check all aliases and required roles
+    R-->>S: Reject unsupported roles before any factory runs
     loop every landing endpoint
         S->>R: find(endpoint.protocol)
         R-->>S: ProtocolModule
@@ -458,6 +460,7 @@ sequenceDiagram
     end
 ```
 
+- `Server::check_config` runs the shared parser and checks the registry without calling either factory. Both `--check` and `Server::run` use it. Only startup validates protocol-specific settings and tries to bind listeners.
 - The server uses one entry point per protocol: `const kerlico::ProtocolModule& kerlico::modules::<name>()`. Its `src/module.cpp` turns node / landing JSON into the protocol's own objects; nothing else in the repository is called by the server.
 - `kerlico_add_protocol(NAME <name> TARGET <target>)` records the module. `kerlico_add_module_registry()` generates `builtin_modules()` over every recorded module, so adding a protocol never edits server code.
 - An unknown inbound alias fails startup with `protocol not compiled: <alias>`. An unknown landing alias fails with `landing protocol not compiled: <alias>`.
