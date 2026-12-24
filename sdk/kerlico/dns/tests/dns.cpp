@@ -66,7 +66,7 @@ struct MockUpstream {
                                      static_cast<uint8_t>(sizeof(cname_rdata))});
             resp.insert(resp.end(), cname_rdata, cname_rdata + sizeof(cname_rdata));
             // RR2: A 203.0.113.42 referencing cname_rdata via compression pointer
-            resp.push_back(0xC0);
+            resp.push_back(static_cast<uint8_t>(0xC0 | (cname_pos >> 8)));
             resp.push_back(static_cast<uint8_t>(cname_pos));
             resp.insert(resp.end(), {0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 42});
         } else if (qtype == dns_wire::kTypeAAAA) {
@@ -218,6 +218,19 @@ int main() {
         // Strategy override UseIPv4 only returns A.
         auto v4_only = resolver.resolve("app.mock.test", QueryStrategy::UseIPv4);
         assert(v4_only.v4.size() == 1 && v4_only.v6.empty());
+
+        // The final byte of the cache probe distinguishes A from AAAA at
+        // the maximum legal host length. Longer input must never alias it.
+        const std::string label(63, 'a');
+        const std::string longest = label + "." + label + "." + label + "." + std::string(61, 'b');
+        assert(longest.size() == 253);
+        auto both = resolver.resolve(longest);
+        assert(both.v4 == res.v4 && both.v6 == res.v6);
+        auto v6 = resolver.resolve(longest + ".", QueryStrategy::UseIPv6);
+        assert(v6.v4.empty() && v6.v6 == res.v6);
+        assert(resolver.resolve_for_listener(longest, dns_wire::kTypeA).addresses == res.v4);
+        assert(resolver.resolve(longest + "b").empty());
+        assert(mock.udp_queries.load() == first_count + 2);
     }
 
     // 4. Truncated UDP response (TC=1) automatically retries over TCP.

@@ -27,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -198,7 +199,10 @@ private:
         std::chrono::steady_clock::time_point expires_at;
     };
     mutable std::mutex cache_mutex_;
-    mutable std::unordered_map<std::string, CacheEntry> cache_;
+    struct CacheHash : std::hash<std::string_view> {
+        using is_transparent = void;
+    };
+    mutable std::unordered_map<std::string, CacheEntry, CacheHash, std::equal_to<>> cache_;
 
     mutable FakeDnsPool fake_pool_;
 };

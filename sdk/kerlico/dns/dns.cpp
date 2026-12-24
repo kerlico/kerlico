@@ -25,6 +25,7 @@ namespace {
 
 constexpr size_t kMaxDnsCacheEntries = 4096;
 constexpr size_t kMaxCachedAddressesPerEntry = 16;
+constexpr size_t kMaxHostLength = 253;
 
 uint16_t random_txid() {
     uint16_t id = 0;
@@ -188,7 +189,7 @@ namespace {
 
 bool encode_qname(std::string_view host, std::vector<uint8_t>& out) {
     while (!host.empty() && host.back() == '.') host.remove_suffix(1);
-    if (host.empty() || host.size() > 253) return false;
+    if (host.empty() || host.size() > kMaxHostLength) return false;
     for (unsigned char c : host) {
         if (c <= 0x20 || c >= 0x7F) return false;
     }
@@ -939,10 +940,11 @@ std::optional<std::vector<uint8_t>> DnsResolver::exchange_once(
 
 std::optional<DnsParsedAnswer> DnsResolver::query_type(const std::string& norm_host,
                                                        uint16_t qtype) const {
-    std::string cache_key;
-    cache_key.reserve(norm_host.size() + 1);
-    cache_key.append(norm_host);
-    cache_key.push_back(qtype_cache_tag(qtype));
+    if (norm_host.size() > kMaxHostLength) return std::nullopt;
+    char key[kMaxHostLength + 1];
+    std::memcpy(key, norm_host.data(), norm_host.size());
+    key[norm_host.size()] = qtype_cache_tag(qtype);
+    std::string_view cache_key(key, norm_host.size() + 1);
 
     auto now = std::chrono::steady_clock::now();
     {
@@ -1020,7 +1022,7 @@ std::optional<DnsParsedAnswer> DnsResolver::query_type(const std::string& norm_h
             }
             entry.rcode = parsed->rcode;
             entry.expires_at = now + std::chrono::seconds(ttl);
-            cache_[std::move(cache_key)] = std::move(entry);
+            cache_[std::string(cache_key)] = std::move(entry);
             return parsed;
         }
     }
@@ -1084,15 +1086,15 @@ ResolvedAddresses DnsResolver::resolve(const std::string& host,
     bool got_any_wire_response = false;
 
     // Combined single-lock cache probe for A and/or AAAA using one reusable key buffer.
-    {
-        std::string cache_key;
-        cache_key.reserve(norm.size() + 1);
-        cache_key.append(norm);
-        cache_key.push_back('\x01');
+    if (norm.size() <= kMaxHostLength) {
+        char key[kMaxHostLength + 1];
+        std::memcpy(key, norm.data(), norm.size());
+        std::string_view cache_key(key, norm.size() + 1);
 
         const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(cache_mutex_);
         if (want_v4) {
+            key[norm.size()] = qtype_cache_tag(dns_wire::kTypeA);
             auto it = cache_.find(cache_key);
             if (it != cache_.end()) {
                 if (it->second.expires_at > now) {
@@ -1105,7 +1107,7 @@ ResolvedAddresses DnsResolver::resolve(const std::string& host,
             }
         }
         if (want_v6) {
-            cache_key.back() = '\x1c';
+            key[norm.size()] = qtype_cache_tag(dns_wire::kTypeAAAA);
             auto it = cache_.find(cache_key);
             if (it != cache_.end()) {
                 if (it->second.expires_at > now) {

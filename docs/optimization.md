@@ -350,6 +350,8 @@ Before optimizing another protocol, decide whether it is a **layered composite p
 45. **Choose the TCP fragment size by protocol version**. Classic SS uses only 14 bits of its length field; SIP022 can use the full 16 bits, so a 65,264 B write can be sealed as a single frame in SS2022. Send and receive buffers must hold the maximum payload plus the first-packet salt, the header, and the authentication tag, and data is appended directly when enough room remains. The native blocking TCP downlink uses `SO_RCVTIMEO` to keep its idle check and skips the `poll` before every read.
 46. **`shutdown` and `close` belong at different points**. A SOCKS UDP receive thread may already have obtained the old fd from `poll`. On retirement, first block new sends, then wake and `join` the receive thread, and `close` last, so the old thread cannot read data from a new socket that has reused the fd.
 
+47. **Allocate DNS cache keys only on insertion.** A normalized DNS name fits in 253 bytes. Append one byte for the address family in a stack buffer, probe the owning string map with a temporary `std::string_view` and change only the tag between A and AAAA under one lock. Check the length before copying. The address vectors returned to callers still own their storage. Test both a short name and one longer than the standard library's inline string capacity when counting allocations.
+
 ### 7.3 Verification discipline and the measured `mieru` gains as a yardstick
 
 Every deep-optimization commit must pass four verification gates:
