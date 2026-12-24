@@ -112,37 +112,6 @@ typedef   signed int       S32;
 typedef unsigned long long U64;
 #endif
 
-#if defined(__GNUC__)  && !defined(XXH_USE_UNALIGNED_ACCESS)
-#  define _PACKED __attribute__ ((packed))
-#else
-#  define _PACKED
-#endif
-
-#if !defined(XXH_USE_UNALIGNED_ACCESS) && !defined(__GNUC__)
-#  ifdef __IBMC__
-#    pragma pack(1)
-#  else
-#    pragma pack(push, 1)
-#  endif
-#endif
-
-typedef struct _U32_S
-{
-    U32 v;
-} _PACKED U32_S;
-typedef struct _U64_S
-{
-    U64 v;
-} _PACKED U64_S;
-
-#if !defined(XXH_USE_UNALIGNED_ACCESS) && !defined(__GNUC__)
-#  pragma pack(pop)
-#endif
-
-#define A32(x) (((U32_S *)(x))->v)
-#define A64(x) (((U64_S *)(x))->v)
-
-
 //***************************************
 // Compiler-specific Functions and Macros
 //***************************************
@@ -224,10 +193,12 @@ typedef enum { XXH_aligned, XXH_unaligned } XXH_alignment;
 FORCE_INLINE U32 XXH_readLE32_align(const void *ptr, XXH_endianess endian,
                                     XXH_alignment align)
 {
+    U32 value;
     if (align == XXH_unaligned)
-        return endian == XXH_littleEndian ? A32(ptr) : XXH_swap32(A32(ptr));
+        XXH_memcpy(&value, ptr, sizeof(value));
     else
-        return endian == XXH_littleEndian ? *(U32 *)ptr : XXH_swap32(*(U32 *)ptr);
+        value = *(const U32 *)ptr;
+    return endian == XXH_littleEndian ? value : XXH_swap32(value);
 }
 
 FORCE_INLINE U32 XXH_readLE32(const void *ptr, XXH_endianess endian)
@@ -238,10 +209,12 @@ FORCE_INLINE U32 XXH_readLE32(const void *ptr, XXH_endianess endian)
 FORCE_INLINE U64 XXH_readLE64_align(const void *ptr, XXH_endianess endian,
                                     XXH_alignment align)
 {
+    U64 value;
     if (align == XXH_unaligned)
-        return endian == XXH_littleEndian ? A64(ptr) : XXH_swap64(A64(ptr));
+        XXH_memcpy(&value, ptr, sizeof(value));
     else
-        return endian == XXH_littleEndian ? *(U64 *)ptr : XXH_swap64(*(U64 *)ptr);
+        value = *(const U64 *)ptr;
+    return endian == XXH_littleEndian ? value : XXH_swap64(value);
 }
 
 FORCE_INLINE U64 XXH_readLE64(const void *ptr, XXH_endianess endian)
