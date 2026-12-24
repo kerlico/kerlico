@@ -163,4 +163,5 @@ Name files `NNNN-short-title.md`. Each record has Context, Decision, Alternative
 - Commit messages: Conventional Commits in English (`feat(vless): …`, `fix(outbound): …`, `docs: …`). The subject is at most 72 characters and the body explains why.
 - Work on a branch and merge to `main` through a PR. The main repository's submodule bumps are their own commits: `chore(protocols): bump vless to <short-sha>`.
 - Tags are `vMAJOR.MINOR.PATCH` and are versioned per repository. The main repository's release notes list the protocol commit each submodule points at.
+- Set the main version once in `sdk/cmake/KerlicoVersion.cmake`. Standalone release builds pass `-DKERLICO_SERVER_VERSION=MAJOR.MINOR.PATCH` without the tag prefix. Check each binary's `--version` output against its tag and expected modules.
 - Never commit secrets, machine inventories, `.env` files or build outputs.

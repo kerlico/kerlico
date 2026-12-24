@@ -22,7 +22,7 @@
 
 namespace {
 
-constexpr const char* kKerlicoVersion = "2.6.0";
+constexpr const char* kKerlicoVersion = KERLICO_SERVER_VERSION;
 
 std::string module_list() {
     std::string out;

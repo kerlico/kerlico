@@ -2,7 +2,11 @@
 # per protocol under protocols/. Builds the full `kerlico-server`.
 # See docs/architecture.md §5.
 cmake_minimum_required(VERSION 3.21)
-project(kerlico VERSION 2.6.0 LANGUAGES C CXX)
+include(sdk/cmake/KerlicoVersion.cmake)
+project(kerlico VERSION ${KERLICO_SDK_VERSION} LANGUAGES C CXX)
+if(DEFINED KERLICO_SERVER_VERSION)
+  message(FATAL_ERROR "KERLICO_SERVER_VERSION applies only to standalone protocol builds")
+endif()
 
 include(sdk/cmake/KerlicoDefaults.cmake)
 set(KERLICO_SDK_TESTS ON CACHE BOOL "" FORCE)

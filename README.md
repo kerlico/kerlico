@@ -62,6 +62,8 @@ ctest --test-dir build-socks --output-on-failure
 ./build-socks/kerlico-socks-server -v
 ```
 
+Standalone binaries report the SDK version by default. For a protocol release, add `-DKERLICO_SERVER_VERSION=1.2.3` to the standalone configure command, using the protocol's numeric version without the tag's `v` prefix. The full server always reports the SDK version.
+
 In a separate protocol checkout, set `KERLICO_SDK_DIR` to the absolute path of a Kerlico checkout or its `sdk/` directory. If unset, CMake fetches `kerlico/kerlico` without protocol submodules. The default ref is `main`. Select a branch or tag containing the SDK with `-DKERLICO_SDK_REF=<ref>`. Use a fresh build directory when switching SDK sources.
 
 ## Documentation
