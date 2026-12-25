@@ -167,11 +167,11 @@ shadowsocks.aes-128-gcm.tcp,jp,down,35,2,1,1,2,ok,,1,skipped,unobserved,,paired,
 shadowsocks.aes-128-gcm.tcp,jp,down,105,2,1,1,2,ok,,1,skipped,unobserved,,paired,v2safe,2,all,0,0,0,0,0,,,,105.0,105.0,104.87168,100.0,100.0,0,0,0,JP-C
 shadowsocks.aes-128-gcm.tcp,jp,down,525,2,1,1,2,ok,,1,skipped,unobserved,,paired,v2safe,2,all,0,0,0,0,0,,,,524.025856,524.025856,523.386176,100.0,99.814449,0,0,0,JP-C
 shadowsocks.aes-128-gcm.tcp,jp,down,955,2,1,1,2,ok,,1,skipped,unobserved,,paired,v2safe,2,all,0,0,0,0,0,,,,940.572672,926.941184,926.022273,100.0,97.061904,0,0,0,JP-C
-shadowsocks.aes-128-gcm.tcp,eu,up,35,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
+shadowsocks.aes-128-gcm.tcp,eu,up,35,2,1,1,5,ok,,4,failed,unobserved,,paired,win-eu-drain-v1,2,prefix,0,0,0,0,0,424648000,1193465872,False,20.185088,18.874368,16.89246,100.0,53.926766,0,0,0,EU-C
 shadowsocks.aes-128-gcm.tcp,eu,up,105,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 shadowsocks.aes-128-gcm.tcp,eu,up,525,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 shadowsocks.aes-128-gcm.tcp,eu,up,955,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
-shadowsocks.aes-128-gcm.tcp,eu,down,35,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
+shadowsocks.aes-128-gcm.tcp,eu,down,35,2,1,1,5,ok,,4,failed,unobserved,,paired,win-eu-drain-v1,2,prefix,0,0,0,0,0,238220543,994818500,False,35.0,35.0,34.95712,100.0,100.0,0,0,0,EU-C
 shadowsocks.aes-128-gcm.tcp,eu,down,105,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 shadowsocks.aes-128-gcm.tcp,eu,down,525,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 shadowsocks.aes-128-gcm.tcp,eu,down,955,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C

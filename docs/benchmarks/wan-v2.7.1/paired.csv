@@ -167,11 +167,11 @@ shadowsocks.aes-128-gcm.tcp,jp,down,35,JP-C,dual,sslocal,paired,2,35.0,paired,5,
 shadowsocks.aes-128-gcm.tcp,jp,down,105,JP-C,dual,sslocal,paired,2,105.0,paired,6,104.333312,,matched_schedule,tcp_gate,4,100.0,all,ok,100.0,ok,,1
 shadowsocks.aes-128-gcm.tcp,jp,down,525,JP-C,dual,sslocal,paired,2,524.025856,paired,6,524.288,,matched_schedule,tcp_gate,4,100.0,all,ok,100.0,ok,,1
 shadowsocks.aes-128-gcm.tcp,jp,down,955,JP-C,dual,sslocal,paired,2,926.941184,paired,6,911.474688,,matched_schedule,tcp_gate,4,100.0,all,ok,100.0,ok,,1
-shadowsocks.aes-128-gcm.tcp,eu,up,35,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
+shadowsocks.aes-128-gcm.tcp,eu,up,35,EU-C,dual,sslocal release,paired,5,18.874368,paired,2,20.97152,,matched_schedule,tcp_gate,1,100.0,prefix,ok,100.0,ok,,1
 shadowsocks.aes-128-gcm.tcp,eu,up,105,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
 shadowsocks.aes-128-gcm.tcp,eu,up,525,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
 shadowsocks.aes-128-gcm.tcp,eu,up,955,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.tcp,eu,down,35,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
+shadowsocks.aes-128-gcm.tcp,eu,down,35,EU-C,dual,sslocal release,paired,5,35.0,paired,2,35.0,,matched_schedule,tcp_gate,1,100.0,prefix,ok,100.0,ok,,1
 shadowsocks.aes-128-gcm.tcp,eu,down,105,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
 shadowsocks.aes-128-gcm.tcp,eu,down,525,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
 shadowsocks.aes-128-gcm.tcp,eu,down,955,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,

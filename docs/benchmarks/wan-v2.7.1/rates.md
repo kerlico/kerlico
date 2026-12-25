@@ -186,7 +186,7 @@ The client sent data to the fixed server in Japan. Each column names the target 
 | shadowsocks.2022-blake3-aes-256-gcm-eih.udp | — | — | — | — |
 | shadowsocks.2022-blake3-chacha20-poly1305.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-chacha20-poly1305.udp | — | — | — | — |
-| shadowsocks.aes-128-gcm.tcp | — | — | — | — |
+| shadowsocks.aes-128-gcm.tcp | 18.874 | — | — | — |
 | shadowsocks.aes-128-gcm.udp | — | — | — | — |
 | shadowsocks.aes-256-gcm.tcp | — | — | — | — |
 | shadowsocks.aes-256-gcm.udp | — | — | — | — |
@@ -270,7 +270,7 @@ The fixed server in Japan sent data to the client. Each column names the target 
 | shadowsocks.2022-blake3-aes-256-gcm-eih.udp | — | — | — | — |
 | shadowsocks.2022-blake3-chacha20-poly1305.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-chacha20-poly1305.udp | — | — | — | — |
-| shadowsocks.aes-128-gcm.tcp | — | — | — | — |
+| shadowsocks.aes-128-gcm.tcp | 35.000 | — | — | — |
 | shadowsocks.aes-128-gcm.udp | — | — | — | — |
 | shadowsocks.aes-256-gcm.tcp | — | — | — | — |
 | shadowsocks.aes-256-gcm.udp | — | — | — | — |

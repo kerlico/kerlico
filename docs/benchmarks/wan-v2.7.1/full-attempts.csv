@@ -1,4 +1,5 @@
 client_region,case_id,implementation,attempt,first_r4,status,outcome,clean_steps,first_complete_r4,driver,carrier_variant
+eu,wireguard.ikpsk2.tcp,upstream,3,1,failed,interrupted,0,0,win-eu-drain-v1,v3
 jp,anytls.shadowtls-v1-uot-v1.udp,kerlico,1,1,skipped,skipped,0,0,v2safe,
 jp,anytls.shadowtls-v1-uot-v1.udp,kerlico,2,0,failed,interrupted,7,0,v2safe,
 jp,anytls.shadowtls-v1-uot-v2-connect.udp,kerlico,1,1,skipped,skipped,0,0,v2safe,

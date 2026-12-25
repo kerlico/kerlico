@@ -41,3 +41,5 @@ Kerlico attempt 3 failed overall. On upload both peers reported status 14 and co
 Upstream attempt 2 completed both 35 Mbit/s directions with 4,375,000 bytes submitted and received on time in each. The two servers requested the same schedule, but the first Kerlico level-one attempt did not complete it. These observations cannot support a matched comparison.
 
 The [local TCP stack tests](local-stack.md) examine a possible mechanism under controlled conditions. The field measurements do not identify which limit applied.
+
+Upstream attempt 3 requested all four rates. The server stopped on memory pressure during the probes. Three of twelve exchanges completed. No warm-up or steady window began. This interrupted attempt remains in the [full-schedule history](full-attempts.csv). It contributes no additional rate.

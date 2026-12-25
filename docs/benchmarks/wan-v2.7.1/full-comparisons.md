@@ -56,6 +56,7 @@ These initial outcomes remain visible even if a later session succeeded. Clean s
 
 | Region | Case | Implementation | First R4 | Outcome | Clean steps | First complete R4 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| eu | wireguard.ikpsk2.tcp | upstream | 3 | interrupted | 0 | — |
 | jp | anytls.shadowtls-v1-uot-v1.udp | kerlico | 1 | skipped | 0 | — |
 | jp | anytls.shadowtls-v1-uot-v2-connect.udp | kerlico | 1 | skipped | 0 | — |
 | jp | anytls.shadowtls-v1-uot-v2-nonconnect.udp | kerlico | 1 | skipped | 0 | 2 |
