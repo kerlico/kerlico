@@ -183,14 +183,14 @@ shadowsocks.aes-128-gcm.udp,jp,down,35,JP-C,dual,sslocal,paired,1,35.0,paired,2,
 shadowsocks.aes-128-gcm.udp,jp,down,105,JP-C,dual,sslocal,paired,1,104.736,not_measured,,,,inconclusive,,,,all,failed,99.96335,,,
 shadowsocks.aes-128-gcm.udp,jp,down,525,JP-C,dual,sslocal,driver_error,1,346.464,not_measured,,,,inconclusive,,,,all,failed,66.111985,,,
 shadowsocks.aes-128-gcm.udp,jp,down,955,JP-C,dual,sslocal,session_no_window,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.udp,eu,up,35,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.udp,eu,up,105,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.udp,eu,up,525,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.udp,eu,up,955,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.udp,eu,down,35,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.udp,eu,down,105,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.udp,eu,down,525,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-shadowsocks.aes-128-gcm.udp,eu,down,955,EU-C,dual,sslocal release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
+shadowsocks.aes-128-gcm.udp,eu,up,35,EU-C,dual,sslocal release,paired,5,35.0,paired,2,34.992,,matched_schedule,v3,1,100.0,prefix,ok,100.0,ok,,1
+shadowsocks.aes-128-gcm.udp,eu,up,105,EU-C,dual,sslocal release,paired,6,104.9952,not_measured,,,,inconclusive,,,,all,failed,100.0,,,
+shadowsocks.aes-128-gcm.udp,eu,up,525,EU-C,dual,sslocal release,driver_error,6,218.5344,not_measured,,,,inconclusive,,,,all,failed,45.831636,,,
+shadowsocks.aes-128-gcm.udp,eu,up,955,EU-C,dual,sslocal release,session_no_window,,,not_measured,,,,inconclusive,,,,,,,,,
+shadowsocks.aes-128-gcm.udp,eu,down,35,EU-C,dual,sslocal release,paired,5,35.0,paired,2,35.0,,matched_schedule,v3,1,100.0,prefix,ok,100.0,ok,,1
+shadowsocks.aes-128-gcm.udp,eu,down,105,EU-C,dual,sslocal release,paired,6,89.0976,not_measured,,,,inconclusive,,,,all,failed,100.0,,,
+shadowsocks.aes-128-gcm.udp,eu,down,525,EU-C,dual,sslocal release,session_no_window,,,not_measured,,,,inconclusive,,,,,,,,,
+shadowsocks.aes-128-gcm.udp,eu,down,955,EU-C,dual,sslocal release,session_no_window,,,not_measured,,,,inconclusive,,,,,,,,,
 shadowsocks.aes-256-gcm.tcp,jp,up,35,JP-C,dual,sslocal,paired,1,35.0,paired,2,34.603008,,matched_schedule,tcp_gate,4,100.0,all,ok,100.0,ok,,1
 shadowsocks.aes-256-gcm.tcp,jp,up,105,JP-C,dual,sslocal,paired,1,105.0,paired,2,104.333312,,matched_schedule,tcp_gate,4,100.0,all,ok,100.0,ok,,1
 shadowsocks.aes-256-gcm.tcp,jp,up,525,JP-C,dual,sslocal,paired,1,523.763712,paired,2,524.812288,,matched_schedule,tcp_gate,4,100.0,all,ok,100.0,ok,,1
@@ -327,11 +327,11 @@ vless.vision.tcp,jp,down,35,JP-C,dual,Xray outbound,paired,2,35.0,not_measured,,
 vless.vision.tcp,jp,down,105,JP-C,dual,Xray outbound,paired,2,105.0,not_measured,,,,inconclusive,,,,all,ok,100.0,,,
 vless.vision.tcp,jp,down,525,JP-C,dual,Xray outbound,paired,2,525.0,not_measured,,,,inconclusive,,,,all,ok,100.0,,,
 vless.vision.tcp,jp,down,955,JP-C,dual,Xray outbound,paired,2,944.504832,not_measured,,,,inconclusive,,,,all,ok,100.0,,,
-vless.vision.tcp,eu,up,35,EU-C,dual,Xray release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
+vless.vision.tcp,eu,up,35,EU-C,dual,Xray release,paired,2,21.233664,not_measured,,,,inconclusive,,,,prefix,failed,100.0,,,
 vless.vision.tcp,eu,up,105,EU-C,dual,Xray release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
 vless.vision.tcp,eu,up,525,EU-C,dual,Xray release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
 vless.vision.tcp,eu,up,955,EU-C,dual,Xray release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
-vless.vision.tcp,eu,down,35,EU-C,dual,Xray release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
+vless.vision.tcp,eu,down,35,EU-C,dual,Xray release,paired,2,35.0,not_measured,,,,inconclusive,,,,prefix,failed,100.0,,,
 vless.vision.tcp,eu,down,105,EU-C,dual,Xray release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
 vless.vision.tcp,eu,down,525,EU-C,dual,Xray release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
 vless.vision.tcp,eu,down,955,EU-C,dual,Xray release,not_attempted,,,not_measured,,,,inconclusive,,,,,,,,,
@@ -919,14 +919,14 @@ hysteria2.quic-none.tcp,jp,down,35,JP-C,dual,Hysteria client,paired,1,35.0,paire
 hysteria2.quic-none.tcp,jp,down,105,JP-C,dual,Hysteria client,paired,1,104.8576,not_measured,,,,alternate,,,,all,ok,100.0,,,
 hysteria2.quic-none.tcp,jp,down,525,JP-C,dual,Hysteria client,paired,1,347.078656,not_measured,,,,alternate,,,,all,ok,100.0,,,
 hysteria2.quic-none.tcp,jp,down,955,JP-C,dual,Hysteria client,paired,1,273.94048,not_measured,,,,alternate,,,,all,ok,100.0,,,
-hysteria2.quic-none.tcp,eu,up,35,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-none.tcp,eu,up,105,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-none.tcp,eu,up,525,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-none.tcp,eu,up,955,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-none.tcp,eu,down,35,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-none.tcp,eu,down,105,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-none.tcp,eu,down,525,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-none.tcp,eu,down,955,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
+hysteria2.quic-none.tcp,eu,up,35,EU-C,dual,Hysteria core API,paired,2,8.650752,paired,3,17.825792,,alternate,v3,1,100.0,prefix,ok,100.0,ok,,1
+hysteria2.quic-none.tcp,eu,up,105,EU-C,dual,Hysteria core API,paired,3,10.223616,paired,4,80.216064,,alternate,v3,4,100.0,all,ok,100.0,ok,,1
+hysteria2.quic-none.tcp,eu,up,525,EU-C,dual,Hysteria core API,paired,3,9.961472,paired,4,56.623104,,alternate,v3,4,100.0,all,ok,100.0,ok,,1
+hysteria2.quic-none.tcp,eu,up,955,EU-C,dual,Hysteria core API,paired,3,9.961472,paired,4,88.604672,,alternate,v3,4,100.0,all,ok,100.0,ok,,1
+hysteria2.quic-none.tcp,eu,down,35,EU-C,dual,Hysteria core API,paired,2,35.0,paired,3,35.0,,alternate,v3,1,100.0,prefix,ok,100.0,ok,,1
+hysteria2.quic-none.tcp,eu,down,105,EU-C,dual,Hysteria core API,paired,3,105.0,paired,4,105.0,,alternate,v3,4,100.0,all,ok,100.0,ok,,1
+hysteria2.quic-none.tcp,eu,down,525,EU-C,dual,Hysteria core API,paired,3,212.860928,paired,4,222.035968,,alternate,v3,4,100.0,all,ok,100.0,ok,,1
+hysteria2.quic-none.tcp,eu,down,955,EU-C,dual,Hysteria core API,paired,3,222.035968,paired,4,159.383552,,alternate,v3,4,100.0,all,ok,100.0,ok,,1
 hysteria2.quic-none.udp,jp,up,35,JP-C,dual,Hysteria client,paired,1,34.8672,not_measured,,,,alternate,,,,all,failed,100.0,,,
 hysteria2.quic-none.udp,jp,up,105,JP-C,dual,Hysteria client,paired,1,102.5376,not_measured,,,,alternate,,,,all,failed,100.0,,,
 hysteria2.quic-none.udp,jp,up,525,JP-C,dual,Hysteria client,driver_error,1,385.968,not_measured,,,,alternate,,,,all,failed,75.929823,,,
@@ -951,14 +951,14 @@ hysteria2.quic-salamander.tcp,jp,down,35,JP-C,dual,Hysteria client,paired,1,35.0
 hysteria2.quic-salamander.tcp,jp,down,105,JP-C,dual,Hysteria client,paired,1,105.0,not_measured,,,,alternate,,,,all,ok,100.0,,,
 hysteria2.quic-salamander.tcp,jp,down,525,JP-C,dual,Hysteria client,paired,1,278.659072,not_measured,,,,alternate,,,,all,ok,100.0,,,
 hysteria2.quic-salamander.tcp,jp,down,955,JP-C,dual,Hysteria client,paired,1,327.68,not_measured,,,,alternate,,,,all,ok,100.0,,,
-hysteria2.quic-salamander.tcp,eu,up,35,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-salamander.tcp,eu,up,105,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-salamander.tcp,eu,up,525,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-salamander.tcp,eu,up,955,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-salamander.tcp,eu,down,35,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-salamander.tcp,eu,down,105,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-salamander.tcp,eu,down,525,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
-hysteria2.quic-salamander.tcp,eu,down,955,EU-C,dual,Hysteria core API,not_attempted,,,not_measured,,,,alternate,,,,,,,,,
+hysteria2.quic-salamander.tcp,eu,up,35,EU-C,dual,Hysteria core API,paired,1,9.17504,paired,1,18.087936,,alternate,v3,1,100.0,prefix,ok,100.0,ok,,1
+hysteria2.quic-salamander.tcp,eu,up,105,EU-C,dual,Hysteria core API,paired,2,9.961472,not_measured,,,,alternate,,,,all,failed,100.0,,,
+hysteria2.quic-salamander.tcp,eu,up,525,EU-C,dual,Hysteria core API,paired,2,9.699328,not_measured,,,,alternate,,,,all,failed,100.0,,,
+hysteria2.quic-salamander.tcp,eu,up,955,EU-C,dual,Hysteria core API,paired,2,10.223616,not_measured,,,,alternate,,,,all,failed,100.0,,,
+hysteria2.quic-salamander.tcp,eu,down,35,EU-C,dual,Hysteria core API,paired,1,35.0,paired,1,35.0,,alternate,v3,1,100.0,prefix,ok,100.0,ok,,1
+hysteria2.quic-salamander.tcp,eu,down,105,EU-C,dual,Hysteria core API,paired,2,63.963136,not_measured,,,,alternate,,,,all,failed,100.0,,,
+hysteria2.quic-salamander.tcp,eu,down,525,EU-C,dual,Hysteria core API,paired,2,212.33664,not_measured,,,,alternate,,,,all,failed,100.0,,,
+hysteria2.quic-salamander.tcp,eu,down,955,EU-C,dual,Hysteria core API,paired,2,217.57952,not_measured,,,,alternate,,,,all,failed,100.0,,,
 hysteria2.quic-salamander.udp,jp,up,35,JP-C,dual,Hysteria client,paired,1,34.848,not_measured,,,,alternate,,,,all,failed,100.0,,,
 hysteria2.quic-salamander.udp,jp,up,105,JP-C,dual,Hysteria client,paired,1,104.9952,not_measured,,,,alternate,,,,all,failed,100.0,,,
 hysteria2.quic-salamander.udp,jp,up,525,JP-C,dual,Hysteria client,driver_error,1,394.704,not_measured,,,,alternate,,,,all,failed,76.89338,,,

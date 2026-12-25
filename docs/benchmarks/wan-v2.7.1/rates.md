@@ -187,7 +187,7 @@ The client sent data to the fixed server in Japan. Each column names the target 
 | shadowsocks.2022-blake3-chacha20-poly1305.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-chacha20-poly1305.udp | — | — | — | — |
 | shadowsocks.aes-128-gcm.tcp | 18.874 | 99.090 | 464.781 | 856.687 |
-| shadowsocks.aes-128-gcm.udp | — | — | — | — |
+| shadowsocks.aes-128-gcm.udp | 35.000 | 104.995 | 218.534† | — |
 | shadowsocks.aes-256-gcm.tcp | 20.185 | 99.353 | 471.597 | 859.832 |
 | shadowsocks.aes-256-gcm.udp | — | — | — | — |
 | shadowsocks.chacha20-ietf-poly1305.tcp | 19.923 | 99.353 | 470.548 | 887.357 |
@@ -196,7 +196,7 @@ The client sent data to the fixed server in Japan. Each column names the target 
 | socks.noauth.udp | — | — | — | — |
 | socks.password.tcp | 18.612 | — | — | — |
 | socks.password.udp | — | — | — | — |
-| vless.vision.tcp | — | — | — | — |
+| vless.vision.tcp | 21.234 | — | — | — |
 | vless.vision.udp | — | — | — | — |
 | vless.vision-inner-tls.tcp | — | — | — | — |
 | vless.vision-direct-udp.udp | — | — | — | — |
@@ -233,9 +233,9 @@ The client sent data to the fixed server in Japan. Each column names the target 
 | mieru.v3-tcp.udp | — | — | — | — |
 | mieru.v3-udp.tcp | — | — | — | — |
 | mieru.v3-udp.udp | — | — | — | — |
-| hysteria2.quic-none.tcp | — | — | — | — |
+| hysteria2.quic-none.tcp | 8.651 | 10.224 | 9.961 | 9.961 |
 | hysteria2.quic-none.udp | — | — | — | — |
-| hysteria2.quic-salamander.tcp | — | — | — | — |
+| hysteria2.quic-salamander.tcp | 9.175 | 9.961 | 9.699 | 10.224 |
 | hysteria2.quic-salamander.udp | — | — | — | — |
 | wireguard.ikpsk2.tcp | 8.126†‡ | — | — | — |
 | wireguard.ikpsk2.udp | — | — | — | — |
@@ -271,7 +271,7 @@ The fixed server in Japan sent data to the client. Each column names the target 
 | shadowsocks.2022-blake3-chacha20-poly1305.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-chacha20-poly1305.udp | — | — | — | — |
 | shadowsocks.aes-128-gcm.tcp | 35.000 | 105.000 | 448.791 | 575.144 |
-| shadowsocks.aes-128-gcm.udp | — | — | — | — |
+| shadowsocks.aes-128-gcm.udp | 35.000 | 89.098 | — | — |
 | shadowsocks.aes-256-gcm.tcp | 35.000 | 105.000 | 483.918 | 597.950 |
 | shadowsocks.aes-256-gcm.udp | — | — | — | — |
 | shadowsocks.chacha20-ietf-poly1305.tcp | 35.000 | 105.000 | 478.413 | 588.513 |
@@ -280,7 +280,7 @@ The fixed server in Japan sent data to the client. Each column names the target 
 | socks.noauth.udp | — | — | — | — |
 | socks.password.tcp | 35.000 | — | — | — |
 | socks.password.udp | — | — | — | — |
-| vless.vision.tcp | — | — | — | — |
+| vless.vision.tcp | 35.000 | — | — | — |
 | vless.vision.udp | — | — | — | — |
 | vless.vision-inner-tls.tcp | — | — | — | — |
 | vless.vision-direct-udp.udp | — | — | — | — |
@@ -317,9 +317,9 @@ The fixed server in Japan sent data to the client. Each column names the target 
 | mieru.v3-tcp.udp | — | — | — | — |
 | mieru.v3-udp.tcp | — | — | — | — |
 | mieru.v3-udp.udp | — | — | — | — |
-| hysteria2.quic-none.tcp | — | — | — | — |
+| hysteria2.quic-none.tcp | 35.000 | 105.000 | 212.861 | 222.036 |
 | hysteria2.quic-none.udp | — | — | — | — |
-| hysteria2.quic-salamander.tcp | — | — | — | — |
+| hysteria2.quic-salamander.tcp | 35.000 | 63.963 | 212.337 | 217.580 |
 | hysteria2.quic-salamander.udp | — | — | — | — |
 | wireguard.ikpsk2.tcp | — | — | — | — |
 | wireguard.ikpsk2.udp | — | — | — | — |

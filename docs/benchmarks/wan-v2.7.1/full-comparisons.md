@@ -89,7 +89,20 @@ No complete pair in this snapshot.
 
 ## Different parameters or adapters
 
-No complete pair in this snapshot.
+### EU-C hysteria2.quic-none.tcp
+
+Both sessions use the same upstream client for a TCP application stream over QUIC. The Kerlico server defaults to BBRv3 with the medium loss setting. The upstream server defaults to standard BBR. The congestion control settings differ, so these observations cannot establish a server ranking. Kerlico first requested R4 on attempt 3 (complete). The selected session is attempt 3. Upstream first requested R4 on attempt 4 (complete). The selected session is attempt 4.
+
+| Target | Direction | Kerlico on time B | Mbit/s | Unsubmitted B | Late B | Delivery % | Upstream on time B | Mbit/s | Unsubmitted B | Late B | Delivery % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 35 | up | 1146880 | 9.175040 | 3097048 | 131072 | 100.000 | 2326528 | 18.612224 | 1982936 | 65536 | 100.000 |
+| 35 | down | 4375000 | 35.000000 | 0 | 0 | 100.000 | 4375000 | 35.000000 | 0 | 0 | 100.000 |
+| 105 | up | 1277952 | 10.223616 | 11683208 | 163840 | 100.000 | 10027008 | 80.216064 | 3097992 | 0 | 100.000 |
+| 105 | down | 13125000 | 105.000000 | 0 | 0 | 100.000 | 13125000 | 105.000000 | 0 | 0 | 100.000 |
+| 525 | up | 1245184 | 9.961472 | 64183208 | 196608 | 100.000 | 7077888 | 56.623104 | 58383272 | 163840 | 100.000 |
+| 525 | down | 26607616 | 212.860928 | 36494248 | 2523136 | 100.000 | 27754496 | 222.035968 | 23124904 | 14745600 | 100.000 |
+| 955 | up | 1245184 | 9.961472 | 117933208 | 196608 | 100.000 | 11075584 | 88.604672 | 108168344 | 131072 | 100.000 |
+| 955 | down | 27754496 | 222.035968 | 89752728 | 1867776 | 100.000 | 19922944 | 159.383552 | 83690648 | 15761408 | 100.000 |
 
 ## Self-tests and references
 
@@ -101,7 +114,9 @@ These initial outcomes remain visible even if a later session succeeded. Clean s
 
 | Region | Case | Implementation | First R4 | Outcome | Clean steps | First complete R4 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| eu | hysteria2.quic-salamander.tcp | kerlico | 2 | unconfirmed | 10 | — |
 | eu | shadowsocks.aes-128-gcm.tcp | kerlico | 6 | skipped | 0 | 7 |
+| eu | shadowsocks.aes-128-gcm.udp | kerlico | 6 | interrupted | 6 | — |
 | eu | shadowsocks.aes-256-gcm.tcp | kerlico | 2 | skipped | 0 | 3 |
 | eu | wireguard.ikpsk2.tcp | upstream | 3 | interrupted | 0 | — |
 | jp | anytls.shadowtls-v1-uot-v1.udp | kerlico | 1 | skipped | 0 | — |

@@ -381,7 +381,7 @@ The fixed server received uploads and sent downloads. The table covers 46 comple
 
 ## Europe client
 
-The fixed server received uploads and sent downloads. The table covers 4 complete sweeps.
+The fixed server received uploads and sent downloads. The table covers 5 complete sweeps.
 
 | Case | Attempt | Direction | Target | Submitted | On time | Late bytes | Final | Delivery % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -417,3 +417,11 @@ The fixed server received uploads and sent downloads. The table covers 4 complet
 | socks.noauth.tcp | 3 | down | 525 | 489.160704 | 447.217664 | 5,242,880 | 489.160704 | 100.0000 |
 | socks.noauth.tcp | 3 | up | 955 | 814.743552 | 775.421952 | 4,915,200 | 814.743552 | 100.0000 |
 | socks.noauth.tcp | 3 | down | 955 | 641.204224 | 576.716800 | 8,060,928 | 641.204224 | 100.0000 |
+| hysteria2.quic-none.tcp | 3 | up | 35 | 10.223616 | 9.175040 | 131,072 | 10.223616 | 100.0000 |
+| hysteria2.quic-none.tcp | 3 | down | 35 | 35.000000 | 35.000000 | 0 | 35.000000 | 100.0000 |
+| hysteria2.quic-none.tcp | 3 | up | 105 | 11.534336 | 10.223616 | 163,840 | 11.534336 | 100.0000 |
+| hysteria2.quic-none.tcp | 3 | down | 105 | 105.000000 | 105.000000 | 0 | 105.000000 | 100.0000 |
+| hysteria2.quic-none.tcp | 3 | up | 525 | 11.534336 | 9.961472 | 196,608 | 11.534336 | 100.0000 |
+| hysteria2.quic-none.tcp | 3 | down | 525 | 233.046016 | 212.860928 | 2,523,136 | 233.046016 | 100.0000 |
+| hysteria2.quic-none.tcp | 3 | up | 955 | 11.534336 | 9.961472 | 196,608 | 11.534336 | 100.0000 |
+| hysteria2.quic-none.tcp | 3 | down | 955 | 236.978176 | 222.035968 | 1,867,776 | 236.978176 | 100.0000 |

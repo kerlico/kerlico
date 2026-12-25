@@ -8,7 +8,7 @@ All WAN results here refer to the Kerlico 2.7.1 source and the original Linux cr
 
 The [first complete four-rate comparisons](full-comparisons.md) select whole sessions independently of the [first eligible window ledger](paired.csv).
 
-The IPv4 study has **537 measurements for 1,232 planned positions** across 70 of 77 cases. The server stays in Japan. The primary clients are JP-C in Japan and EU-C in Europe. The [previous European client](eu-pilot.md) is excluded from every primary table. The count of flagged measurements is 14. The four target rates are 35, 105, 525 and 955 Mbit/s in each direction. The [per-case table](rates.md) lists on-time receive rates. Each one-second window describes one connection and route. It cannot establish sustainable capacity.
+The IPv4 study has **560 measurements for 1,232 planned positions** across 70 of 77 cases. The server stays in Japan. The primary clients are JP-C in Japan and EU-C in Europe. The [previous European client](eu-pilot.md) is excluded from every primary table. The count of flagged measurements is 15. The four target rates are 35, 105, 525 and 955 Mbit/s in each direction. The [per-case table](rates.md) lists on-time receive rates. Each one-second window describes one connection and route. It cannot establish sustainable capacity.
 
 At the 955 Mbit/s target on the Japan route, median on-time TCP delivery was 941.49 Mbit/s (28/34) up and 923.66 Mbit/s (28/34) down. UDP delivery was 597.79 Mbit/s (21/43) up and 848.23 Mbit/s (21/43) down. The fractions count observed cases out of those planned. Earlier stops can exclude slower cases at this target.
 
@@ -30,31 +30,33 @@ Collection is ongoing. The cutoffs below refer to the last included record in ea
 |---|---|---:|---|---:|---:|
 | JP-C | Kerlico | 105 | mieru.v3-udp.udp | 6 | all |
 | JP-C | Upstream | 26 | shadowsocks.aes-128-gcm.udp | 3 | 4 |
-| EU-C | Kerlico | 28 | socks.password.tcp | 1 | 1 |
-| EU-C | Upstream | 16 | vless.vision.tcp | 2 | 0 |
+| EU-C | Kerlico | 37 | vless.vision.tcp | 2 | 1 |
+| EU-C | Upstream | 23 | vless.vision.tcp | 3 | 0 |
 | EU-PILOT | Kerlico | 7 | shadowsocks.aes-128-gcm.tcp | 1 | all |
 
 The [prior European series](eu-pilot.md) is excluded from the primary measurements. A requested level or full schedule does not imply completion.
 
 ## Coverage
 
+[European coverage by protocol and stage](coverage.md) tracks all 77 cases, including separate client tests.
+
 Each case fixes the module, outer transport, inner service and security or framing options. Each client region contributes eight planned cells per case. Upload goes from client to server. Download goes from server to client. The Japanese client and server are separate machines.
 
 | Client | Attempted | Complete | Partial | No measurement | Skipped only | Unscheduled | Eight cells | Measured cells | Flagged |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | JP | 75 | 46 | 24 | 5 | 2 | 0 | 49 | 500 | 13 |
-| EU | 7 | 4 | 3 | 0 | 0 | 70 | 4 | 37 | 1 |
+| EU | 11 | 5 | 6 | 0 | 0 | 66 | 6 | 60 | 2 |
 
 The [case ledger](coverage.csv) gives each case one state per region. Attempted cases comprise complete, partial and no measurement. A complete case has a successful full sweep. A partial case has at least one measured pair but no successful full sweep. A case with no measurement started without any usable steady pair. Skipped and unscheduled cases never started. “Eight cells” counts cases with a measurement at every target and direction across any number of attempts, including flagged observations. The last two columns count individual target and direction pairs.
 
 | Module | TCP cases | UDP cases | Japan measured | Europe measured |
 | --- | ---: | ---: | ---: | ---: |
-| shadowsocks | 8 | 8 | 111/128 | 26/128 |
+| shadowsocks | 8 | 8 | 111/128 | 31/128 |
 | socks | 2 | 2 | 28/32 | 10/32 |
-| vless | 8 | 9 | 106/136 | 0/136 |
+| vless | 8 | 9 | 106/136 | 2/136 |
 | anytls | 4 | 12 | 118/128 | 0/128 |
 | mieru | 2 | 2 | 0/32 | 0/32 |
-| hysteria2 | 2 | 2 | 26/32 | 0/32 |
+| hysteria2 | 2 | 2 | 26/32 | 16/32 |
 | wireguard | 2 | 2 | 20/32 | 1/32 |
 | openvpn | 6 | 6 | 91/96 | 0/96 |
 
@@ -62,7 +64,7 @@ The [catalog](catalog.csv) expands 11 architecture families into 34 inner TCP ca
 
 ## Throughput and delivery
 
-The [first complete sweeps](sweeps.md) keep the eight measured steps together for each of 50 case and region combinations. The main table uses the earliest measured pair at each target and can combine several attempts.
+The [first complete sweeps](sweeps.md) keep the eight measured steps together for each of 51 case and region combinations. The main table uses the earliest measured pair at each target and can combine several attempts.
 
 The [grouped results](groups.csv) use one observation per eligible case. Each row reports median submitted and on-time receive rates in decimal Mbit/s, the fifth and 95th percentiles of on-time receive rates, and the median percentage of submitted bytes that arrived including late data. The denominator after the slash counts planned cases. The spread describes different cases. It does not estimate variability across repeated runs of a single case.
 
@@ -84,20 +86,20 @@ The [grouped results](groups.csv) use one observation per eligible case. Each ro
 | JP | UDP | down | 105 | 38/43 | 0 | 104.84 | 104.81 | 104.28 | 105.00 | 100.00 |
 | JP | UDP | down | 525 | 31/43 | 10 | 523.24 | 499.48 | 346.46 | 522.99 | 100.00 |
 | JP | UDP | down | 955 | 21/43 | 1 | 896.81 | 848.23 | 601.12 | 922.41 | 100.00 |
-| EU | TCP | up | 35 | 7/34 | 1 | 20.71 | 18.87 | 8.13 | 20.19 | 100.00 |
-| EU | TCP | up | 105 | 4/34 | 0 | 99.22 | 99.22 | 77.59 | 99.35 | 100.00 |
-| EU | TCP | up | 525 | 4/34 | 0 | 467.66 | 467.66 | 322.96 | 471.60 | 100.00 |
-| EU | TCP | up | 955 | 4/34 | 0 | 923.93 | 858.26 | 775.42 | 887.36 | 100.00 |
-| EU | TCP | down | 35 | 6/34 | 0 | 35.00 | 35.00 | 35.00 | 35.00 | 100.00 |
-| EU | TCP | down | 105 | 4/34 | 0 | 105.00 | 105.00 | 105.00 | 105.00 | 100.00 |
-| EU | TCP | down | 525 | 4/34 | 0 | 481.17 | 463.60 | 447.22 | 483.92 | 100.00 |
-| EU | TCP | down | 955 | 4/34 | 0 | 628.36 | 582.62 | 575.14 | 597.95 | 100.00 |
-| EU | UDP | up | 35 | 0/43 | 0 | — | — | — | — | — |
-| EU | UDP | up | 105 | 0/43 | 0 | — | — | — | — | — |
-| EU | UDP | up | 525 | 0/43 | 0 | — | — | — | — | — |
+| EU | TCP | up | 35 | 10/34 | 1 | 20.45 | 18.74 | 8.13 | 21.23 | 100.00 |
+| EU | TCP | up | 105 | 6/34 | 0 | 88.34 | 88.34 | 9.96 | 99.35 | 100.00 |
+| EU | TCP | up | 525 | 6/34 | 0 | 393.87 | 393.87 | 9.70 | 471.60 | 100.00 |
+| EU | TCP | up | 955 | 6/34 | 0 | 866.52 | 816.05 | 9.96 | 887.36 | 100.00 |
+| EU | TCP | down | 35 | 9/34 | 0 | 35.00 | 35.00 | 35.00 | 35.00 | 100.00 |
+| EU | TCP | down | 105 | 6/34 | 0 | 105.00 | 105.00 | 63.96 | 105.00 | 100.00 |
+| EU | TCP | down | 525 | 6/34 | 0 | 468.84 | 448.00 | 212.34 | 483.92 | 100.00 |
+| EU | TCP | down | 955 | 6/34 | 0 | 611.58 | 575.93 | 217.58 | 597.95 | 100.00 |
+| EU | UDP | up | 35 | 1/43 | 0 | 35.00 | 35.00 | 35.00 | 35.00 | 100.00 |
+| EU | UDP | up | 105 | 1/43 | 0 | 105.00 | 105.00 | 105.00 | 105.00 | 100.00 |
+| EU | UDP | up | 525 | 1/43 | 1 | 494.81 | 218.53 | 218.53 | 218.53 | 45.83 |
 | EU | UDP | up | 955 | 0/43 | 0 | — | — | — | — | — |
-| EU | UDP | down | 35 | 0/43 | 0 | — | — | — | — | — |
-| EU | UDP | down | 105 | 0/43 | 0 | — | — | — | — | — |
+| EU | UDP | down | 35 | 1/43 | 0 | 35.00 | 35.00 | 35.00 | 35.00 | 100.00 |
+| EU | UDP | down | 105 | 1/43 | 0 | 89.10 | 89.10 | 89.10 | 89.10 | 100.00 |
 | EU | UDP | down | 525 | 0/43 | 0 | — | — | — | — | — |
 | EU | UDP | down | 955 | 0/43 | 0 | — | — | — | — | — |
 
@@ -110,7 +112,7 @@ The client measured 12 sequential 64-byte round trips before each full sweep. Pr
 | Client | Sessions | Probes | Median p50 ms | Median maximum ms | Largest maximum ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | JP | 78 | 936 | 2.112 | 7.370 | 208.592 |
-| EU | 11 | 132 | 240.994 | 729.534 | 1,432.274 |
+| EU | 18 | 216 | 241.215 | 722.668 | 1,432.274 |
 
 ## Missing Japanese windows
 
@@ -147,13 +149,13 @@ The [upstream attempts](upstream-attempts.csv) have separate coverage. Observed 
 
 ## Attempts and gaps
 
-The [attempt ledger](attempts.csv) contains 120 records, including 36 additional records for previously listed case and region pairs. The number of successful sessions was 50 for full sweeps, 6 for limited sweeps and 0 for single-step retries. Checked outcomes were 34 `failed`, 56 `ok`, 30 `skipped`. Earlier valid steps remain eligible when a later step fails. The [selection table](matrix.csv) uses the lowest eligible attempt number. Every recorded retry, warm-up and partial step remains in the [raw sessions](sessions.jsonl).
+The [attempt ledger](attempts.csv) contains 127 records, including 39 additional records for previously listed case and region pairs. The number of successful sessions was 51 for full sweeps, 9 for limited sweeps and 0 for single-step retries. Checked outcomes were 37 `failed`, 60 `ok`, 30 `skipped`. Earlier valid steps remain eligible when a later step fails. The [selection table](matrix.csv) uses the lowest eligible attempt number. Every recorded retry, warm-up and partial step remains in the [raw sessions](sessions.jsonl).
 
 | Client | Status | Controller reason | Records |
 | --- | ---: | ---: | ---: |
 | EU | failed | guard | 1 |
-| EU | failed | validation | 2 |
-| EU | ok | none | 9 |
+| EU | failed | validation | 5 |
+| EU | ok | none | 13 |
 | EU | skipped | guard | 2 |
 | EU | skipped | setup | 1 |
 | JP | failed | background_cpu | 3 |
@@ -175,7 +177,7 @@ The [attempt ledger](attempts.csv) contains 120 records, including 36 additional
 | JP | skipped | swap_out | 1 |
 | JP | skipped | validation | 5 |
 
-Missing cells by reason were 578 `not_attempted`, 5 `one_peer`, 92 `session_no_window`, 16 `skipped`, 4 `unsettled`. A blank CSV field indicates an unavailable or inapplicable value. A recorded zero remains zero. The [method](method.md) defines the clocks, resource counters, selection rules and calculations. The data exclude machine identifiers, addresses, absolute times and private system details.
+Missing cells by reason were 552 `not_attempted`, 5 `one_peer`, 95 `session_no_window`, 16 `skipped`, 4 `unsettled`. A blank CSV field indicates an unavailable or inapplicable value. A recorded zero remains zero. The [method](method.md) defines the clocks, resource counters, selection rules and calculations. The data exclude machine identifiers, addresses, absolute times and private system details.
 
 ## European field attempts
 
@@ -229,10 +231,28 @@ The [EU-C field records](european-field.jsonl) keep the two server implementatio
 | socks.noauth.tcp | kerlico | 2 | 1 | ok | — | 5 | 4 |
 | socks.noauth.tcp | kerlico | 3 | 4 | ok | — | 11 | 10 |
 | socks.password.tcp | kerlico | 1 | 1 | failed | validation | 5 | 4 |
+| shadowsocks.aes-128-gcm.udp | kerlico | 3 | 0 | failed | guard | 0 | 1 |
+| shadowsocks.aes-128-gcm.udp | kerlico | 4 | 0 | ok | — | 1 | 0 |
+| shadowsocks.aes-128-gcm.udp | upstream | 1 | 0 | ok | — | 1 | 0 |
+| shadowsocks.aes-128-gcm.udp | kerlico | 5 | 1 | ok | — | 5 | 4 |
+| shadowsocks.aes-128-gcm.udp | upstream | 2 | 1 | ok | — | 5 | 4 |
+| shadowsocks.aes-128-gcm.udp | kerlico | 6 | 4 | failed | validation | 8 | 7 |
+| hysteria2.quic-none.tcp | kerlico | 2 | 1 | ok | — | 5 | 4 |
+| hysteria2.quic-none.tcp | upstream | 2 | 0 | ok | — | 1 | 0 |
+| hysteria2.quic-none.tcp | upstream | 3 | 1 | ok | — | 5 | 4 |
+| hysteria2.quic-none.tcp | kerlico | 3 | 4 | ok | — | 11 | 10 |
+| hysteria2.quic-none.tcp | upstream | 4 | 4 | ok | — | 11 | 10 |
+| hysteria2.quic-salamander.tcp | kerlico | 1 | 1 | ok | — | 5 | 4 |
+| hysteria2.quic-salamander.tcp | upstream | 1 | 1 | ok | — | 5 | 4 |
+| hysteria2.quic-salamander.tcp | kerlico | 2 | 4 | failed | validation | 11 | 10 |
+| vless.vision.tcp | kerlico | 2 | 1 | failed | validation | 5 | 4 |
+| vless.vision.tcp | upstream | 3 | 0 | skipped | guard | 0 | 0 |
 
 The [EU-C window ledger](european-windows.csv) retains warm-ups and partial records from each server. A matched schedule requires both sessions to finish at the same level with every step paired. Different congestion control remains an alternate comparison.
 
-### EU-C matched schedules
+### EU-C primary comparisons
+
+The first table lists only matched schedules. The next table keeps alternate configurations and inconclusive observations separate.
 
 | Case | Direction | Target Mbit/s | Kerlico Mbit/s | Upstream Mbit/s | Level | Comparison |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -244,6 +264,8 @@ The [EU-C window ledger](european-windows.csv) retains warm-ups and partial reco
 | shadowsocks.aes-128-gcm.tcp | down | 105 | 105.0 | 104.595456 | 4 | matched_schedule |
 | shadowsocks.aes-128-gcm.tcp | down | 525 | 448.790528 | 430.964736 | 4 | matched_schedule |
 | shadowsocks.aes-128-gcm.tcp | down | 955 | 575.143936 | 550.764544 | 4 | matched_schedule |
+| shadowsocks.aes-128-gcm.udp | up | 35 | 35.0 | 34.992 | 1 | matched_schedule |
+| shadowsocks.aes-128-gcm.udp | down | 35 | 35.0 | 35.0 | 1 | matched_schedule |
 | shadowsocks.aes-256-gcm.tcp | up | 35 | 20.185088 | 22.020096 | 1 | matched_schedule |
 | shadowsocks.aes-256-gcm.tcp | up | 105 | 99.352576 | 99.090432 | 4 | matched_schedule |
 | shadowsocks.aes-256-gcm.tcp | up | 525 | 471.597056 | 470.54848 | 4 | matched_schedule |
@@ -267,6 +289,16 @@ The [EU-C window ledger](european-windows.csv) retains warm-ups and partial reco
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | shadowsocks.2022-blake3-aes-128-gcm.tcp | up | 35 | 18.087936 | 24.117248 | 1 | inconclusive |
 | shadowsocks.2022-blake3-aes-128-gcm.tcp | down | 35 | 35.0 | 35.0 | 1 | inconclusive |
+| hysteria2.quic-none.tcp | up | 35 | 8.650752 | 17.825792 | 1 | alternate |
+| hysteria2.quic-none.tcp | up | 105 | 10.223616 | 80.216064 | 4 | alternate |
+| hysteria2.quic-none.tcp | up | 525 | 9.961472 | 56.623104 | 4 | alternate |
+| hysteria2.quic-none.tcp | up | 955 | 9.961472 | 88.604672 | 4 | alternate |
+| hysteria2.quic-none.tcp | down | 35 | 35.0 | 35.0 | 1 | alternate |
+| hysteria2.quic-none.tcp | down | 105 | 105.0 | 105.0 | 4 | alternate |
+| hysteria2.quic-none.tcp | down | 525 | 212.860928 | 222.035968 | 4 | alternate |
+| hysteria2.quic-none.tcp | down | 955 | 222.035968 | 159.383552 | 4 | alternate |
+| hysteria2.quic-salamander.tcp | up | 35 | 9.17504 | 18.087936 | 1 | alternate |
+| hysteria2.quic-salamander.tcp | down | 35 | 35.0 | 35.0 | 1 | alternate |
 | wireguard.ikpsk2.tcp | up | 35 | 8.126464 | 35.0 | 1 | inconclusive |
 | wireguard.ikpsk2.tcp | down | 35 |  | 35.0 | 1 | inconclusive |
 
@@ -358,3 +390,7 @@ The [attempt history](full-attempts.csv) retains these skipped full schedules. N
 ## EU-C Shadowsocks AES-128-GCM UDP
 
 A safeguard stopped Kerlico attempt 1 during preflight. The server recorded one completed probe. The client supplied no application record. No steady window ran. This attempt provides no rate or conclusion about protocol support.
+
+A client-side safeguard also stopped attempt 3 during preflight. The server counted two completed probes. The client reported no application events. Neither attempt supplies a transfer window.
+
+Later UDP attempts use a separate driver build with unchanged measurement logic. Each field record identifies its client release and driver build. A paired schedule requires the same driver, client release, carrier and level on both sides. Probe-only attempts add no matrix positions. Shadowsocks TCP stays on its original driver.

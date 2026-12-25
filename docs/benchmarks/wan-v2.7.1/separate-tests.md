@@ -4,7 +4,15 @@ These tests use different client builds or local connections. They add no positi
 
 ## European field observations
 
-The [field records](separate-field.jsonl) include the original OpenVPN key-method-2 test client and the revised AnyTLS 0.0.13 and Mieru 3.41.0 clients. The revised clients changed how connections close. They were tested only against Kerlico 2.7.1. The original AnyTLS and Mieru attempts remain in the [earlier field records](european-field.jsonl). The OpenVPN test client implements the protocol in Go. It is separate from the official OpenVPN command-line client.
+The [field records](separate-field.jsonl) include the original OpenVPN key-method-2 test client and the revised AnyTLS 0.0.13 and Mieru 3.41.0 clients. The revised clients changed how connections close. This first revision was tested only against Kerlico 2.7.1. The original AnyTLS and Mieru attempts remain in the [earlier field records](european-field.jsonl). The OpenVPN test client implements the protocol in Go. It is separate from the official OpenVPN command-line client.
+
+The [six-case OpenVPN series](separate-openvpn.jsonl) uses a revised test client. The two possible servers are Kerlico 2.7.1 and OpenVPN Community 2.7.10. This series covers TCP probes and the first rate only. It has its own attempt numbering. No cross-build rate comparison is made.
+
+The bilateral series uses a later client build. Each row identifies the server that was actually tested. The earlier revised series was Kerlico-only. Do not pool attempts across these builds. A successful probe check supplies no throughput.
+
+The first thirteen records in [separate-openvpn.jsonl](separate-openvpn.jsonl) contain twelve successful four-probe checks and one skip before testing. All six combinations completed the probes against both servers. The first 35 Mbit/s attempt used AES-256-GCM with the TLS exporter against Kerlico. Both warm-ups and the upload had matching receipts with timing warnings. The download lacked a final receipt and the receiver recorded a partial frame of 32,704 bytes. Neither endpoint supplied final transport counts. This failed session provides no clean comparison or throughput limit.
+
+In the bilateral AnyTLS series, upstream attempt 2 failed after a timing warning on the upload warm-up. No other step triggered a warning. Both endpoints confirmed both steady windows. The four steady rates across the two servers remain separate from the primary comparison.
 
 | Case | Client | Server | Attempt | Level | Outcome | Original stage | Reason | Replay | Client probes | Median ns |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -16,6 +24,26 @@ The [field records](separate-field.jsonl) include the original OpenVPN key-metho
 | anytls.tls.tcp | revised | kerlico | 4 | 0 | skipped | before probes | network | — | — | — |
 | anytls.tls.tcp | revised | kerlico | 5 | 0 | ok | passed | none | — | 4/4 | 238691300 |
 | mieru.v3-tcp.tcp | revised | kerlico | 3 | 1 | failed | during probes | background CPU | — | 8/12 | — |
+| anytls.tls.tcp | bilateral | kerlico | 6 | 0 | ok | passed | none | — | 4/4 | 240000700 |
+| anytls.tls.tcp | bilateral | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 236770300 |
+| mieru.v3-tcp.tcp | bilateral | kerlico | 4 | 0 | ok | passed | none | — | 4/4 | 234218200 |
+| mieru.v3-tcp.tcp | bilateral | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 235447900 |
+| anytls.tls.tcp | bilateral | kerlico | 7 | 1 | ok | passed | none | — | 12/12 | 244181900 |
+| anytls.tls.tcp | bilateral | upstream | 2 | 1 | failed | validation | validation | — | 12/12 | 239967100 |
+| openvpn.aes-256-gcm-tls-ekm.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 238590000 |
+| openvpn.aes-256-gcm-tls-ekm.tcp | revised | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 238914200 |
+| openvpn.aes-256-gcm-prf.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 238898400 |
+| openvpn.aes-256-gcm-prf.tcp | revised | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 237031000 |
+| openvpn.aes-128-gcm-tls-ekm.tcp | revised | kerlico | 1 | 0 | skipped | before probes | memory pressure | — | — | — |
+| openvpn.aes-128-gcm-tls-ekm.tcp | revised | kerlico | 2 | 0 | ok | passed | none | — | 4/4 | 237007800 |
+| openvpn.aes-128-gcm-tls-ekm.tcp | revised | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 236933400 |
+| openvpn.aes-128-gcm-prf.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 234515200 |
+| openvpn.aes-128-gcm-prf.tcp | revised | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 238735000 |
+| openvpn.chacha20-poly1305-tls-ekm.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 244358100 |
+| openvpn.chacha20-poly1305-tls-ekm.tcp | revised | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 237054800 |
+| openvpn.chacha20-poly1305-prf.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 236487400 |
+| openvpn.chacha20-poly1305-prf.tcp | revised | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 243973200 |
+| openvpn.aes-256-gcm-tls-ekm.tcp | revised | kerlico | 2 | 1 | failed | during transfer | interrupted | — | 12/12 | 242624000 |
 
 Level zero requests four probes and has no throughput window. A higher level requests twelve probes before any warm-up. A dash means no client probe count was reported. A skipped attempt before probes supplies no measurement. A partial probe count supplies no transfer rate.
 
@@ -33,6 +61,26 @@ The start flag refers to the application test. Each endpoint has a separate comp
 | anytls.tls.tcp | revised | kerlico | 4 | no | no | no | — | no | no | no | no |
 | anytls.tls.tcp | revised | kerlico | 5 | yes | yes | yes | yes | yes | no | yes | yes |
 | mieru.v3-tcp.tcp | revised | kerlico | 3 | yes | no | no | — | yes | no | no | no |
+| anytls.tls.tcp | bilateral | kerlico | 6 | yes | yes | yes | yes | yes | no | yes | yes |
+| anytls.tls.tcp | bilateral | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| mieru.v3-tcp.tcp | bilateral | kerlico | 4 | yes | yes | yes | yes | yes | no | yes | yes |
+| mieru.v3-tcp.tcp | bilateral | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| anytls.tls.tcp | bilateral | kerlico | 7 | yes | yes | yes | yes | yes | yes | yes | yes |
+| anytls.tls.tcp | bilateral | upstream | 2 | yes | yes | yes | yes | yes | yes | yes | yes |
+| openvpn.aes-256-gcm-tls-ekm.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.aes-256-gcm-tls-ekm.tcp | revised | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.aes-256-gcm-prf.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.aes-256-gcm-prf.tcp | revised | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.aes-128-gcm-tls-ekm.tcp | revised | kerlico | 1 | no | — | no | — | no | no | no | no |
+| openvpn.aes-128-gcm-tls-ekm.tcp | revised | kerlico | 2 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.aes-128-gcm-tls-ekm.tcp | revised | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.aes-128-gcm-prf.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.aes-128-gcm-prf.tcp | revised | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.chacha20-poly1305-tls-ekm.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.chacha20-poly1305-tls-ekm.tcp | revised | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.chacha20-poly1305-prf.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.chacha20-poly1305-prf.tcp | revised | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
+| openvpn.aes-256-gcm-tls-ekm.tcp | revised | kerlico | 2 | yes | no | no | — | yes | yes | no | no |
 
 ### Why the attempts stopped
 

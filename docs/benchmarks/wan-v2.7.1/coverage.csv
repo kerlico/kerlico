@@ -87,7 +87,7 @@ eu,shadowsocks.2022-blake3-aes-256-gcm-eih.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,shadowsocks.2022-blake3-chacha20-poly1305.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,shadowsocks.2022-blake3-chacha20-poly1305.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,shadowsocks.aes-128-gcm.tcp,complete,4,3,7,0,8,0,0,EU-C
-eu,shadowsocks.aes-128-gcm.udp,not_scheduled,0,0,,0,0,0,0,EU-C
+eu,shadowsocks.aes-128-gcm.udp,partial,2,2,,0,5,1,0,EU-C
 eu,shadowsocks.aes-256-gcm.tcp,complete,3,2,3,0,8,0,0,EU-C
 eu,shadowsocks.aes-256-gcm.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,shadowsocks.chacha20-ietf-poly1305.tcp,complete,2,2,2,0,8,0,0,EU-C
@@ -96,7 +96,7 @@ eu,socks.noauth.tcp,complete,2,2,3,0,8,0,0,EU-C
 eu,socks.noauth.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,socks.password.tcp,partial,1,1,,0,2,0,0,EU-C
 eu,socks.password.udp,not_scheduled,0,0,,0,0,0,0,EU-C
-eu,vless.vision.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
+eu,vless.vision.tcp,partial,1,1,,0,2,0,0,EU-C
 eu,vless.vision.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,vless.vision-inner-tls.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,vless.vision-direct-udp.udp,not_scheduled,0,0,,0,0,0,0,EU-C
@@ -133,9 +133,9 @@ eu,mieru.v3-tcp.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,mieru.v3-tcp.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,mieru.v3-udp.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,mieru.v3-udp.udp,not_scheduled,0,0,,0,0,0,0,EU-C
-eu,hysteria2.quic-none.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
+eu,hysteria2.quic-none.tcp,complete,2,2,3,0,8,0,0,EU-C
 eu,hysteria2.quic-none.udp,not_scheduled,0,0,,0,0,0,0,EU-C
-eu,hysteria2.quic-salamander.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
+eu,hysteria2.quic-salamander.tcp,partial,2,2,,0,8,0,0,EU-C
 eu,hysteria2.quic-salamander.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,wireguard.ikpsk2.tcp,partial,1,1,,0,1,1,1,EU-C
 eu,wireguard.ikpsk2.udp,not_scheduled,0,0,,0,0,0,0,EU-C

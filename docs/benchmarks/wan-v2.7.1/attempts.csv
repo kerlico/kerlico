@@ -119,3 +119,10 @@ shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,3,win-eu-drain-v1,2,prefix,35,,0,ok,o
 socks.noauth.tcp,eu,2,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,76333,12,1208617400,241238200,1208617400,1208617400,0,,2,0,0,EU-C,,,
 socks.noauth.tcp,eu,3,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,82667,12,1207433600,241191300,1207433600,1207433600,0,,8,0,0,EU-C,1,complete,1
 socks.password.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,0,0,75685,12,1432273600,238472000,1432273600,1432273600,0,0,2,0,0,EU-C,,,
+shadowsocks.aes-128-gcm.udp,eu,5,win-eu-udp-loop-b910ea841634,2,prefix,35,,0,ok,ok,,0,0,74385,12,249047400,243921400,249047400,249047400,0,,2,0,0,EU-C,,,
+shadowsocks.aes-128-gcm.udp,eu,6,win-eu-udp-loop-b910ea841634,2,all,955,,0,failed,failed,validation,1,2,79790,12,242214200,238045600,242214200,242214200,0,6,5,1,0,EU-C,1,interrupted,0
+hysteria2.quic-none.tcp,eu,2,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,75427,12,499206100,249957200,499206100,499206100,0,,2,0,0,EU-C,,,
+hysteria2.quic-none.tcp,eu,3,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,84138,12,483367600,241494600,483367600,483367600,0,,8,0,0,EU-C,1,complete,1
+hysteria2.quic-salamander.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,74194,12,482639700,242051800,482639700,482639700,0,,2,0,0,EU-C,,,
+hysteria2.quic-salamander.tcp,eu,2,win-eu-drain-v1,2,all,955,,0,failed,failed,validation,1,0,82298,12,485093500,242888400,485093500,485093500,0,,8,0,0,EU-C,1,unconfirmed,0
+vless.vision.tcp,eu,2,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,0,0,77267,12,1017891900,240747200,1017891900,1017891900,0,0,2,0,0,EU-C,,,
