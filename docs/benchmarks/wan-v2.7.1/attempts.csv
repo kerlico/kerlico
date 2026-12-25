@@ -114,3 +114,8 @@ shadowsocks.chacha20-ietf-poly1305.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,ok,ok
 shadowsocks.aes-256-gcm.tcp,eu,2,win-eu-drain-v1,2,all,955,,0,skipped,skipped,setup,1,1,55801,,,,,,0,0,0,0,0,EU-C,1,skipped,0
 shadowsocks.aes-256-gcm.tcp,eu,3,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,85379,12,711460400,234937800,711460400,711460400,0,,8,0,0,EU-C,0,complete,1
 shadowsocks.chacha20-ietf-poly1305.tcp,eu,2,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,83939,12,723296600,237374100,723296600,723296600,0,,8,0,0,EU-C,1,complete,1
+shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,2,win-eu-drain-v1,2,prefix,35,,0,skipped,skipped,guard,1,,44185,,,,,,0,0,0,0,0,EU-C,,,
+shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,3,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,85143,12,727665300,246189400,727665300,727665300,0,,2,0,0,EU-C,,,
+socks.noauth.tcp,eu,2,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,76333,12,1208617400,241238200,1208617400,1208617400,0,,2,0,0,EU-C,,,
+socks.noauth.tcp,eu,3,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,82667,12,1207433600,241191300,1207433600,1207433600,0,,8,0,0,EU-C,1,complete,1
+socks.password.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,0,0,75685,12,1432273600,238472000,1432273600,1432273600,0,0,2,0,0,EU-C,,,

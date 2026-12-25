@@ -176,7 +176,7 @@ The client sent data to the fixed server in Japan. Each column names the target 
 
 | Case | 35 | 105 | 525 | 955 |
 | --- | ---: | ---: | ---: | ---: |
-| shadowsocks.2022-blake3-aes-128-gcm.tcp | — | — | — | — |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 18.088 | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm-eih.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm.udp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm-eih.udp | — | — | — | — |
@@ -192,9 +192,9 @@ The client sent data to the fixed server in Japan. Each column names the target 
 | shadowsocks.aes-256-gcm.udp | — | — | — | — |
 | shadowsocks.chacha20-ietf-poly1305.tcp | 19.923 | 99.353 | 470.548 | 887.357 |
 | shadowsocks.chacha20-ietf-poly1305.udp | — | — | — | — |
-| socks.noauth.tcp | — | — | — | — |
+| socks.noauth.tcp | 19.137 | 77.595 | 322.961 | 775.422 |
 | socks.noauth.udp | — | — | — | — |
-| socks.password.tcp | — | — | — | — |
+| socks.password.tcp | 18.612 | — | — | — |
 | socks.password.udp | — | — | — | — |
 | vless.vision.tcp | — | — | — | — |
 | vless.vision.udp | — | — | — | — |
@@ -260,7 +260,7 @@ The fixed server in Japan sent data to the client. Each column names the target 
 
 | Case | 35 | 105 | 525 | 955 |
 | --- | ---: | ---: | ---: | ---: |
-| shadowsocks.2022-blake3-aes-128-gcm.tcp | — | — | — | — |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 35.000 | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm-eih.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm.udp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm-eih.udp | — | — | — | — |
@@ -276,9 +276,9 @@ The fixed server in Japan sent data to the client. Each column names the target 
 | shadowsocks.aes-256-gcm.udp | — | — | — | — |
 | shadowsocks.chacha20-ietf-poly1305.tcp | 35.000 | 105.000 | 478.413 | 588.513 |
 | shadowsocks.chacha20-ietf-poly1305.udp | — | — | — | — |
-| socks.noauth.tcp | — | — | — | — |
+| socks.noauth.tcp | 35.000 | 105.000 | 447.218 | 576.717 |
 | socks.noauth.udp | — | — | — | — |
-| socks.password.tcp | — | — | — | — |
+| socks.password.tcp | 35.000 | — | — | — |
 | socks.password.udp | — | — | — | — |
 | vless.vision.tcp | — | — | — | — |
 | vless.vision.udp | — | — | — | — |

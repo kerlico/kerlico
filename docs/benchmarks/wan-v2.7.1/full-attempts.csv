@@ -7,6 +7,7 @@ eu,shadowsocks.aes-256-gcm.tcp,kerlico,3,0,ok,complete,10,1,win-eu-drain-v1,tcp_
 eu,shadowsocks.aes-256-gcm.tcp,upstream,3,1,ok,complete,10,1,win-eu-drain-v1,tcp_gate
 eu,shadowsocks.chacha20-ietf-poly1305.tcp,kerlico,2,1,ok,complete,10,1,win-eu-drain-v1,tcp_gate
 eu,shadowsocks.chacha20-ietf-poly1305.tcp,upstream,2,1,ok,complete,10,1,win-eu-drain-v1,tcp_gate
+eu,socks.noauth.tcp,kerlico,3,1,ok,complete,10,1,win-eu-drain-v1,socks_tcp
 eu,wireguard.ikpsk2.tcp,upstream,3,1,failed,interrupted,0,0,win-eu-drain-v1,v3
 jp,anytls.shadowtls-v1-uot-v1.udp,kerlico,1,1,skipped,skipped,0,0,v2safe,
 jp,anytls.shadowtls-v1-uot-v1.udp,kerlico,2,0,failed,interrupted,7,0,v2safe,

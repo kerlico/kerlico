@@ -381,7 +381,7 @@ The fixed server received uploads and sent downloads. The table covers 46 comple
 
 ## Europe client
 
-The fixed server received uploads and sent downloads. The table covers 3 complete sweeps.
+The fixed server received uploads and sent downloads. The table covers 4 complete sweeps.
 
 | Case | Attempt | Direction | Target | Submitted | On time | Late bytes | Final | Delivery % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -409,3 +409,11 @@ The fixed server received uploads and sent downloads. The table covers 3 complet
 | shadowsocks.chacha20-ietf-poly1305.tcp | 2 | down | 525 | 478.412800 | 478.412800 | 0 | 478.412800 | 100.0000 |
 | shadowsocks.chacha20-ietf-poly1305.tcp | 2 | up | 955 | 948.436992 | 887.357440 | 7,634,944 | 948.436992 | 100.0000 |
 | shadowsocks.chacha20-ietf-poly1305.tcp | 2 | down | 955 | 615.776256 | 588.513280 | 3,407,872 | 615.776256 | 100.0000 |
+| socks.noauth.tcp | 3 | up | 35 | 21.233664 | 18.874368 | 294,912 | 21.233664 | 100.0000 |
+| socks.noauth.tcp | 3 | down | 35 | 35.000000 | 35.000000 | 0 | 35.000000 | 100.0000 |
+| socks.noauth.tcp | 3 | up | 105 | 77.594624 | 77.594624 | 0 | 77.594624 | 100.0000 |
+| socks.noauth.tcp | 3 | down | 105 | 105.000000 | 105.000000 | 0 | 105.000000 | 100.0000 |
+| socks.noauth.tcp | 3 | up | 525 | 322.961408 | 322.961408 | 0 | 322.961408 | 100.0000 |
+| socks.noauth.tcp | 3 | down | 525 | 489.160704 | 447.217664 | 5,242,880 | 489.160704 | 100.0000 |
+| socks.noauth.tcp | 3 | up | 955 | 814.743552 | 775.421952 | 4,915,200 | 814.743552 | 100.0000 |
+| socks.noauth.tcp | 3 | down | 955 | 641.204224 | 576.716800 | 8,060,928 | 641.204224 | 100.0000 |
