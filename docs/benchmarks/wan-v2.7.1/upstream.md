@@ -4,7 +4,7 @@
 
 The [first complete four-rate comparisons](full-comparisons.md) select whole sessions independently of the [first eligible window ledger](paired.csv).
 
-The [Japanese upstream ledger](upstream-attempts.csv) records 15 attempts. Probe-only checks account for 2 and secondary tests for 0. The primary series supplies 12 observed steady windows by case, target and direction. Both arms have measurements at 12 positions. These counts do not establish equivalent timing or fixture costs. Local four-probe exchanges passed for the 61 primary case and client choices for JP-C. The [EU-C fixtures](native.md) use a different client selection. They establish that the local test endpoints exchanged application data. They cannot predict rates on the [Kerlico routes](README.md).
+The [Japanese upstream ledger](upstream-attempts.csv) records 26 attempts. Probe-only checks account for 2 and secondary tests for 0. The primary series supplies 24 observed steady windows by case, target and direction. Both arms have measurements at 24 positions. These counts do not establish equivalent timing or fixture costs. Local four-probe exchanges passed for the 61 primary case and client choices for JP-C. The [EU-C fixtures](native.md) use a different client selection. They establish that the local test endpoints exchanged application data. They cannot predict rates on the [Kerlico routes](README.md).
 
 [Matching rules](#matching-rules) · [Fixtures](#fixtures) · [Local controls](#local-controls) · [Carrier calibration](#carrier-calibration)
 
@@ -42,6 +42,14 @@ Each row shows on-time Mbit/s for the selected step. The [attempts](upstream-att
 | shadowsocks.aes-128-gcm.tcp | down | 105 | 105.000 | 104.333 | tcp_gate | 4 | ok | matched_schedule |
 | shadowsocks.aes-128-gcm.tcp | down | 525 | 524.026 | 524.288 | tcp_gate | 4 | ok | matched_schedule |
 | shadowsocks.aes-128-gcm.tcp | down | 955 | 926.941 | 911.475 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-256-gcm.tcp | up | 35 | 35.000 | 34.603 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-256-gcm.tcp | up | 105 | 105.000 | 104.333 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-256-gcm.tcp | up | 525 | 523.764 | 524.812 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-256-gcm.tcp | up | 955 | 954.991 | 947.913 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-256-gcm.tcp | down | 35 | 35.000 | 34.603 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-256-gcm.tcp | down | 105 | 105.000 | 104.333 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-256-gcm.tcp | down | 525 | 525.000 | 524.812 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-256-gcm.tcp | down | 955 | 938.738 | 910.164 | tcp_gate | 4 | ok | matched_schedule |
 
 ## Other observed upstream windows
 
@@ -51,8 +59,12 @@ Each row shows on-time Mbit/s for the selected step. The [attempts](upstream-att
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | shadowsocks.aes-128-gcm.tcp | up | 35 | 35.000 | 34.603 | tcp_gate | 1 | ok | inconclusive |
 | shadowsocks.aes-128-gcm.tcp | down | 35 | 35.000 | 34.603 | tcp_gate | 1 | ok | inconclusive |
+| shadowsocks.aes-128-gcm.udp | up | 35 | 34.848 | 34.944 | v3 | 1 | ok | inconclusive |
+| shadowsocks.aes-128-gcm.udp | down | 35 | 35.000 | 34.954 | v3 | 1 | ok | inconclusive |
 | hysteria2.quic-none.tcp | up | 35 | 35.000 | 35.000 | v3 | 1 | ok | alternate |
 | hysteria2.quic-none.tcp | down | 35 | 35.000 | 35.000 | v3 | 1 | ok | alternate |
+| hysteria2.quic-salamander.tcp | up | 35 | 35.000 | 35.000 | v3 | 4 | failed | alternate |
+| hysteria2.quic-salamander.tcp | down | 35 | 35.000 | 35.000 | v3 | 4 | failed | alternate |
 | wireguard.ikpsk2.tcp | up | 35 | 35.000 | 35.000 | v3 | 1 | failed | inconclusive |
 | wireguard.ikpsk2.tcp | down | 35 | 34.603 | 35.000 | v3 | 1 | failed | inconclusive |
 

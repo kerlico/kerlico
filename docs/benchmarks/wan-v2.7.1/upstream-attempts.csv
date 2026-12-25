@@ -14,3 +14,14 @@ shadowsocks.aes-128-gcm.tcp,jp,dual,primary,4,0,JP-C,v3-linux-paired,tcp_gate,v1
 shadowsocks.aes-128-gcm.tcp,jp,dual,primary,5,1,JP-C,v3-linux-paired,tcp_gate,v1.25.0,v1.25.0,wan,35,ok,,0,0,83957,12,1675051,6150205,1,1,,2,,,
 shadowsocks.aes-128-gcm.tcp,jp,dual,primary,6,4,JP-C,v3-linux-paired,tcp_gate,v1.25.0,v1.25.0,wan,955,ok,,0,0,90915,12,1702606,6731909,1,1,,8,1,complete,1
 hysteria2.quic-none.tcp,jp,dual,primary,3,4,JP-C,v3-linux-paired,v3,app/v2.14.1,app/v2.14.1,wan,955,failed,startup,1,1,102257,,,,0,0,,0,0,interrupted,0
+hysteria2.quic-none.udp,jp,dual,primary,1,4,JP-C,v3-linux-paired,v3,app/v2.14.1,app/v2.14.1,wan,955,skipped,client_setup,1,1,79179,,,,0,0,,0,1,skipped,0
+shadowsocks.2022-blake3-aes-128-gcm.tcp,jp,dual,primary,1,4,JP-C,v3-linux-paired,tcp_gate,v1.25.0,v1.25.0,wan,955,failed,startup,1,1,89893,,,,0,0,,0,1,interrupted,0
+shadowsocks.aes-256-gcm.tcp,jp,dual,primary,1,4,JP-C,v3-linux-paired,tcp_gate,v1.25.0,v1.25.0,wan,955,skipped,policy,1,1,76059,,,,0,0,,0,1,skipped,0
+shadowsocks.chacha20-ietf-poly1305.tcp,jp,dual,primary,1,4,JP-C,v3-linux-paired,tcp_gate,v1.25.0,v1.25.0,wan,955,skipped,server_setup,255,1,12645,,,,0,0,,0,1,skipped,0
+shadowsocks.aes-128-gcm.udp,jp,dual,primary,1,1,JP-C,v3-linux-paired,v3,v1.25.0,v1.25.0,wan,35,skipped,policy,1,1,75292,,,,0,0,,0,,,
+shadowsocks.aes-256-gcm.tcp,jp,dual,primary,2,4,JP-C,v3-linux-paired,tcp_gate,v1.25.0,v1.25.0,wan,955,ok,,0,0,92461,12,1632405,10688832,1,1,,8,0,complete,1
+shadowsocks.chacha20-ietf-poly1305.tcp,jp,dual,primary,2,4,JP-C,v3-linux-paired,tcp_gate,v1.25.0,v1.25.0,wan,955,skipped,client_setup,1,1,71739,,,,0,0,,0,0,skipped,0
+shadowsocks.aes-128-gcm.udp,jp,dual,primary,2,1,JP-C,v3-linux-paired,v3,v1.25.0,v1.25.0,wan,35,ok,,0,0,82566,12,2134090,3059829,1,1,,2,,,
+mieru.v3-udp.tcp,jp,dual,primary,1,1,JP-C,v3-linux-paired,v3,v3.41.0,v3.41.0,wan,35,skipped,client_setup,1,1,47538,,,,0,0,,0,,,
+hysteria2.quic-salamander.tcp,jp,dual,primary,1,4,JP-C,v3-linux-paired,v3,app/v2.14.1,app/v2.14.1,wan,955,failed,collect_client,1,1,106072,12,2222903,4229780,1,0,,2,1,interrupted,0
+shadowsocks.aes-128-gcm.udp,jp,dual,primary,3,4,JP-C,v3-linux-paired,v3,v1.25.0,v1.25.0,wan,955,skipped,client_setup,1,1,67289,,,,0,0,,0,1,skipped,0

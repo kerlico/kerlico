@@ -237,7 +237,7 @@ The client sent data to the fixed server in Japan. Each column names the target 
 | hysteria2.quic-none.udp | — | — | — | — |
 | hysteria2.quic-salamander.tcp | — | — | — | — |
 | hysteria2.quic-salamander.udp | — | — | — | — |
-| wireguard.ikpsk2.tcp | — | — | — | — |
+| wireguard.ikpsk2.tcp | 8.126†‡ | — | — | — |
 | wireguard.ikpsk2.udp | — | — | — | — |
 | wireguard.ikpsk2-psk.tcp | — | — | — | — |
 | wireguard.ikpsk2-psk.udp | — | — | — | — |

@@ -104,3 +104,4 @@ mieru.v3-tcp.udp,jp,2,v2safe,2,all,955,,0,failed,failed,background_surge,15,,192
 mieru.v3-udp.tcp,jp,1,v2safe,2,all,955,,0,skipped,skipped,prearm,,,73031,,,,,,0,0,0,0,0,JP-C,1,skipped,0
 mieru.v3-udp.tcp,jp,2,v2safe,2,all,955,,0,skipped,skipped,pressure,,,74338,,,,,,0,0,0,0,0,JP-C,0,skipped,0
 mieru.v3-udp.udp,jp,6,v2safe,2,all,955,,0,skipped,skipped,ready_unstable,,,82720,,,,,,0,0,0,0,0,JP-C,0,skipped,0
+wireguard.ikpsk2.tcp,eu,3,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,1,2,83859,12,770114600,255688100,770114600,770114600,2,0,1,1,0,EU-C,,,

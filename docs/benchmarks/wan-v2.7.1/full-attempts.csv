@@ -23,7 +23,9 @@ jp,hysteria2.quic-none.tcp,kerlico,1,1,ok,complete,10,1,v2safe,
 jp,hysteria2.quic-none.tcp,upstream,2,1,skipped,skipped,0,0,v3-linux-paired,v3
 jp,hysteria2.quic-none.tcp,upstream,3,0,failed,interrupted,0,0,v3-linux-paired,v3
 jp,hysteria2.quic-none.udp,kerlico,1,1,failed,interrupted,6,0,v2safe,
+jp,hysteria2.quic-none.udp,upstream,1,1,skipped,skipped,0,0,v3-linux-paired,v3
 jp,hysteria2.quic-salamander.tcp,kerlico,1,1,ok,complete,10,1,v2safe,
+jp,hysteria2.quic-salamander.tcp,upstream,1,1,failed,interrupted,4,0,v3-linux-paired,v3
 jp,hysteria2.quic-salamander.udp,kerlico,1,1,failed,interrupted,6,0,v2safe,
 jp,mieru.v3-tcp.tcp,kerlico,1,1,failed,interrupted,1,0,v2safe,
 jp,mieru.v3-tcp.udp,kerlico,1,1,skipped,skipped,0,0,v2safe,
@@ -58,6 +60,7 @@ jp,shadowsocks.2022-blake3-aes-128-gcm-eih.udp,kerlico,4,0,skipped,skipped,0,0,v
 jp,shadowsocks.2022-blake3-aes-128-gcm-eih.udp,kerlico,5,0,failed,interrupted,7,0,v2safe,
 jp,shadowsocks.2022-blake3-aes-128-gcm.tcp,kerlico,2,1,failed,interrupted,7,0,v2safe,
 jp,shadowsocks.2022-blake3-aes-128-gcm.tcp,kerlico,3,0,ok,complete,10,1,v2safe,
+jp,shadowsocks.2022-blake3-aes-128-gcm.tcp,upstream,1,1,failed,interrupted,0,0,v3-linux-paired,tcp_gate
 jp,shadowsocks.2022-blake3-aes-128-gcm.udp,kerlico,1,1,failed,interrupted,7,0,v2safe,
 jp,shadowsocks.2022-blake3-aes-256-gcm-eih.tcp,kerlico,1,1,ok,complete,10,1,v2safe,
 jp,shadowsocks.2022-blake3-aes-256-gcm-eih.udp,kerlico,1,1,failed,interrupted,7,0,v2safe,
@@ -69,9 +72,14 @@ jp,shadowsocks.aes-128-gcm.tcp,kerlico,1,1,skipped,skipped,0,0,v2safe,
 jp,shadowsocks.aes-128-gcm.tcp,kerlico,2,0,ok,complete,10,1,v2safe,
 jp,shadowsocks.aes-128-gcm.tcp,upstream,6,1,ok,complete,10,1,v3-linux-paired,tcp_gate
 jp,shadowsocks.aes-128-gcm.udp,kerlico,1,1,failed,interrupted,7,0,v2safe,
+jp,shadowsocks.aes-128-gcm.udp,upstream,3,1,skipped,skipped,0,0,v3-linux-paired,v3
 jp,shadowsocks.aes-256-gcm.tcp,kerlico,1,1,ok,complete,10,1,v2safe,
+jp,shadowsocks.aes-256-gcm.tcp,upstream,1,1,skipped,skipped,0,0,v3-linux-paired,tcp_gate
+jp,shadowsocks.aes-256-gcm.tcp,upstream,2,0,ok,complete,10,1,v3-linux-paired,tcp_gate
 jp,shadowsocks.aes-256-gcm.udp,kerlico,1,1,failed,interrupted,7,0,v2safe,
 jp,shadowsocks.chacha20-ietf-poly1305.tcp,kerlico,1,1,ok,complete,10,1,v2safe,
+jp,shadowsocks.chacha20-ietf-poly1305.tcp,upstream,1,1,skipped,skipped,0,0,v3-linux-paired,tcp_gate
+jp,shadowsocks.chacha20-ietf-poly1305.tcp,upstream,2,0,skipped,skipped,0,0,v3-linux-paired,tcp_gate
 jp,shadowsocks.chacha20-ietf-poly1305.udp,kerlico,1,1,failed,interrupted,7,0,v2safe,
 jp,socks.noauth.tcp,kerlico,1,1,ok,complete,10,1,v2safe,
 jp,socks.noauth.udp,kerlico,1,1,failed,interrupted,7,0,v2safe-associate,

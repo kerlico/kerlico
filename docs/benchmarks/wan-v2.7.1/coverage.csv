@@ -137,7 +137,7 @@ eu,hysteria2.quic-none.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,hysteria2.quic-none.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,hysteria2.quic-salamander.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,hysteria2.quic-salamander.udp,not_scheduled,0,0,,0,0,0,0,EU-C
-eu,wireguard.ikpsk2.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
+eu,wireguard.ikpsk2.tcp,partial,1,1,,0,1,1,1,EU-C
 eu,wireguard.ikpsk2.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,wireguard.ikpsk2-psk.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,wireguard.ikpsk2-psk.udp,not_scheduled,0,0,,0,0,0,0,EU-C
