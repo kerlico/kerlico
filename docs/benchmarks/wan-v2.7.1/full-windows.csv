@@ -1,0 +1,9 @@
+client_region,case_id,comparison,target_mbps,direction,kerlico_attempt,kerlico_primary_attempt,kerlico_on_time_bytes,kerlico_on_time_mbps,kerlico_unsubmitted_bytes,kerlico_late_bytes,kerlico_delivery_pct,upstream_attempt,upstream_primary_attempt,upstream_on_time_bytes,upstream_on_time_mbps,upstream_unsubmitted_bytes,upstream_late_bytes,upstream_delivery_pct
+jp,shadowsocks.aes-128-gcm.tcp,dual,35,up,2,2,4375000,35.000000,0,0,100.000,6,5,4325376,34.603008,0,49624,100.000
+jp,shadowsocks.aes-128-gcm.tcp,dual,35,down,2,2,4375000,35.000000,0,0,100.000,6,5,4325376,34.603008,0,49624,100.000
+jp,shadowsocks.aes-128-gcm.tcp,dual,105,up,2,2,13125000,105.000000,0,0,100.000,6,6,13107200,104.857600,0,17800,100.000
+jp,shadowsocks.aes-128-gcm.tcp,dual,105,down,2,2,13125000,105.000000,0,0,100.000,6,6,13041664,104.333312,0,83336,100.000
+jp,shadowsocks.aes-128-gcm.tcp,dual,525,up,2,2,64454656,515.637248,1170344,0,100.000,6,6,65142784,521.142272,416680,65536,100.000
+jp,shadowsocks.aes-128-gcm.tcp,dual,525,down,2,2,65503232,524.025856,121768,0,100.000,6,6,65536000,524.288000,0,89000,100.000
+jp,shadowsocks.aes-128-gcm.tcp,dual,955,up,2,2,118489088,947.912704,853144,32768,100.000,6,6,118751232,950.009856,591000,32768,100.000
+jp,shadowsocks.aes-128-gcm.tcp,dual,955,down,2,2,115867648,926.941184,1803416,1703936,100.000,6,6,113934336,911.474688,1176,5439488,100.000

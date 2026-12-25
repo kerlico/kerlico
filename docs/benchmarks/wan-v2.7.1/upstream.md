@@ -2,7 +2,9 @@
 
 ## Summary
 
-The [Japanese upstream ledger](upstream-attempts.csv) records 4 attempts. Probe-only checks account for 1 and secondary tests for 0. The primary series supplies 2 observed steady windows by case, target and direction. Both arms have measurements at 2 positions. These counts do not establish equivalent timing or fixture costs. Local four-probe exchanges passed for the 61 primary case and client choices for JP-C. The [EU-C fixtures](native.md) use a different client selection. They establish that the local test endpoints exchanged application data. They cannot predict rates on the [Kerlico routes](README.md).
+The [first complete four-rate comparisons](full-comparisons.md) select whole sessions independently of the [first eligible window ledger](paired.csv).
+
+The [Japanese upstream ledger](upstream-attempts.csv) records 15 attempts. Probe-only checks account for 2 and secondary tests for 0. The primary series supplies 12 observed steady windows by case, target and direction. Both arms have measurements at 12 positions. These counts do not establish equivalent timing or fixture costs. Local four-probe exchanges passed for the 61 primary case and client choices for JP-C. The [EU-C fixtures](native.md) use a different client selection. They establish that the local test endpoints exchanged application data. They cannot predict rates on the [Kerlico routes](README.md).
 
 [Matching rules](#matching-rules) · [Fixtures](#fixtures) · [Local controls](#local-controls) · [Carrier calibration](#carrier-calibration)
 
@@ -10,24 +12,49 @@ The [Japanese upstream ledger](upstream-attempts.csv) records 4 attempts. Probe-
 
 Each attempt starts a new connection. Level zero checks four authenticated probes. Only the client reports the probe event. Higher levels run 12 probes, both warm-ups and all rates through the chosen level on that connection. A position uses the first eligible steady pair in acquisition order within the primary series. A secondary attempt cannot supply a missing primary result. Join records by case, client region, arm, series, attempt and level (`rung`). Compare the target and step number within that connection. A row with no rate remains unmeasured even if a probe succeeded.
 
-The [paired ledger](paired.csv) preserves rates even when the selected sessions have different lengths. For the Japanese cohort, `schedule_match` requires the complete four-rate schedule on each side. The `matched_schedule` label also requires successful session and step outcomes, with no known protocol mismatch. An incomplete or shorter run remains inconclusive. This label cannot isolate the effect of implementation, operating system or test adapter.
+The first nine source records used the original `v3` carrier. Later records identify the variant explicitly. The `v3-singlepath` variant disables multipath TCP for the outer TCP listener. It retains the original application protocol and timing. An unsuccessful start remains in the ledger. The change does not apply to outer UDP. The variant in the paired ledger follows the selected upstream attempt. Empty version fields indicate that the source record omitted the release.
+
+The [paired ledger](paired.csv) preserves rates even when the selected sessions have different lengths. For the Japanese cohort, `schedule_match` requires both warm-ups and all eight steady windows on each side with verified pairs and zero step status. The `matched_schedule` label also requires successful session and step outcomes, with no known protocol mismatch. An incomplete or shorter run remains inconclusive. This label cannot isolate the effect of implementation, operating system or test adapter.
 
 The first level-one WireGuard TCP attempt without a preshared key recorded `failed` with reason `verify`. The controller applied the level-zero requirement of four probes. The client actually reported the correct twelve probes. Both programs exited with zero, both resource checks passed and all four steps had matching peer records. The ledger keeps the controller outcome and marks the validation error separately. The two measured windows remain eligible under the same selection rule as other interrupted sessions.
 
 The third WireGuard attempt requested all four rates. The client reported status 14 during the 525 Mbit/s upload. Both controllers recorded `role_exit`. The collector retained eight client events and no server events. Its seven one-sided transfer steps remain in the window table for diagnosis. None contributes to a paired rate, including the earlier steps with a zero client status. The session's null `rate_mbps` denotes a full schedule, not an absent target.
 
-The first Shadowsocks AES-128-GCM TCP attempt stopped during server setup. Neither peer reported an application event. This leaves the case without an upstream rate.
+The first Shadowsocks AES-128-GCM TCP attempt stopped during server setup. Neither peer reported an application event. That attempt has no rate.
 
 The `guards` samples on each side report elapsed milliseconds, system idle percentage, aggregate traffic in Mbit/s, available MiB, outer process resident KiB, memory pressure percentage when available, paging and out-of-memory increments and estimated background CPU percentage when available. The `stats` records separate the measurement process from the protocol program. Carrier counters cover the inner and outer relay on each side. Their byte counts can refer to the same payload and must not be added together as WAN traffic.
 
-## Observed Japanese upstream windows
+The tcp_gate carrier represents a separate TCP revision. Its aggregate checks_confirmed flag is true only when all checks were confirmed. False can include an attempt that ended before a check. A flag alone supplies no measurement.
 
-Each row shows on-time Mbit/s for the selected step. A blank comparison cannot establish a difference. The [attempts](upstream-attempts.csv) preserve later retries and validation failures.
+## Shadowsocks AES-128-GCM TCP at 35 Mbit/s
 
-| Case | Direction | Target | Kerlico | Upstream | Level | Upstream session | Comparison |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| wireguard.ikpsk2.tcp | up | 35 | 35.000 | 35.000 | 1 | failed | inconclusive |
-| wireguard.ikpsk2.tcp | down | 35 | 34.603 | 35.000 | 1 | failed | inconclusive |
+In both directions of upstream attempt 5, the sender submitted all 4,375,000 planned bytes within one second. The receiver counted 4,325,376 bytes within that second (34.603008 Mbit/s) and 49,624 bytes afterwards. These counts include frame headers. Final delivery divides all received bytes by submitted bytes, giving 100% here. Kerlico attempt 2 submitted and received all 4,375,000 bytes within the second in each direction. The upstream session ended at level one and the Kerlico session covered all four levels. These observations do not qualify as a matched comparison.
+
+## Matched full schedules
+
+Each row shows on-time Mbit/s for the selected step. The [attempts](upstream-attempts.csv) preserve retries and validation failures.
+
+| Case | Direction | Target | Kerlico | Upstream | Carrier | Level | Upstream session | Comparison |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shadowsocks.aes-128-gcm.tcp | up | 105 | 105.000 | 104.858 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-128-gcm.tcp | up | 525 | 515.637 | 521.142 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-128-gcm.tcp | up | 955 | 947.913 | 950.010 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-128-gcm.tcp | down | 105 | 105.000 | 104.333 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-128-gcm.tcp | down | 525 | 524.026 | 524.288 | tcp_gate | 4 | ok | matched_schedule |
+| shadowsocks.aes-128-gcm.tcp | down | 955 | 926.941 | 911.475 | tcp_gate | 4 | ok | matched_schedule |
+
+## Other observed upstream windows
+
+Each row shows on-time Mbit/s for the selected step. The [attempts](upstream-attempts.csv) preserve retries and validation failures.
+
+| Case | Direction | Target | Kerlico | Upstream | Carrier | Level | Upstream session | Comparison |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shadowsocks.aes-128-gcm.tcp | up | 35 | 35.000 | 34.603 | tcp_gate | 1 | ok | inconclusive |
+| shadowsocks.aes-128-gcm.tcp | down | 35 | 35.000 | 34.603 | tcp_gate | 1 | ok | inconclusive |
+| hysteria2.quic-none.tcp | up | 35 | 35.000 | 35.000 | v3 | 1 | ok | alternate |
+| hysteria2.quic-none.tcp | down | 35 | 35.000 | 35.000 | v3 | 1 | ok | alternate |
+| wireguard.ikpsk2.tcp | up | 35 | 35.000 | 35.000 | v3 | 1 | failed | inconclusive |
+| wireguard.ikpsk2.tcp | down | 35 | 34.603 | 35.000 | v3 | 1 | failed | inconclusive |
 
 The [raw upstream sessions](upstream-sessions.jsonl) retain each attempt and both resource series. The [upstream windows](upstream-windows.csv) include warm-ups and partial observations.
 

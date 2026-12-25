@@ -2,15 +2,19 @@
 
 ## Summary
 
+The [first complete four-rate comparisons](full-comparisons.md) select whole sessions independently of the [first eligible window ledger](paired.csv).
+
 The first Japanese round measured **500 of 616 planned rate and direction pairs** across 70 of 77 workloads. Of the 77 scheduled workloads, 46 completed a full sweep, 24 produced partial results, five started without a usable steady window and two did not start. The two-region plan covers 1,232 positions. The server stays in Japan. The primary clients are JP-C in Japan and EU-C in Europe. The [previous European client](eu-pilot.md) is excluded from every primary table. The 500 measured positions include 13 flagged results. The four target rates are 35, 105, 525 and 955 Mbit/s in each direction. The [per-case table](rates.md) lists on-time receive rates. Each one-second window describes one connection and route. It cannot establish sustainable capacity.
 
 At the 955 Mbit/s target on the Japan route, median on-time TCP delivery was 941.49 Mbit/s (28/34) up and 923.66 Mbit/s (28/34) down. UDP delivery was 597.79 Mbit/s (21/43) up and 848.23 Mbit/s (21/43) down. The fractions count observed cases out of those planned. Earlier stops can exclude slower cases at this target.
 
-This is an interim snapshot. The [upstream comparison](upstream.md) covers 4 Japanese WAN attempts. Both implementations have measurements at 2 positions. The [EU-C case map](native.md) identifies the 49 Windows comparison candidates. The EU-C columns remain blank until measurements from the replacement client are available.
+This is an interim snapshot. The [upstream comparison](upstream.md) covers 15 Japanese WAN attempts. Both implementations have measurements at 12 positions. The [EU-C case map](native.md) identifies the 49 Windows comparison candidates. The [European field ledger](#european-field-attempts) separates probe checks from measured transfers.
+
+The [supplemental Mieru analysis](alternate.md) keeps alternative backend checks separate from every primary count.
 
 ## Table of contents
 
-[Cutoffs](#data-included-in-this-draft) · [Coverage](#coverage) · [Throughput and delivery](#throughput-and-delivery) · [Latency](#latency) · [Attempts and gaps](#attempts-and-gaps) · [Method](method.md) · [Controls](controls.md)
+[Cutoffs](#data-included-in-this-draft) · [Coverage](#coverage) · [Throughput and delivery](#throughput-and-delivery) · [Latency](#latency) · [Missing Japanese windows](#missing-japanese-windows) · [Attempts and gaps](#attempts-and-gaps) · [Method](method.md) · [Controls](controls.md)
 
 ## Data included in this draft
 
@@ -18,9 +22,9 @@ Collection is ongoing. The cutoffs below refer to the last included record in ea
 
 | Client | Server | Records | Last included case | Attempt | Level |
 |---|---|---:|---|---:|---:|
-| JP-C | Kerlico | 103 | mieru.v3-udp.tcp | 1 | all |
-| JP-C | Upstream | 4 | shadowsocks.aes-128-gcm.tcp | 1 | 1 |
-| EU-C | Kerlico | 0 | — | — | — |
+| JP-C | Kerlico | 105 | mieru.v3-udp.udp | 6 | all |
+| JP-C | Upstream | 15 | hysteria2.quic-none.tcp | 3 | 4 |
+| EU-C | Kerlico | 1 | wireguard.ikpsk2.tcp | 1 | 0 |
 | EU-C | Upstream | 0 | — | — | — |
 | EU-PILOT | Kerlico | 7 | shadowsocks.aes-128-gcm.tcp | 1 | all |
 
@@ -102,9 +106,42 @@ The client measured 12 sequential 64-byte round trips before each full sweep. Pr
 | JP | 78 | 936 | 2.112 | 7.370 | 208.592 |
 | EU | 0 | 0 | — | — | — |
 
+## Missing Japanese windows
+
+The primary [matrix](matrix.csv) and [transport totals](groups.csv) agree on 116 missing windows. At 955 Mbit/s, 28 uploads and 28 downloads are missing. The [missing positions](missing.csv) retain the matrix reason and identify the last recorded [attempt](attempts.csv) for each case. A stop at an earlier step can account for several missing positions. These categories describe that last outcome and do not assign a cause to the protocol.
+
+| Mbit/s | Direction | Observed | Missing | Resource stop | Late warm-up | UDP gap limit | I/O exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 35 | up | 70 | 7 | 5 | 2 | 0 | 0 |
+| 35 | down | 68 | 9 | 6 | 2 | 0 | 1 |
+| 105 | up | 68 | 9 | 6 | 2 | 0 | 1 |
+| 105 | down | 68 | 9 | 6 | 2 | 0 | 1 |
+| 525 | up | 68 | 9 | 6 | 2 | 0 | 1 |
+| 525 | down | 60 | 17 | 11 | 2 | 2 | 2 |
+| 955 | up | 49 | 28 | 11 | 2 | 12 | 3 |
+| 955 | down | 49 | 28 | 11 | 2 | 12 | 3 |
+| Total | Both | 500 | 116 | 62 | 16 | 26 | 12 |
+
+Resource stops include readiness checks. Late warm-up and UDP gap limit correspond to paired exits 14 and 13 respectively. The I/O column covers exits 4 and 8 in either order. An interruption does not establish whether the test software, transport or endpoint caused it.
+
+### Japanese upstream coverage
+
+The [upstream attempts](upstream-attempts.csv) have separate coverage. Observed includes eligible pairs with a failed session check or a different congestion controller. See the [comparison labels](paired.csv) before interpreting any rate. Unsupported covers compositions without an upstream match. Reference covers cases without a unique upstream implementation. For other missing positions the last request covering that level determines the category. Unrequested means no primary attempt requested that rate, including cases tested only at lower levels.
+
+| Mbit/s | Direction | Observed | Unsupported | Reference | Setup stop | Collection gap | Resource stop | Other stop | Unrequested |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 35 | up | 3 | 12 | 4 | 3 | 0 | 0 | 0 | 55 |
+| 35 | down | 3 | 12 | 4 | 3 | 0 | 0 | 0 | 55 |
+| 105 | up | 1 | 12 | 4 | 1 | 1 | 0 | 0 | 58 |
+| 105 | down | 1 | 12 | 4 | 1 | 1 | 0 | 0 | 58 |
+| 525 | up | 1 | 12 | 4 | 1 | 1 | 0 | 0 | 58 |
+| 525 | down | 1 | 12 | 4 | 1 | 1 | 0 | 0 | 58 |
+| 955 | up | 1 | 12 | 4 | 1 | 1 | 0 | 0 | 58 |
+| 955 | down | 1 | 12 | 4 | 1 | 1 | 0 | 0 | 58 |
+
 ## Attempts and gaps
 
-The [attempt ledger](attempts.csv) contains 103 records, including 26 additional records for previously listed case and region pairs. The number of successful sessions was 46 for full sweeps, 1 for limited sweeps and 0 for single-step retries. Checked outcomes were 31 `failed`, 47 `ok`, 25 `skipped`. Earlier valid steps remain eligible when a later step fails. The [selection table](matrix.csv) uses the lowest eligible attempt number. Every recorded retry, warm-up and partial step remains in the [raw sessions](sessions.jsonl).
+The [attempt ledger](attempts.csv) contains 105 records, including 28 additional records for previously listed case and region pairs. The number of successful sessions was 46 for full sweeps, 1 for limited sweeps and 0 for single-step retries. Checked outcomes were 31 `failed`, 47 `ok`, 27 `skipped`. Earlier valid steps remain eligible when a later step fails. The [selection table](matrix.csv) uses the lowest eligible attempt number. Every recorded retry, warm-up and partial step remains in the [raw sessions](sessions.jsonl).
 
 | Client | Status | Controller reason | Records |
 | --- | ---: | ---: | ---: |
@@ -122,8 +159,17 @@ The [attempt ledger](attempts.csv) contains 103 records, including 26 additional
 | JP | skipped | eof | 1 |
 | JP | skipped | network | 9 |
 | JP | skipped | prearm | 7 |
-| JP | skipped | pressure | 1 |
+| JP | skipped | pressure | 2 |
+| JP | skipped | ready_unstable | 1 |
 | JP | skipped | swap_out | 1 |
 | JP | skipped | validation | 5 |
 
 Missing cells by reason were 616 `not_attempted`, 5 `one_peer`, 92 `session_no_window`, 16 `skipped`, 3 `unsettled`. A blank CSV field indicates an unavailable or inapplicable value. A recorded zero remains zero. The [method](method.md) defines the clocks, resource counters, selection rules and calculations. The data exclude machine identifiers, addresses, absolute times and private system details.
+
+## European field attempts
+
+The [EU-C field records](european-field.jsonl) keep the two server implementations separate. Level zero checks connectivity and never supplies a rate. Only higher levels on the Kerlico arm enter the primary matrix. The earlier European client has a separate archive. The checks_passed flag records the final environment check only. The checks_confirmed flag aggregates all available prerequisite checks on later attempts. Neither flag establishes transfer success. Windows history samples list elapsed milliseconds, received and sent bytes, free and peak process-group memory in bytes and background CPU percentage. CPU times use microseconds.
+
+| Case | Server | Attempt | Level | Outcome | Reason | Client events | Server events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| wireguard.ikpsk2.tcp | kerlico | 1 | 0 | failed | setup | 0 | 0 |

@@ -19,7 +19,7 @@ The EU-C plan uses the same Windows client against two server implementations in
 
 The [public revisions](projects.csv) identify the protocol implementations. For a matched case the same client program and measurement build run against both servers. The logical destination and WireGuard source selection depend on the server's fixed verification endpoint. The SOCKS5 reference makes no claim to be an official implementation. The [Japanese client choices](upstream.md) apply to JP-C only.
 
-The four CommandUdp cases use a separate adapter linked to the Xray public library. The stock client selects XUDP at the test destination. The adapter calls the upstream packet codec and transport APIs directly. Both servers use the same client adapter. The upstream server runs the stock Xray program. The twelve OpenVPN cases depend on a Unix tunnel helper unavailable to this client. Twelve AnyTLS cases have no matching integrated ShadowTLS implementation. Two SOCKS5 UDP cases require separate association and datagram paths. These differences establish limits of this fixture. They do not establish a failure of the protocol.
+The four CommandUdp cases use a separate adapter linked to the Xray public library. The stock client selects XUDP at the test destination. The adapter calls the upstream packet codec and transport APIs directly. Both servers use the same client adapter. The upstream server runs the stock Xray program. The original OpenVPN client depends on a Unix tunnel helper. The additional common-client checks below have a separate scope. Twelve AnyTLS cases have no matching integrated ShadowTLS implementation. Two SOCKS5 UDP cases require separate association and datagram paths. These differences establish limits of this fixture. They do not establish a failure of the protocol.
 
 ## Timing and accounting
 
@@ -43,3 +43,13 @@ Both [Linux upstream checks](local-linux-upstream.jsonl) ran WireGuard on one sy
 |---|---|---|---|---|
 | 1 | No event, failure cause unknown | None | Unavailable | Unavailable |
 | 2 | Four probes passed | None expected | Both measurement and protocol programs exited with zero | One join and 32 proof bytes |
+
+## Additional OpenVPN controls
+
+The [OpenVPN records](local-openvpn.jsonl) cover 12 cases on macOS loopback. The same Go test client ran against Kerlico and OpenVPN Community. It implements key method 2 and checks the negotiated data cipher and key derivation. This is a custom client. The earlier Unix helper constraint applies to the original client. All 24 four-probe checks passed. Four further sessions used AES-256-GCM with the TLS exporter over inner TCP or ChaCha20-Poly1305 with PRF over inner UDP, each with both servers. Both warm-ups and both 35 Mbit/s windows passed in all four sessions. The offered rate does not guarantee that all planned bytes were submitted.
+
+## Additional AnyTLS and ShadowTLS controls
+
+The [ShadowTLS records](local-shadow.jsonl) cover 12 Kerlico self-tests with a separate client combining the AnyTLS session library and sing-shadowtls. There is no official comparison arm. All 12 four-probe checks and 12 follow-up sessions passed on macOS loopback, including 48 paired windows with warm-ups. These records contain the validated series. An earlier development series encountered a shutdown error with no established cause.
+
+Both client projects also produced Windows builds. The local results establish interoperability on the test platform only. Neither series changes the EU-C plan or supplies a WAN rate.

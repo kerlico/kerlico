@@ -54,8 +54,8 @@ jp,anytls.shadowtls-v3-uot-v2-nonconnect.udp,complete,1,1,1,0,8,0,0,JP-C
 jp,anytls.shadowtls-v3-uot-v1.udp,complete,1,1,1,0,8,0,0,JP-C
 jp,mieru.v3-tcp.tcp,no_measurement,1,1,,0,0,0,0,JP-C
 jp,mieru.v3-tcp.udp,no_measurement,2,1,,0,0,0,0,JP-C
-jp,mieru.v3-udp.tcp,skipped,1,0,,0,0,0,0,JP-C
-jp,mieru.v3-udp.udp,skipped,5,0,,0,0,0,0,JP-C
+jp,mieru.v3-udp.tcp,skipped,2,0,,0,0,0,0,JP-C
+jp,mieru.v3-udp.udp,skipped,6,0,,0,0,0,0,JP-C
 jp,hysteria2.quic-none.tcp,complete,1,1,1,0,8,0,0,JP-C
 jp,hysteria2.quic-none.udp,partial,1,1,,0,5,1,0,JP-C
 jp,hysteria2.quic-salamander.tcp,complete,1,1,1,0,8,0,0,JP-C
