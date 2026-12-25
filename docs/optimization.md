@@ -218,6 +218,14 @@ For example, when raw single-core TCP reaches `~60 Gbps` and single-core TLS 1.3
 
 ---
 
+### 4.8 Coalescing relay notifications without losing a wakeup
+
+The VLESS relay shard used a separate flag to suppress redundant writes to a nonblocking wake pipe. Clearing that flag before draining the pipe allowed a producer to set it and write a byte during the drain. The reader could consume both bytes and process the queued work, leaving the flag set on an empty pipe. A later owner-close task then skipped its notification, leaving shutdown waiting for a callback.
+
+Use the queue transition to decide when to notify. Under the queue mutex, a producer checks whether both the session and task queues are empty before appending. The first producer in a batch writes a wake byte. The worker drains the pipe, swaps both queues under the same mutex and processes the batch outside the lock. A post during the drain joins that batch. A post after the swap starts a new batch and signals again. The [relay regression test](https://github.com/kerlico/vless/blob/eecf9c819a250a5fd863c7bdc8fd064afe624f85/tests/vless_relay_wake.cpp) forces a post during the drain and verifies that the next independent task also runs.
+
+On macOS arm64 with VLESS `26fedc8`, a local `vless_e2e` run timed out after 180 seconds. Two samples showed the main thread waiting in `close_owner_sync` and all ten relay workers in `kevent`. The [macOS CI job](https://github.com/kerlico/kerlico/actions/runs/51727018376/job/159913075475) also stopped during that test. Its log contains no stack trace to establish where it stalled.
+
 ## 5. Upgrading Transport Control Under 100% Wire Compatibility
 
 Code: `protocols/mieru/src/bbr.hpp`, `protocols/mieru/src/inbound.cpp`.
