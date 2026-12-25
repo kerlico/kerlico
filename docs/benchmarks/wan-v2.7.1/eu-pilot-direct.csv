@@ -1,0 +1,5 @@
+client_region,attempt,step,kind,flows,elapsed_s,planned,nominal_mbps,sum_receive_mbps,up_received,down_sent,down_received,samples,p50_ms,p95_ms,p99_ms,client_role
+eu,5,0,up,1,5.4996,416,1.9968,2.001641,,,,12,233.249,233.457,233.457,EU-PILOT
+eu,5,1,down,1,5.5591,416,1.9968,1.788769,,,,12,237.467,237.673,237.673,EU-PILOT
+eu,5,2,udp,1,6.6055,416,1.9968,,399,399,399,399,243.091,243.908,248.505,EU-PILOT
+eu,5,3,up,4,6.2653,1664,7.9872,7.204052,,,,48,240.945,268.648,268.786,EU-PILOT

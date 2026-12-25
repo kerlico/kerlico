@@ -1,0 +1,78 @@
+case_id,client,eligibility,reason,local_kerlico,local_upstream
+shadowsocks.2022-blake3-aes-128-gcm.tcp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-aes-128-gcm.udp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-aes-128-gcm-eih.udp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-aes-256-gcm.tcp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-aes-256-gcm-eih.tcp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-aes-256-gcm.udp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-aes-256-gcm-eih.udp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-chacha20-poly1305.tcp,sslocal release,candidate,,ok,ok
+shadowsocks.2022-blake3-chacha20-poly1305.udp,sslocal release,candidate,,ok,ok
+shadowsocks.aes-128-gcm.tcp,sslocal release,candidate,,ok,ok
+shadowsocks.aes-128-gcm.udp,sslocal release,candidate,,ok,ok
+shadowsocks.aes-256-gcm.tcp,sslocal release,candidate,,ok,ok
+shadowsocks.aes-256-gcm.udp,sslocal release,candidate,,ok,ok
+shadowsocks.chacha20-ietf-poly1305.tcp,sslocal release,candidate,,ok,ok
+shadowsocks.chacha20-ietf-poly1305.udp,sslocal release,candidate,,ok,ok
+socks.noauth.tcp,fixed SOCKS5 reference,kerlico_reference_only,,ok,
+socks.noauth.udp,,excluded,separate_association,,
+socks.password.tcp,fixed SOCKS5 reference,kerlico_reference_only,,ok,
+socks.password.udp,,excluded,separate_association,,
+vless.vision.tcp,Xray release,candidate,,ok,ok
+vless.vision.udp,Xray release,candidate,,ok,ok
+vless.vision-inner-tls.tcp,Xray release,candidate,,ok,ok
+vless.vision-direct-udp.udp,Xray public API,candidate,,ok,ok
+vless.vision-empty-xudp.udp,Xray release,candidate,,ok,ok
+vless.xhttp-stream-one.tcp,Xray release,candidate,,ok,ok
+vless.xhttp-stream-one-mux.tcp,Xray release,candidate,,ok,ok
+vless.xhttp-stream-one.udp,Xray public API,candidate,,ok,ok
+vless.xhttp-stream-one-mux.udp,Xray release,candidate,,ok,ok
+vless.xhttp-stream-up.tcp,Xray release,candidate,,ok,ok
+vless.xhttp-stream-up-mux.tcp,Xray release,candidate,,ok,ok
+vless.xhttp-stream-up.udp,Xray public API,candidate,,ok,ok
+vless.xhttp-stream-up-mux.udp,Xray release,candidate,,ok,ok
+vless.xhttp-packet-up.tcp,Xray release,candidate,,ok,ok
+vless.xhttp-packet-up-mux.tcp,Xray release,candidate,,ok,ok
+vless.xhttp-packet-up.udp,Xray public API,candidate,,ok,ok
+vless.xhttp-packet-up-mux.udp,Xray release,candidate,,ok,ok
+anytls.tls.tcp,AnyTLS session API,candidate,,ok,ok
+anytls.tls-uot-v2-connect.udp,AnyTLS session API,candidate,,ok,ok
+anytls.tls-uot-v2-nonconnect.udp,AnyTLS session API,candidate,,ok,ok
+anytls.tls-uot-v1.udp,AnyTLS session API,candidate,,ok,ok
+anytls.shadowtls-v1.tcp,,excluded,unsupported_composition,,
+anytls.shadowtls-v1-uot-v2-connect.udp,,excluded,unsupported_composition,,
+anytls.shadowtls-v1-uot-v2-nonconnect.udp,,excluded,unsupported_composition,,
+anytls.shadowtls-v1-uot-v1.udp,,excluded,unsupported_composition,,
+anytls.shadowtls-v2.tcp,,excluded,unsupported_composition,,
+anytls.shadowtls-v2-uot-v2-connect.udp,,excluded,unsupported_composition,,
+anytls.shadowtls-v2-uot-v2-nonconnect.udp,,excluded,unsupported_composition,,
+anytls.shadowtls-v2-uot-v1.udp,,excluded,unsupported_composition,,
+anytls.shadowtls-v3.tcp,,excluded,unsupported_composition,,
+anytls.shadowtls-v3-uot-v2-connect.udp,,excluded,unsupported_composition,,
+anytls.shadowtls-v3-uot-v2-nonconnect.udp,,excluded,unsupported_composition,,
+anytls.shadowtls-v3-uot-v1.udp,,excluded,unsupported_composition,,
+mieru.v3-tcp.tcp,Mieru client API,candidate,,ok,ok
+mieru.v3-tcp.udp,Mieru client API,candidate,,ok,ok
+mieru.v3-udp.tcp,Mieru client API,candidate,,ok,ok
+mieru.v3-udp.udp,Mieru client API,candidate,,ok,ok
+hysteria2.quic-none.tcp,Hysteria core API,candidate,,ok,ok
+hysteria2.quic-none.udp,Hysteria core API,candidate,,ok,ok
+hysteria2.quic-salamander.tcp,Hysteria core API,candidate,,ok,ok
+hysteria2.quic-salamander.udp,Hysteria core API,candidate,,ok,ok
+wireguard.ikpsk2.tcp,wireguard-go device,candidate,,ok,ok
+wireguard.ikpsk2.udp,wireguard-go device,candidate,,ok,ok
+wireguard.ikpsk2-psk.tcp,wireguard-go device,candidate,,ok,ok
+wireguard.ikpsk2-psk.udp,wireguard-go device,candidate,,ok,ok
+openvpn.aes-256-gcm-tls-ekm.tcp,,excluded,missing_platform_helper,,
+openvpn.aes-256-gcm-tls-ekm.udp,,excluded,missing_platform_helper,,
+openvpn.aes-256-gcm-prf.tcp,,excluded,missing_platform_helper,,
+openvpn.aes-256-gcm-prf.udp,,excluded,missing_platform_helper,,
+openvpn.aes-128-gcm-tls-ekm.tcp,,excluded,missing_platform_helper,,
+openvpn.aes-128-gcm-tls-ekm.udp,,excluded,missing_platform_helper,,
+openvpn.aes-128-gcm-prf.tcp,,excluded,missing_platform_helper,,
+openvpn.aes-128-gcm-prf.udp,,excluded,missing_platform_helper,,
+openvpn.chacha20-poly1305-tls-ekm.tcp,,excluded,missing_platform_helper,,
+openvpn.chacha20-poly1305-tls-ekm.udp,,excluded,missing_platform_helper,,
+openvpn.chacha20-poly1305-prf.tcp,,excluded,missing_platform_helper,,
+openvpn.chacha20-poly1305-prf.udp,,excluded,missing_platform_helper,,

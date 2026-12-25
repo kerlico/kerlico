@@ -1,0 +1,8 @@
+case_id,client_region,attempt,driver,version,scope,max_target_mbps,requested_step,probe_failures,status,checked,reason,server_exit,client_exit,elapsed_ms,preflight_samples,first_ns,p50_ns,p95_ns,p99_ns,legacy_overruns,first_gap_step,paired_steady,flagged_steady,single_peer_steps,client_role
+shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,1,v2safe,2,prefix,35,,1,failed,failed,cpu,2,,73943,,,,,,0,0,0,0,0,EU-PILOT
+shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,2,v2safe,2,all,955,,0,failed,failed,swap_out,7,,79756,12,238585792,238541619,241751728,241751728,0,1,0,0,1,EU-PILOT
+shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,3,v2safe,2,prefix,35,,0,failed,failed,child,14,14,78555,12,258161744,255904453,258161744,258161744,0,0,0,0,0,EU-PILOT
+shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,4,v2safe-tail,2,prefix,35,,0,ok,warning,,0,0,82028,12,250513541,241897058,250513541,250513541,0,0,2,0,0,EU-PILOT
+shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,5,v2safe-tail,2,all,955,,0,failed,failed,competition,,7,82229,12,259835691,256361370,259835691,259835691,0,4,2,0,1,EU-PILOT
+shadowsocks.2022-blake3-aes-128-gcm.udp,eu,1,v2safe-tail,2,prefix,35,,0,skipped,skipped,swap_in,,,70375,,,,,,0,0,0,0,0,EU-PILOT
+shadowsocks.aes-128-gcm.tcp,eu,1,v2safe-tail,2,all,955,,0,failed,failed,validation,16,7,77092,12,254484463,246340609,254484463,254484463,0,0,0,0,0,EU-PILOT
