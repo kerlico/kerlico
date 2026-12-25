@@ -107,3 +107,10 @@ mieru.v3-udp.udp,jp,6,v2safe,2,all,955,,0,skipped,skipped,ready_unstable,,,82720
 wireguard.ikpsk2.tcp,eu,3,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,1,2,83859,12,770114600,255688100,770114600,770114600,2,0,1,1,0,EU-C,,,
 shadowsocks.aes-128-gcm.tcp,eu,4,win-eu-drain-v1,2,prefix,35,,0,failed,failed,guard,1,2,63020,,,,,,0,0,0,0,0,EU-C,,,
 shadowsocks.aes-128-gcm.tcp,eu,5,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,74514,12,722039700,238767200,722039700,722039700,0,,2,0,0,EU-C,,,
+shadowsocks.aes-128-gcm.tcp,eu,6,win-eu-drain-v1,2,all,955,,0,skipped,skipped,guard,1,,39237,,,,,,0,0,0,0,0,EU-C,1,skipped,0
+shadowsocks.aes-128-gcm.tcp,eu,7,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,87433,12,732956400,241331800,732956400,732956400,0,,8,0,0,EU-C,0,complete,1
+shadowsocks.aes-256-gcm.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,82187,12,729534300,240993900,729534300,729534300,0,,2,0,0,EU-C,,,
+shadowsocks.chacha20-ietf-poly1305.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,82858,12,721669800,239726300,721669800,721669800,0,,2,0,0,EU-C,,,
+shadowsocks.aes-256-gcm.tcp,eu,2,win-eu-drain-v1,2,all,955,,0,skipped,skipped,setup,1,1,55801,,,,,,0,0,0,0,0,EU-C,1,skipped,0
+shadowsocks.aes-256-gcm.tcp,eu,3,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,85379,12,711460400,234937800,711460400,711460400,0,,8,0,0,EU-C,0,complete,1
+shadowsocks.chacha20-ietf-poly1305.tcp,eu,2,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,83939,12,723296600,237374100,723296600,723296600,0,,8,0,0,EU-C,1,complete,1

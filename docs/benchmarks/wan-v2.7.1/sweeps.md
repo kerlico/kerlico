@@ -378,3 +378,34 @@ The fixed server received uploads and sent downloads. The table covers 46 comple
 | openvpn.chacha20-poly1305-prf.udp | 1 | down | 525 | 519.216000 | 518.083200 | 56,400 | 518.534400 | 99.8687 |
 | openvpn.chacha20-poly1305-prf.udp | 1 | up | 955 | 597.302400 | 588.374400 | 1,116,000 | 597.302400 | 100.0000 |
 | openvpn.chacha20-poly1305-prf.udp | 1 | down | 955 | 893.107200 | 857.539200 | 1,647,600 | 870.720000 | 97.4933 |
+
+## Europe client
+
+The fixed server received uploads and sent downloads. The table covers 3 complete sweeps.
+
+| Case | Attempt | Direction | Target | Submitted | On time | Late bytes | Final | Delivery % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shadowsocks.aes-128-gcm.tcp | 7 | up | 35 | 19.922944 | 18.350080 | 196,608 | 19.922944 | 100.0000 |
+| shadowsocks.aes-128-gcm.tcp | 7 | down | 35 | 35.000000 | 35.000000 | 0 | 35.000000 | 100.0000 |
+| shadowsocks.aes-128-gcm.tcp | 7 | up | 105 | 99.090432 | 99.090432 | 0 | 99.090432 | 100.0000 |
+| shadowsocks.aes-128-gcm.tcp | 7 | down | 105 | 105.000000 | 105.000000 | 0 | 105.000000 | 100.0000 |
+| shadowsocks.aes-128-gcm.tcp | 7 | up | 525 | 464.781312 | 464.781312 | 0 | 464.781312 | 100.0000 |
+| shadowsocks.aes-128-gcm.tcp | 7 | down | 525 | 459.276288 | 448.790528 | 1,310,720 | 459.276288 | 100.0000 |
+| shadowsocks.aes-128-gcm.tcp | 7 | up | 955 | 918.290432 | 856.686592 | 7,700,480 | 918.290432 | 100.0000 |
+| shadowsocks.aes-128-gcm.tcp | 7 | down | 955 | 607.387648 | 575.143936 | 4,030,464 | 607.387648 | 100.0000 |
+| shadowsocks.aes-256-gcm.tcp | 3 | up | 35 | 21.495808 | 20.971520 | 65,536 | 21.495808 | 100.0000 |
+| shadowsocks.aes-256-gcm.tcp | 3 | down | 35 | 35.000000 | 35.000000 | 0 | 35.000000 | 100.0000 |
+| shadowsocks.aes-256-gcm.tcp | 3 | up | 105 | 99.352576 | 99.352576 | 0 | 99.352576 | 100.0000 |
+| shadowsocks.aes-256-gcm.tcp | 3 | down | 105 | 105.000000 | 105.000000 | 0 | 105.000000 | 100.0000 |
+| shadowsocks.aes-256-gcm.tcp | 3 | up | 525 | 471.597056 | 471.597056 | 0 | 471.597056 | 100.0000 |
+| shadowsocks.aes-256-gcm.tcp | 3 | down | 525 | 483.917824 | 483.917824 | 0 | 483.917824 | 100.0000 |
+| shadowsocks.aes-256-gcm.tcp | 3 | up | 955 | 929.562624 | 859.832320 | 8,716,288 | 929.562624 | 100.0000 |
+| shadowsocks.aes-256-gcm.tcp | 3 | down | 955 | 640.942080 | 597.950464 | 5,373,952 | 640.942080 | 100.0000 |
+| shadowsocks.chacha20-ietf-poly1305.tcp | 2 | up | 35 | 20.971520 | 19.922944 | 131,072 | 20.971520 | 100.0000 |
+| shadowsocks.chacha20-ietf-poly1305.tcp | 2 | down | 35 | 35.000000 | 35.000000 | 0 | 35.000000 | 100.0000 |
+| shadowsocks.chacha20-ietf-poly1305.tcp | 2 | up | 105 | 99.352576 | 99.352576 | 0 | 99.352576 | 100.0000 |
+| shadowsocks.chacha20-ietf-poly1305.tcp | 2 | down | 105 | 105.000000 | 105.000000 | 0 | 105.000000 | 100.0000 |
+| shadowsocks.chacha20-ietf-poly1305.tcp | 2 | up | 525 | 470.548480 | 470.548480 | 0 | 470.548480 | 100.0000 |
+| shadowsocks.chacha20-ietf-poly1305.tcp | 2 | down | 525 | 478.412800 | 478.412800 | 0 | 478.412800 | 100.0000 |
+| shadowsocks.chacha20-ietf-poly1305.tcp | 2 | up | 955 | 948.436992 | 887.357440 | 7,634,944 | 948.436992 | 100.0000 |
+| shadowsocks.chacha20-ietf-poly1305.tcp | 2 | down | 955 | 615.776256 | 588.513280 | 3,407,872 | 615.776256 | 100.0000 |
