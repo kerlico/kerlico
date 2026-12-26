@@ -32,8 +32,8 @@ Collection is ongoing. The cutoffs below refer to the last included record in ea
 |---|---|---:|---|---:|---:|
 | JP-C | Kerlico | 105 | mieru.v3-udp.udp | 6 | all |
 | JP-C | Upstream | 26 | shadowsocks.aes-128-gcm.udp | 3 | 4 |
-| EU-C | Kerlico | 43 | shadowsocks.2022-blake3-chacha20-poly1305.tcp | 1 | 4 |
-| EU-C | Upstream | 25 | shadowsocks.2022-blake3-aes-256-gcm.tcp | 2 | 4 |
+| EU-C | Kerlico | 46 | mieru.v3-udp.tcp | 1 | 0 |
+| EU-C | Upstream | 27 | wireguard.ikpsk2-psk.tcp | 2 | 1 |
 | EU-PILOT | Kerlico | 7 | shadowsocks.aes-128-gcm.tcp | 1 | all |
 
 The [prior European series](eu-pilot.md) is excluded from the primary measurements. A requested level or full schedule does not imply completion.
@@ -49,7 +49,7 @@ Each case fixes the module, outer transport, inner service and security or frami
 | Client | Attempted | Complete | Partial | No measurement | Skipped only | Unscheduled | Eight cells | Measured cells | Flagged |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | JP | 75 | 46 | 24 | 5 | 2 | 0 | 49 | 500 | 13 |
-| EU | 16 | 7 | 8 | 1 | 0 | 61 | 9 | 86 | 2 |
+| EU | 17 | 7 | 8 | 2 | 0 | 60 | 9 | 86 | 2 |
 
 The [case ledger](coverage.csv) gives each case one state per region. Attempted cases comprise complete, partial and no measurement. A complete case has a successful full sweep. A partial case has at least one measured pair but no successful full sweep. A case with no measurement started without any usable steady pair. Skipped and unscheduled cases never started. “Eight cells” counts cases with a measurement at every target and direction across any number of attempts, including flagged observations. The last two columns count individual target and direction pairs.
 
@@ -116,7 +116,7 @@ The client measured 12 sequential 64-byte round trips before each full sweep. Pr
 | Client | Sessions | Probes | Median p50 ms | Median maximum ms | Largest maximum ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | JP | 78 | 936 | 2.112 | 7.370 | 208.592 |
-| EU | 24 | 288 | 241.093 | 722.668 | 1,432.274 |
+| EU | 25 | 300 | 240.994 | 722.040 | 1,432.274 |
 
 ## Missing Japanese windows
 
@@ -153,12 +153,12 @@ The [upstream attempts](upstream-attempts.csv) have separate coverage. Observed 
 
 ## Attempts and gaps
 
-The [attempt ledger](attempts.csv) contains 133 records, including 40 additional records for previously listed case and region pairs. The number of successful sessions was 53 for full sweeps, 9 for limited sweeps and 0 for single-step retries. Checked outcomes were 41 `failed`, 62 `ok`, 30 `skipped`. Earlier valid steps remain eligible when a later step fails. The [selection table](matrix.csv) uses the lowest eligible attempt number. Every recorded retry, warm-up and partial step remains in the [raw sessions](sessions.jsonl).
+The [attempt ledger](attempts.csv) contains 134 records, including 40 additional records for previously listed case and region pairs. The number of successful sessions was 53 for full sweeps, 9 for limited sweeps and 0 for single-step retries. Checked outcomes were 42 `failed`, 62 `ok`, 30 `skipped`. Earlier valid steps remain eligible when a later step fails. The [selection table](matrix.csv) uses the lowest eligible attempt number. Every recorded retry, warm-up and partial step remains in the [raw sessions](sessions.jsonl).
 
 | Client | Status | Controller reason | Records |
 | --- | ---: | ---: | ---: |
 | EU | failed | guard | 1 |
-| EU | failed | validation | 9 |
+| EU | failed | validation | 10 |
 | EU | ok | none | 15 |
 | EU | skipped | guard | 2 |
 | EU | skipped | setup | 1 |
@@ -181,7 +181,7 @@ The [attempt ledger](attempts.csv) contains 133 records, including 40 additional
 | JP | skipped | swap_out | 1 |
 | JP | skipped | validation | 5 |
 
-Missing cells by reason were 524 `not_attempted`, 6 `one_peer`, 96 `session_no_window`, 16 `skipped`, 4 `unsettled`. A blank CSV field indicates an unavailable or inapplicable value. A recorded zero remains zero. The [method](method.md) defines the clocks, resource counters, selection rules and calculations. The data exclude machine identifiers, addresses, absolute times and private system details.
+Missing cells by reason were 522 `not_attempted`, 6 `one_peer`, 97 `session_no_window`, 16 `skipped`, 5 `unsettled`. A blank CSV field indicates an unavailable or inapplicable value. A recorded zero remains zero. The [method](method.md) defines the clocks, resource counters, selection rules and calculations. The data exclude machine identifiers, addresses, absolute times and private system details.
 
 ## European field attempts
 
@@ -259,6 +259,11 @@ The [EU-C field records](european-field.jsonl) keep the two server implementatio
 | shadowsocks.2022-blake3-chacha20-poly1305.tcp | kerlico | 1 | 4 | failed | validation | 11 | 10 |
 | shadowsocks.2022-blake3-aes-256-gcm.tcp | upstream | 1 | 1 | ok | — | 5 | 4 |
 | shadowsocks.2022-blake3-aes-256-gcm.tcp | upstream | 2 | 4 | failed | guard | 11 | 9 |
+| wireguard.ikpsk2-psk.tcp | kerlico | 1 | 0 | ok | — | 1 | 0 |
+| wireguard.ikpsk2-psk.tcp | upstream | 1 | 0 | ok | — | 1 | 0 |
+| wireguard.ikpsk2-psk.tcp | kerlico | 2 | 1 | failed | validation | 4 | 3 |
+| wireguard.ikpsk2-psk.tcp | upstream | 2 | 1 | skipped | guard | 0 | 0 |
+| mieru.v3-udp.tcp | kerlico | 1 | 0 | skipped | guard | 0 | 0 |
 
 The [EU-C window ledger](european-windows.csv) retains warm-ups and partial records from each server. A matched schedule requires both sessions to finish at the same level with every step paired. Different congestion control remains an alternate comparison.
 

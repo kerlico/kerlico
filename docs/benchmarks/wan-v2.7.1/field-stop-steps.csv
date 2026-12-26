@@ -125,6 +125,18 @@ field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,
 field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,7,steady,down,525,paired,,0,0,65625000,65625000,0,2003,0,65544880,1,65625000,2003,0,65625000,55279616,55212136,10345384,1,1
 field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,8,steady,up,955,paired,,0,0,119375000,105218048,14156952,3211,0,105056880,1,105218048,3211,0,105218048,97222656,97103976,7995392,1,1
 field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,9,steady,down,955,one_peer,sender event missing,,16,,,,,,,,,3552,0,116391936,71073792,70987032,45318144,1,0
+field-europe,win-eu-fin-shadow-5f121f50,anytls.shadowtls-v3.tcp,kerlico,1,2,failed,0,warmup,up,35,tail_warning,,14,14,1093750,557056,536694,17,0,523648,1,557056,17,0,557056,65536,65456,491520,1,1
+field-europe,win-eu-fin-shadow-5f121f50,anytls.shadowtls-v3.tcp,kerlico,1,2,failed,1,warmup,down,35,paired,,0,0,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,65536,65456,1028214,1,1
+field-europe,win-eu-fin-shadow-5f121f50,anytls.shadowtls-v3.tcp,kerlico,1,2,failed,2,steady,up,35,paired,,0,0,4375000,2818048,1556952,86,0,2814608,1,2818048,86,0,2818048,2752512,2749152,65536,1,1
+field-europe,win-eu-fin-shadow-5f121f50,anytls.shadowtls-v3.tcp,kerlico,1,2,failed,3,steady,down,35,paired,,0,0,4375000,4375000,0,134,0,4369640,1,4375000,134,0,4375000,4375000,4369640,0,1,1
+field-europe,win-eu-drain-v1,wireguard.ikpsk2-psk.tcp,kerlico,1,2,failed,0,warmup,up,35,paired,,0,0,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,196608,196368,897142,1,1
+field-europe,win-eu-drain-v1,wireguard.ikpsk2-psk.tcp,kerlico,1,2,failed,1,warmup,down,35,paired,,0,0,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,327680,327280,766070,1,1
+field-europe,win-eu-drain-v1,wireguard.ikpsk2-psk.tcp,kerlico,1,2,failed,2,steady,up,35,unsettled,,4,8,4375000,,,40,,1309120,0,,31,,1015808,753664,752744,262144,0,0
+field-europe,win-eu-drain-v1,wireguard.ikpsk2-psk.tcp,kerlico,1,2,failed,3,steady,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-drain-v1,wireguard.ikpsk2-psk.tcp,upstream,1,2,skipped,0,warmup,up,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-drain-v1,wireguard.ikpsk2-psk.tcp,upstream,1,2,skipped,1,warmup,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-drain-v1,wireguard.ikpsk2-psk.tcp,upstream,1,2,skipped,2,steady,up,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-drain-v1,wireguard.ikpsk2-psk.tcp,upstream,1,2,skipped,3,steady,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
 field-openvpn-tcp,win-eu-ovpn-6c6a3b20e175,openvpn.aes-256-gcm-tls-ekm.tcp,kerlico,1,2,failed,0,warmup,up,35,tail_warning,,14,14,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,98304,98184,995446,1,1
 field-openvpn-tcp,win-eu-ovpn-6c6a3b20e175,openvpn.aes-256-gcm-tls-ekm.tcp,kerlico,1,2,failed,1,warmup,down,35,tail_warning,,14,14,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,98304,98184,995446,1,1
 field-openvpn-tcp,win-eu-ovpn-6c6a3b20e175,openvpn.aes-256-gcm-tls-ekm.tcp,kerlico,1,2,failed,2,steady,up,35,tail_warning,,14,14,4375000,3145728,1229272,96,0,3141888,1,3145728,96,0,3145728,1179648,1178208,1966080,1,1

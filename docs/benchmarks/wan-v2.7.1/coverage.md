@@ -1,20 +1,20 @@
 # European coverage by protocol
 
-Of the 77 planned cases, **40 have a recorded attempt**, **15 have a primary rate** and **7 have a complete four-rate session** on at least one server. The two-server totals are 3 under strict criteria, 0 with a common client and 1 with alternate settings. The [case ledger](coverage-cases.csv) lists the individual workloads, original scope, interruptions and level counts. Each workload counts once per column regardless of retries.
+Of the 77 planned cases, **47 have a recorded attempt**, **15 have a primary rate** and **7 have a complete four-rate session** on at least one server. The two-server totals are 3 under strict criteria, 0 with a common client and 1 with alternate settings. The [case ledger](coverage-cases.csv) lists the individual workloads, original scope, interruptions and level counts. Each workload counts once per column regardless of retries.
 
 ## Measured cases
 
 | Protocol | Plan | Attempted | Primary rate | Separate rate | Complete | Strict | Common | Alternate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | AnyTLS | 16 | 10 | 0 | 2 | 0 | 0 | 0 | 0 |
-| Hysteria 2 | 4 | 2 | 2 | 0 | 1 | 0 | 0 | 1 |
-| Mieru | 4 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Hysteria 2 | 4 | 3 | 2 | 0 | 1 | 0 | 0 | 1 |
+| Mieru | 4 | 2 | 0 | 1 | 0 | 0 | 0 | 0 |
 | OpenVPN | 12 | 12 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Shadowsocks | 16 | 8 | 7 | 0 | 5 | 3 | 0 | 0 |
+| Shadowsocks | 16 | 10 | 7 | 2 | 5 | 3 | 0 | 0 |
 | SOCKS | 4 | 2 | 2 | 0 | 1 | 0 | 0 | 0 |
-| VLESS | 17 | 4 | 3 | 0 | 0 | 0 | 0 | 0 |
-| WireGuard | 4 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| Total | 77 | 40 | 15 | 2 | 7 | 3 | 0 | 1 |
+| VLESS | 17 | 5 | 3 | 0 | 0 | 0 | 0 | 0 |
+| WireGuard | 4 | 3 | 1 | 0 | 0 | 0 | 0 | 0 |
+| Total | 77 | 47 | 15 | 5 | 7 | 3 | 0 | 1 |
 
 An attempt includes a skip before probes. A primary rate requires a selected steady window in the [primary ledger](paired.csv), which retains eligible flagged windows. A separate rate requires a successful [separate test](#separate-field-rate-coverage) with a confirmed steady window in each direction at the same target. These columns can overlap. Separate results add no primary positions. Complete requires a successful primary R4 with twelve probes, two warm-ups, eight confirmed windows and clean exits. A shutdown failure can leave eight observed rates without a complete session.
 
@@ -27,14 +27,14 @@ These five stages partition each protocol’s plan. No primary rate includes pro
 | Protocol | Untried | No primary rate | Partial | Unpaired | Paired |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | AnyTLS | 6 | 10 | 0 | 0 | 0 |
-| Hysteria 2 | 2 | 0 | 1 | 0 | 1 |
-| Mieru | 3 | 1 | 0 | 0 | 0 |
+| Hysteria 2 | 1 | 1 | 1 | 0 | 1 |
+| Mieru | 2 | 2 | 0 | 0 | 0 |
 | OpenVPN | 0 | 12 | 0 | 0 | 0 |
-| Shadowsocks | 8 | 1 | 2 | 2 | 3 |
+| Shadowsocks | 6 | 3 | 2 | 2 | 3 |
 | SOCKS | 2 | 0 | 1 | 1 | 0 |
-| VLESS | 13 | 1 | 3 | 0 | 0 |
-| WireGuard | 3 | 0 | 1 | 0 | 0 |
-| Total | 37 | 25 | 8 | 3 | 4 |
+| VLESS | 12 | 2 | 3 | 0 | 0 |
+| WireGuard | 1 | 2 | 1 | 0 | 0 |
+| Total | 30 | 32 | 8 | 3 | 4 |
 
 ## Levels requested and passed
 
@@ -42,15 +42,15 @@ Each cell gives cases passed / requested / untried on either server across all f
 
 | Protocol | Plan | R0 | R1 | R2 | R3 | R4 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| AnyTLS | 16 | 10 / 10 / 6 | 2 / 5 / 11 | 0 / 0 / 16 | 0 / 0 / 16 | 1 / 1 / 15 |
-| Hysteria 2 | 4 | 1 / 1 / 3 | 2 / 2 / 2 | 0 / 0 / 4 | 0 / 0 / 4 | 1 / 2 / 2 |
-| Mieru | 4 | 1 / 1 / 3 | 0 / 1 / 3 | 0 / 0 / 4 | 0 / 0 / 4 | 0 / 0 / 4 |
+| AnyTLS | 16 | 10 / 10 / 6 | 2 / 6 / 10 | 0 / 0 / 16 | 0 / 0 / 16 | 1 / 1 / 15 |
+| Hysteria 2 | 4 | 2 / 2 / 2 | 2 / 2 / 2 | 0 / 0 / 4 | 0 / 0 / 4 | 1 / 2 / 2 |
+| Mieru | 4 | 1 / 2 / 2 | 1 / 1 / 3 | 0 / 0 / 4 | 0 / 0 / 4 | 0 / 0 / 4 |
 | OpenVPN | 12 | 12 / 12 / 0 | 0 / 1 / 11 | 0 / 0 / 12 | 0 / 0 / 12 | 0 / 0 / 12 |
-| Shadowsocks | 16 | 3 / 3 / 13 | 6 / 7 / 9 | 0 / 0 / 16 | 0 / 0 / 16 | 5 / 7 / 9 |
+| Shadowsocks | 16 | 5 / 5 / 11 | 8 / 9 / 7 | 0 / 0 / 16 | 0 / 0 / 16 | 5 / 7 / 9 |
 | SOCKS | 4 | 1 / 1 / 3 | 1 / 2 / 2 | 0 / 0 / 4 | 0 / 0 / 4 | 1 / 1 / 3 |
-| VLESS | 17 | 1 / 2 / 15 | 0 / 3 / 14 | 0 / 0 / 17 | 0 / 0 / 17 | 0 / 0 / 17 |
-| WireGuard | 4 | 1 / 1 / 3 | 1 / 1 / 3 | 0 / 0 / 4 | 0 / 0 / 4 | 0 / 1 / 3 |
-| Total | 77 | 30 / 31 / 46 | 12 / 22 / 55 | 0 / 0 / 77 | 0 / 0 / 77 | 8 / 12 / 65 |
+| VLESS | 17 | 1 / 3 / 14 | 0 / 3 / 14 | 0 / 0 / 17 | 0 / 0 / 17 | 0 / 0 / 17 |
+| WireGuard | 4 | 2 / 3 / 1 | 1 / 2 / 2 | 0 / 0 / 4 | 0 / 0 / 4 | 0 / 1 / 3 |
+| Total | 77 | 34 / 38 / 39 | 15 / 26 / 51 | 0 / 0 / 77 | 0 / 0 / 77 | 8 / 12 / 65 |
 
 ## Primary positions and complete cases by server
 
@@ -105,15 +105,21 @@ Earlier drafts counted individual confirmed windows even when a session failed. 
 | AnyTLS | win-eu-fin-arms-03647b77 | K | 2 | 1 | 1 | 1 | 2 | 0 | 0 | 0 | 0 | — |
 | AnyTLS | win-eu-fin-arms-03647b77 | U | 0 | 0 | 0 | 0 | 0 | 1 | 1 | 0 | 2 | validation |
 | Mieru | win-eu-fin-arms-03647b77 | K | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | background CPU |
-| Mieru | win-eu-fin-arms-03647b77 | U | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | R0 only |
-| AnyTLS | win-eu-fin-shadow-5f121f50 | K | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 1 | 0 | paging |
+| Mieru | win-eu-fin-arms-03647b77 | U | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | — |
+| AnyTLS | win-eu-fin-shadow-5f121f50 | K | 1 | 0 | 0 | 0 | 1 | 1 | 1 | 1 | 2 | paging, validation |
 | AnyTLS | win-eu-fin-v1 | K | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 1 | 0 | stream end, validation |
 | Mieru | win-eu-fin-v1 | K | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | background CPU |
 | OpenVPN | win-eu-ovpn-6c6a3b20e175 | K | 0 | 0 | 0 | 0 | 0 | 1 | 1 | 1 | 0 | endpoint exit, memory pressure |
 | OpenVPN | win-eu-ovpn-6c6a3b20e175 | U | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | R0 only |
 | OpenVPN | win-eu-ovpn-7f89e5f4e9b6 | K | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | R0 only |
 | OpenVPN | win-eu-ovpn-7f89e5f4e9b6 | U | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | memory pressure |
+| Shadowsocks | win-eu-udp-classic-2f3a992b | K | 2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | — |
+| Shadowsocks | win-eu-udp-classic-2f3a992b | U | 2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | — |
+| Hysteria 2 | win-eu-udp-ten-7594f914 | K | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | R0 only |
+| Hysteria 2 | win-eu-udp-ten-7594f914 | U | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | network |
+| WireGuard | win-eu-udp-ten-7594f914 | K | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | stream end |
 | VLESS | win-eu-command-62f45c3f | K | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 | endpoint exit |
+| VLESS | win-eu-xudp-4873a367 | K | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 | memory pressure |
 
 ## Separate steady windows
 
@@ -123,6 +129,8 @@ Each row gives one confirmed direction. The on-time rate uses receiver bytes in 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | anytls.shadowtls-v1.tcp | win-eu-fin-shadow-5f121f50 | kerlico | 2 | R1 | ok | yes | 35 | down | 35.000000 | 0 | 0 |
 | anytls.shadowtls-v1.tcp | win-eu-fin-shadow-5f121f50 | kerlico | 2 | R1 | ok | yes | 35 | up | 18.087936 | 1753560 | 360448 |
+| anytls.shadowtls-v3.tcp | win-eu-fin-shadow-5f121f50 | kerlico | 2 | R1 | failed | no | 35 | down | 35.000000 | 0 | 0 |
+| anytls.shadowtls-v3.tcp | win-eu-fin-shadow-5f121f50 | kerlico | 2 | R1 | failed | no | 35 | up | 22.020096 | 1556952 | 65536 |
 | anytls.tls.tcp | win-eu-fin-arms-03647b77 | kerlico | 7 | R1 | ok | yes | 35 | down | 35.000000 | 0 | 0 |
 | anytls.tls.tcp | win-eu-fin-arms-03647b77 | kerlico | 7 | R1 | ok | yes | 35 | up | 19.136512 | 1655256 | 327680 |
 | anytls.tls.tcp | win-eu-fin-arms-03647b77 | kerlico | 8 | R4 | ok | yes | 35 | down | 35.000000 | 0 | 0 |
@@ -135,3 +143,13 @@ Each row gives one confirmed direction. The on-time rate uses receiver bytes in 
 | anytls.tls.tcp | win-eu-fin-arms-03647b77 | kerlico | 8 | R4 | ok | yes | 955 | up | 388.235264 | 64750744 | 6094848 |
 | anytls.tls.tcp | win-eu-fin-arms-03647b77 | upstream | 2 | R1 | failed | no | 35 | down | 35.000000 | 0 | 0 |
 | anytls.tls.tcp | win-eu-fin-arms-03647b77 | upstream | 2 | R1 | failed | no | 35 | up | 20.447232 | 1556952 | 262144 |
+| mieru.v3-tcp.tcp | win-eu-fin-arms-03647b77 | upstream | 2 | R1 | ok | yes | 35 | down | 35.000000 | 0 | 0 |
+| mieru.v3-tcp.tcp | win-eu-fin-arms-03647b77 | upstream | 2 | R1 | ok | yes | 35 | up | 23.330816 | 1294808 | 163840 |
+| shadowsocks.aes-256-gcm.udp | win-eu-udp-classic-2f3a992b | kerlico | 2 | R1 | ok | yes | 35 | down | 35.000000 | 0 | 0 |
+| shadowsocks.aes-256-gcm.udp | win-eu-udp-classic-2f3a992b | kerlico | 2 | R1 | ok | yes | 35 | up | 35.000000 | 0 | 0 |
+| shadowsocks.aes-256-gcm.udp | win-eu-udp-classic-2f3a992b | upstream | 2 | R1 | ok | yes | 35 | down | 35.000000 | 0 | 0 |
+| shadowsocks.aes-256-gcm.udp | win-eu-udp-classic-2f3a992b | upstream | 2 | R1 | ok | yes | 35 | up | 35.000000 | 0 | 0 |
+| shadowsocks.chacha20-ietf-poly1305.udp | win-eu-udp-classic-2f3a992b | kerlico | 2 | R1 | ok | yes | 35 | down | 35.000000 | 0 | 0 |
+| shadowsocks.chacha20-ietf-poly1305.udp | win-eu-udp-classic-2f3a992b | kerlico | 2 | R1 | ok | yes | 35 | up | 35.000000 | 0 | 0 |
+| shadowsocks.chacha20-ietf-poly1305.udp | win-eu-udp-classic-2f3a992b | upstream | 2 | R1 | ok | yes | 35 | down | 35.000000 | 0 | 0 |
+| shadowsocks.chacha20-ietf-poly1305.udp | win-eu-udp-classic-2f3a992b | upstream | 2 | R1 | ok | yes | 35 | up | 34.992000 | 1000 | 0 |

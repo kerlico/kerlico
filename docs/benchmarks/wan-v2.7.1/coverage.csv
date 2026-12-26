@@ -139,7 +139,7 @@ eu,hysteria2.quic-salamander.tcp,partial,2,2,,0,8,0,0,EU-C
 eu,hysteria2.quic-salamander.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,wireguard.ikpsk2.tcp,partial,1,1,,0,1,1,1,EU-C
 eu,wireguard.ikpsk2.udp,not_scheduled,0,0,,0,0,0,0,EU-C
-eu,wireguard.ikpsk2-psk.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
+eu,wireguard.ikpsk2-psk.tcp,no_measurement,1,1,,0,0,0,0,EU-C
 eu,wireguard.ikpsk2-psk.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,openvpn.aes-256-gcm-tls-ekm.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,openvpn.aes-256-gcm-tls-ekm.udp,not_scheduled,0,0,,0,0,0,0,EU-C

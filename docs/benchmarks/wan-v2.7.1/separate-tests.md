@@ -41,6 +41,8 @@ In the same bilateral series, Kerlico completed all eight AnyTLS steady windows 
 | anytls.shadowtls-v2.tcp | reference | kerlico | 2 | 1 | skipped | before probes | paging | — | — | — |
 | anytls.tls.tcp | bilateral | kerlico | 8 | 4 | ok | passed | none | — | 12/12 | 244614600 |
 | mieru.v3-tcp.tcp | bilateral | kerlico | 5 | 1 | failed | during probes | interrupted | — | 8/12 | — |
+| mieru.v3-tcp.tcp | bilateral | upstream | 2 | 1 | ok | passed | none | — | 12/12 | 238531900 |
+| anytls.shadowtls-v3.tcp | reference | kerlico | 2 | 1 | failed | validation | validation | — | 12/12 | 238288000 |
 | openvpn.aes-256-gcm-tls-ekm.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 238590000 |
 | openvpn.aes-256-gcm-tls-ekm.tcp | revised | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 238914200 |
 | openvpn.aes-256-gcm-prf.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 238898400 |
@@ -85,6 +87,8 @@ The start flag refers to the application test. Each endpoint has a separate comp
 | anytls.shadowtls-v2.tcp | reference | kerlico | 2 | no | no | no | — | no | no | no | no |
 | anytls.tls.tcp | bilateral | kerlico | 8 | yes | yes | yes | yes | yes | yes | yes | yes |
 | mieru.v3-tcp.tcp | bilateral | kerlico | 5 | yes | no | no | — | yes | no | no | no |
+| mieru.v3-tcp.tcp | bilateral | upstream | 2 | yes | yes | yes | yes | yes | yes | yes | yes |
+| anytls.shadowtls-v3.tcp | reference | kerlico | 2 | yes | yes | yes | yes | yes | yes | yes | yes |
 | openvpn.aes-256-gcm-tls-ekm.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |
 | openvpn.aes-256-gcm-tls-ekm.tcp | revised | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
 | openvpn.aes-256-gcm-prf.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |

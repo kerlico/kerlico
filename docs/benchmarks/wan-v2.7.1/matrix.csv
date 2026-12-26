@@ -1015,11 +1015,11 @@ wireguard.ikpsk2-psk.tcp,jp,down,35,1,1,0,,,unsettled,1,failed,unsettled,13.1072
 wireguard.ikpsk2-psk.tcp,jp,down,105,1,0,0,,,session_no_window,1,failed,unobserved,,,,,,0,0,0,,,,,,,,,,,,,,JP-C
 wireguard.ikpsk2-psk.tcp,jp,down,525,1,0,0,,,session_no_window,1,failed,unobserved,,,,,,0,0,0,,,,,,,,,,,,,,JP-C
 wireguard.ikpsk2-psk.tcp,jp,down,955,1,0,0,,,session_no_window,1,failed,unobserved,,,,,,0,0,0,,,,,,,,,,,,,,JP-C
-wireguard.ikpsk2-psk.tcp,eu,up,35,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
+wireguard.ikpsk2-psk.tcp,eu,up,35,1,1,0,,,unsettled,2,failed,unsettled,6.029312,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 wireguard.ikpsk2-psk.tcp,eu,up,105,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 wireguard.ikpsk2-psk.tcp,eu,up,525,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 wireguard.ikpsk2-psk.tcp,eu,up,955,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
-wireguard.ikpsk2-psk.tcp,eu,down,35,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
+wireguard.ikpsk2-psk.tcp,eu,down,35,1,0,0,,,session_no_window,2,failed,unobserved,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 wireguard.ikpsk2-psk.tcp,eu,down,105,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 wireguard.ikpsk2-psk.tcp,eu,down,525,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 wireguard.ikpsk2-psk.tcp,eu,down,955,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
