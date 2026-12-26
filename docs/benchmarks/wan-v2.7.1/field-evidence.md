@@ -1,13 +1,14 @@
 # European session evidence
 
-The files below contain **108 attempts**. Each row in a file describes one attempt. The first file includes the 62 [primary field records](european-field.jsonl) and 19 [separate client attempts](separate-field.jsonl). The [separate OpenVPN TCP series](separate-openvpn.jsonl) has its own numbering. These are additional readings for the same attempts. The two sets of readings overlap the corresponding original ledgers. Each additional UDP file describes a separate series.
+The files below contain **130 attempts**. Each row in a file describes one attempt. The first file includes the 68 [primary field records](european-field.jsonl) and 21 [separate client attempts](separate-field.jsonl). The [separate OpenVPN TCP series](separate-openvpn.jsonl) has its own numbering. These are additional readings for the same attempts. The two sets of readings overlap the corresponding original ledgers. Each additional UDP file describes a separate series.
 
 | File | Records | Passed | Skipped | Other stops | Final check failed | VM series |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [field-europe](field-europe.jsonl) | 81 | 47 | 13 | 21 | 2 | 7 |
+| [field-europe](field-europe.jsonl) | 89 | 51 | 13 | 25 | 2 | 15 |
 | [field-openvpn-tcp](field-openvpn-tcp.jsonl) | 14 | 12 | 1 | 1 | 0 | 0 |
-| [field-association-gated](field-association-gated.jsonl) | 12 | 9 | 1 | 2 | 0 | 12 |
+| [field-association-gated](field-association-gated.jsonl) | 13 | 9 | 1 | 3 | 0 | 13 |
 | [field-vless-udp](field-vless-udp.jsonl) | 1 | 0 | 0 | 1 | 0 | 1 |
+| [field-openvpn-udp](field-openvpn-udp.jsonl) | 13 | 12 | 1 | 0 | 0 | 13 |
 
 The file, driver, case, implementation, level and attempt identify a record. Compare results only within a matching client build, application, carrier, level and transport configuration. The arm names describe the test design. Counts in this table include failed attempts. Only the primary field ledger contributes European rates to the [two-route totals](overview.md).
 
@@ -21,27 +22,52 @@ In the gated AnyTLS UoT v2 connect test, Kerlico attempt 2 completed twelve prob
 
 The first ShadowTLS v3 UoT v1 reference attempt stopped before the application started. During the last 1,001 ms preparation interval, server memory pressure reached 1.313%. No probe, association summary or steady window was recorded. The final check passed. The separate end-of-run flag was false. The skip gives no evidence about protocol support.
 
+In the [gated association records](field-association-gated.jsonl), the sender in each of rows 7 and 12 received one valid acknowledgment for the entire upload warm-up. The receivers reported 480 of 911 data frames for AnyTLS and 441 of 910 for AnyTLS over ShadowTLS v3. Both attempts returned status 13 because more than 5% of submitted data frames were missing. Neither record contains the receiver timing needed to separate on-time and late bytes. The measurements cannot establish where or why frames went missing. Neither attempt reached a steady window.
+
+In row 13, the upstream AnyTLS UoT v2 connect attempt completed twelve probes. The sender submitted all 1,093,750 bytes in 912 frames. Its single upload warm-up acknowledgment covered 413 frames and 494,950 bytes. That total includes 412 full frames and the final 550-byte frame. The other 499 full frames were missing. Status 13 ended the test before steady traffic. There was no receiver time breakdown or association summary.
+
+A separate macOS loopback experiment paused the client after its first UDP read. With 0, 65 or 130 ms of added delay, all three paths acknowledged all 912 frames. With 260 ms of added delay, each reported 640 of 912 and status 13. The client had already missed 272 frames at the read boundary before UoT encoding. The three field attempts in rows 7, 12 and 13 lack these intermediate readings. The local experiment cannot establish a stall in the field, locate those losses or measure IP packet loss on the route.
+
+## Separate AnyTLS and Mieru TCP results
+
+In the [European records](field-europe.jsonl), AnyTLS TLS attempt 8 against Kerlico completed twelve probes, two warm-ups and eight steady windows at R4. Both endpoints returned status zero for every transfer and exited cleanly. All submitted bytes arrived. Each rate uses the receiver's on-time bytes in the scheduled second. Late bytes arrived after that second. Unsubmitted bytes never entered the connection. The bilateral client build has its own [rate coverage](coverage.md#separate-field-rate-coverage) and adds no primary positions.
+
+| Target Mbit/s | Direction | On time B | On time Mbit/s | Late B | Delivered B | Unsubmitted B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 35 | up | 2,097,152 | 16.777216 | 884,736 | 2,981,888 | 1,393,112 |
+| 35 | down | 4,375,000 | 35.000000 | 0 | 4,375,000 | 0 |
+| 105 | up | 10,551,296 | 84.410368 | 786,432 | 11,337,728 | 1,787,272 |
+| 105 | down | 13,125,000 | 105.000000 | 0 | 13,125,000 | 0 |
+| 525 | up | 39,649,280 | 317.194240 | 3,768,320 | 43,417,600 | 22,207,400 |
+| 525 | down | 54,460,416 | 435.683328 | 3,833,856 | 58,294,272 | 7,330,728 |
+| 955 | up | 48,529,408 | 388.235264 | 6,094,848 | 54,624,256 | 64,750,744 |
+| 955 | down | 70,189,056 | 561.512448 | 5,406,720 | 75,595,776 | 43,779,224 |
+| Steady | both | 242,976,608 | — | 20,774,912 | 263,751,520 | 141,248,480 |
+| With warm-ups | both | 243,107,680 | — | 22,261,878 | 265,369,558 | 141,817,942 |
+
+Mieru TCP attempt 5 against Kerlico stopped after eight of twelve R1 probes. The client reported a driver exit and probe status 2. The server reported a background CPU stop. Its last three estimates were 14.1%, 50.4% and 50.5% over 1,003, 1,009 and 1,010 ms respectively. The server and client returned 1 and 2. The final checks passed. Neither endpoint reported a transfer window. The readings cannot establish which event came first or why the driver exited.
+
 ## Client and server configurations
 
 | Protocol | Driver | Client release | Implementation | Server release | Arm | Carrier | Records | Passed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| AnyTLS | win-eu-gated-native-b16c9793 | v0.0.13 | upstream | v0.0.13 | dual | tcp_gate | 3 | 3 |
+| AnyTLS | win-eu-gated-native-b16c9793 | v0.0.13 | upstream | v0.0.13 | dual | tcp_gate | 4 | 3 |
 | AnyTLS | win-eu-gated-native-b16c9793 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 4 | 3 |
 | AnyTLS | win-eu-gated-shadow-2d24a32a | anytls-go v0.0.13 + sing-shadowtls v0.2.1 | kerlico | Kerlico v2.7.1 | reference | tcp_gate | 5 | 3 |
 | AnyTLS | win-eu-drain-v1 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 1 | 0 |
 | AnyTLS | win-eu-fin-arms-03647b77 | v0.0.13 | upstream | v0.0.13 | dual | tcp_gate | 2 | 1 |
-| AnyTLS | win-eu-fin-arms-03647b77 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 2 | 2 |
+| AnyTLS | win-eu-fin-arms-03647b77 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 3 | 3 |
 | AnyTLS | win-eu-fin-shadow-5f121f50 | anytls-go v0.0.13 + sing-shadowtls v0.2.1 | kerlico | Kerlico v2.7.1 | reference | tcp_gate | 5 | 4 |
 | AnyTLS | win-eu-fin-v1 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 4 | 1 |
 | Hysteria 2 | win-eu-drain-v1 | app/v2.14.1 | upstream | app/v2.14.1 | dual | v3 | 5 | 4 |
 | Hysteria 2 | win-eu-drain-v1 | app/v2.14.1 | kerlico | v2.7.1 | dual | v3 | 5 | 4 |
 | Mieru | win-eu-drain-v1 | v3.41.0 | kerlico | v2.7.1 | dual | tcp_gate | 1 | 0 |
-| Mieru | win-eu-fin-arms-03647b77 | v3.41.0 | kerlico | v2.7.1 | dual | tcp_gate | 1 | 1 |
+| Mieru | win-eu-fin-arms-03647b77 | v3.41.0 | kerlico | v2.7.1 | dual | tcp_gate | 2 | 1 |
 | Mieru | win-eu-fin-arms-03647b77 | v3.41.0 | upstream | v3.41.0 | dual | tcp_gate | 1 | 1 |
 | Mieru | win-eu-fin-v1 | v3.41.0 | kerlico | v2.7.1 | dual | tcp_gate | 2 | 1 |
 | OpenVPN | win-eu-drain-v1 | OpenVPN key-method-2 fixture, Go 1.26.12, ae5e1acf1a44 | kerlico | Kerlico v2.7.1 | common | tcp_gate | 2 | 0 |
-| Shadowsocks | win-eu-drain-v1 | v1.25.0 | upstream | v1.25.0 | dual | tcp_gate | 10 | 8 |
-| Shadowsocks | win-eu-drain-v1 | v1.25.0 | kerlico | v2.7.1 | dual | tcp_gate | 15 | 9 |
+| Shadowsocks | win-eu-drain-v1 | v1.25.0 | upstream | v1.25.0 | dual | tcp_gate | 12 | 9 |
+| Shadowsocks | win-eu-drain-v1 | v1.25.0 | kerlico | v2.7.1 | dual | tcp_gate | 19 | 11 |
 | Shadowsocks | win-eu-drain-v1 | v1.25.0 | kerlico | v2.7.1 | dual | v3 | 3 | 0 |
 | Shadowsocks | win-eu-udp-loop-b910ea841634 | v1.25.0 | upstream | v1.25.0 | dual | v3 | 2 | 2 |
 | Shadowsocks | win-eu-udp-loop-b910ea841634 | v1.25.0 | kerlico | v2.7.1 | dual | v3 | 3 | 2 |
@@ -52,6 +78,8 @@ The first ShadowTLS v3 UoT v1 reference attempt stopped before the application s
 | WireGuard | win-eu-drain-v1 | 0.0.20250522 | kerlico | v2.7.1 | dual | v3 | 3 | 1 |
 | OpenVPN | win-eu-ovpn-6c6a3b20e175 | OpenVPN key-method-2 fixture, Go 1.26.12, 6c6a3b20e175 | kerlico | Kerlico v2.7.1 | common | tcp_gate | 8 | 6 |
 | OpenVPN | win-eu-ovpn-6c6a3b20e175 | OpenVPN key-method-2 fixture, Go 1.26.12, 6c6a3b20e175 | upstream | OpenVPN Community v2.7.10 | common | tcp_gate | 6 | 6 |
+| OpenVPN | win-eu-ovpn-7f89e5f4e9b6 | OpenVPN key-method-2 fixture, Go 1.26.12, 7f89e5f4e9b6 | kerlico | Kerlico v2.7.1 | common | tcp_gate | 6 | 6 |
+| OpenVPN | win-eu-ovpn-7f89e5f4e9b6 | OpenVPN key-method-2 fixture, Go 1.26.12, 7f89e5f4e9b6 | upstream | OpenVPN Community v2.7.10 | common | tcp_gate | 7 | 6 |
 | VLESS | win-eu-command-62f45c3f | Xray-core v26.12.22 source-linked CommandUdp | kerlico | Kerlico v2.7.1 | common | tcp_gate | 1 | 0 |
 
 ## Endpoint and resource readings
@@ -90,6 +118,20 @@ Each driver build has its own series. Association reports give mode, upload and 
 | win-eu-gated-shadow-2d24a32a | anytls.shadowtls-v3-uot-v1.udp | kerlico | 1 | 0 | skipped | server setup | — | 0 |
 | win-eu-gated-shadow-2d24a32a | anytls.shadowtls-v3-uot-v1.udp | kerlico | 2 | 0 | ok | — | 4 | 0 |
 | win-eu-gated-shadow-2d24a32a | anytls.shadowtls-v3-uot-v2-connect.udp | kerlico | 2 | 1 | failed | client result | 12 | 0 |
+| win-eu-gated-native-b16c9793 | anytls.tls-uot-v2-connect.udp | upstream | 2 | 1 | failed | client result | 12 | 0 |
 | win-eu-command-62f45c3f | vless.vision-direct-udp.udp | kerlico | 1 | 0 | failed | client shutdown | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-256-gcm-tls-ekm.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-256-gcm-tls-ekm.udp | upstream | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-256-gcm-prf.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-256-gcm-prf.udp | upstream | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-128-gcm-tls-ekm.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-128-gcm-tls-ekm.udp | upstream | 1 | 0 | skipped | server setup | — | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-128-gcm-tls-ekm.udp | upstream | 2 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-128-gcm-prf.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.aes-128-gcm-prf.udp | upstream | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.chacha20-poly1305-tls-ekm.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.chacha20-poly1305-tls-ekm.udp | upstream | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.chacha20-poly1305-prf.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-ovpn-7f89e5f4e9b6 | openvpn.chacha20-poly1305-prf.udp | upstream | 1 | 0 | ok | — | 4 | 0 |
 
 The first Kerlico Vision Direct CommandUdp attempt completed four probes. The first took 1024.4969 ms and the median was 241.5274 ms. The client stream ended during shutdown. The server and client returned 1 and 2 respectively. The attempt failed without a wire report or a rate.

@@ -128,3 +128,7 @@ hysteria2.quic-salamander.tcp,eu,2,win-eu-drain-v1,2,all,955,,0,failed,failed,va
 vless.vision.tcp,eu,2,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,0,0,77267,12,1017891900,240747200,1017891900,1017891900,0,0,2,0,0,EU-C,,,
 vless.vision-inner-tls.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,0,0,78351,12,240719100,240908700,241446100,241446100,0,0,2,0,0,EU-C,,,
 vless.xhttp-stream-one.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,1,0,74663,12,1037360200,243599800,1037360200,1037360200,0,,2,0,0,EU-C,,,
+shadowsocks.2022-blake3-aes-128-gcm.tcp,eu,4,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,86414,12,728052600,240700900,728052600,728052600,0,,8,0,0,EU-C,1,complete,1
+shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,1,2,79497,12,816299200,269892000,816299200,816299200,2,0,0,0,1,EU-C,,,
+shadowsocks.2022-blake3-aes-256-gcm.tcp,eu,1,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,91520,12,719433100,236605300,719433100,719433100,0,,8,0,0,EU-C,1,complete,1
+shadowsocks.2022-blake3-chacha20-poly1305.tcp,eu,1,win-eu-drain-v1,2,all,955,,0,failed,failed,validation,0,0,84037,12,716086000,237866000,716086000,716086000,0,0,8,0,0,EU-C,1,interrupted,0

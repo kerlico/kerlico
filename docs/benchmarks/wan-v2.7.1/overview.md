@@ -1,6 +1,6 @@
 # Coverage on both routes
 
-Both routes end in Japan. JP-C starts in Japan and EU-C starts in Europe. Kerlico supplied **564 of 1,232 planned windows**. Upstream servers supplied **64 of 880 eligible windows**, including tests with a common client or different congestion control. The [route ledger](route-cases.csv) lists every case on each route. The [European report](coverage.md) also counts separate client tests. The [session evidence](field-evidence.md) gives the original outcomes and relative measurements.
+Both routes end in Japan. JP-C starts in Japan and EU-C starts in Europe. Kerlico supplied **586 of 1,232 planned windows**. Upstream servers supplied **71 of 880 eligible windows**, including tests with a common client or different congestion control. The [route ledger](route-cases.csv) lists every case on each route. The [European report](coverage.md) also counts separate client tests. The [session evidence](field-evidence.md) gives the original outcomes and relative measurements.
 
 [Upstream scope](#upstream-scope) · [Comparisons](#comparisons) · [Progress by case](#progress-by-case) · [Protocols](#protocols) · [Transports](#transports)
 
@@ -10,10 +10,10 @@ Both routes end in Japan. JP-C starts in Japan and EU-C starts in Europe. Kerlic
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | JP-C | Kerlico | 105 | 47 | 0 | 500 | 487 | 365 | 616 | 116 |
 | JP-C | Upstream | 26 | 7 | 2 | 24 | 24 | 20 | 488 | 464 |
-| EU-C | Kerlico | 39 | 20 | 7 | 64 | 62 | 46 | 616 | 552 |
-| EU-C | Upstream | 23 | 16 | 5 | 40 | 40 | 38 | 392 | 352 |
-| Total | Kerlico | 144 | 67 | 7 | 564 | 549 | 411 | 1232 | 668 |
-| Total | Upstream | 49 | 23 | 7 | 64 | 64 | 58 | 880 | 816 |
+| EU-C | Kerlico | 43 | 22 | 7 | 86 | 84 | 60 | 616 | 530 |
+| EU-C | Upstream | 25 | 17 | 5 | 47 | 47 | 40 | 392 | 345 |
+| Total | Kerlico | 148 | 69 | 7 | 586 | 571 | 425 | 1232 | 646 |
+| Total | Upstream | 51 | 24 | 7 | 71 | 71 | 60 | 880 | 809 |
 
 Each attempt counts once, including retries and skips. The [Kerlico coverage file](coverage.csv) counts skips under records and omits them from its attempts column. The [transfer ledger](attempts.csv) omits EU-C probe-only attempts. Its success count therefore excludes the Kerlico R0 passes shown here. Passed counts sessions recorded as successful. R0 checks connectivity and supplies no rate. A selected window is the first eligible steady measurement for one case, target and direction. Unflagged counts selected windows with paired receipts and zero step status. A later failure can leave an unflagged measurement in a failed session. The next column counts selected windows whose entire session passed. The [primary ledger](paired.csv) preserves both statuses. These counts exclude pilots, local tests and separate clients.
 
@@ -28,7 +28,7 @@ Each route has 77 Kerlico cases with eight windows per case. The [Japanese fixtu
 | JP-C | Different congestion control | 4 | 32 | 5 | 1 | 4 | 28 |
 | JP-C | No matching composition | 12 | 0 | 0 | 0 | — | — |
 | JP-C | No unique official implementation | 4 | 0 | 0 | 0 | — | — |
-| EU-C | Dual, matching settings | 45 | 360 | 18 | 12 | 30 | 330 |
+| EU-C | Dual, matching settings | 45 | 360 | 20 | 13 | 37 | 323 |
 | EU-C | Different congestion control | 4 | 32 | 5 | 4 | 10 | 22 |
 | EU-C | No matching composition | 12 | 0 | 0 | 0 | — | — |
 | EU-C | No unique official implementation | 2 | 0 | 0 | 0 | — | — |
@@ -39,7 +39,7 @@ Across both routes, the comparison classes have different denominators. The 352 
 
 | Comparison class | Eligible | Upstream rates | Missing | Same schedule | R4 strict | R4 common | R4 alternate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dual, matching settings | 688 | 50 | 638 | 40 | 40 | 0 | 0 |
+| Dual, matching settings | 688 | 57 | 631 | 40 | 40 | 0 | 0 |
 | Common client | 128 | 0 | 128 | 0 | 0 | 0 | 0 |
 | Different congestion control | 64 | 14 | 50 | 0 | 0 | 0 | 8 |
 
@@ -50,8 +50,8 @@ Dual cases use upstream implementations at both endpoints in the upstream arm, i
 | Route | Both rates | Same schedule | Alternate | Inconclusive | R4 strict | R4 common | R4 alternate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | JP-C | 24 | 14 | 4 | 6 | 16 | 0 | 0 |
-| EU-C | 39 | 26 | 10 | 3 | 24 | 0 | 8 |
-| Total | 63 | 40 | 14 | 9 | 40 | 0 | 8 |
+| EU-C | 46 | 26 | 10 | 10 | 24 | 0 | 8 |
+| Total | 70 | 40 | 14 | 16 | 40 | 0 | 8 |
 
 Same schedule, alternate and inconclusive partition positions with both primary rates. Same schedule requires the same requested level and successful completion on both sides. The Japanese primary comparison also requires the full schedule. The [whole-session comparison](full-comparisons.md) independently selects each side’s first complete R4. For Japanese Shadowsocks AES-128-GCM TCP, the primary 35 Mbit/s measurements use different session lengths. A later complete pair supplies both 35 Mbit/s directions in the R4 view. Conversely, the two European Shadowsocks AES-128-GCM UDP positions match at level one without a complete R4 pair. Neither count is a subset of the other. Each R4 pair supplies eight windows.
 
@@ -61,10 +61,10 @@ Same schedule, alternate and inconclusive partition positions with both primary 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | JP-C | Kerlico | 0 | 0 | 2 | 0 | 0 | 5 | 24 | 46 |
 | JP-C | Upstream | 16 | 48 | 7 | 0 | 0 | 0 | 4 | 2 |
-| EU-C | Kerlico | 0 | 62 | 0 | 2 | 0 | 0 | 8 | 5 |
-| EU-C | Upstream | 28 | 40 | 1 | 0 | 0 | 0 | 4 | 4 |
-| Total | Kerlico | 0 | 62 | 2 | 2 | 0 | 5 | 32 | 51 |
-| Total | Upstream | 44 | 88 | 8 | 0 | 0 | 0 | 8 | 6 |
+| EU-C | Kerlico | 0 | 59 | 0 | 2 | 0 | 1 | 8 | 7 |
+| EU-C | Upstream | 28 | 39 | 1 | 0 | 0 | 0 | 5 | 4 |
+| Total | Kerlico | 0 | 59 | 2 | 2 | 0 | 6 | 32 | 53 |
+| Total | Upstream | 44 | 87 | 8 | 0 | 0 | 0 | 9 | 6 |
 
 Each route and server row partitions 77 cases by the furthest observed stage. Outside covers cases without a primary upstream arm. Before probes means attempts exist without a recorded probe event. Probe stopped includes probe evidence without a passed R0 or a transfer event. Probe only includes a successful R0 without a transfer. Transfer means warm-up or steady events without a selected rate. Measured includes any selected window without a complete R4. Complete requires a confirmed R4 on that server. A preparation stop or interrupted probe cannot establish protocol support or capacity.
 
@@ -84,7 +84,7 @@ Each route and server row partitions 77 cases by the furthest observed stage. Ou
 | EU-C | Hysteria 2 | 4 | 16 / 32 | 10 / 32 | 10 | 0 | 0 | 8 |
 | EU-C | Mieru | 4 | 0 / 32 | 0 / 32 | 0 | 0 | 0 | 0 |
 | EU-C | OpenVPN | 12 | 0 / 96 | — | 0 | 0 | 0 | 0 |
-| EU-C | Shadowsocks | 16 | 31 / 128 | 28 / 128 | 28 | 26 | 24 | 0 |
+| EU-C | Shadowsocks | 16 | 53 / 128 | 35 / 128 | 35 | 26 | 24 | 0 |
 | EU-C | SOCKS | 4 | 10 / 32 | — | 0 | 0 | 0 | 0 |
 | EU-C | VLESS | 17 | 6 / 136 | 0 / 136 | 0 | 0 | 0 | 0 |
 | EU-C | WireGuard | 4 | 1 / 32 | 2 / 32 | 1 | 0 | 0 | 0 |
@@ -97,7 +97,7 @@ Each route and server row partitions 77 cases by the furthest observed stage. Ou
 | JP-C | TCP | UDP | 5 | 22 | 40 | 6 | 40 |
 | JP-C | UDP | TCP | 28 | 181 | 224 | 0 | 152 |
 | JP-C | UDP | UDP | 15 | 83 | 120 | 2 | 104 |
-| EU-C | TCP | TCP | 29 | 42 | 232 | 26 | 144 |
+| EU-C | TCP | TCP | 29 | 64 | 232 | 33 | 144 |
 | EU-C | TCP | UDP | 5 | 17 | 40 | 12 | 40 |
 | EU-C | UDP | TCP | 28 | 0 | 224 | 0 | 104 |
 | EU-C | UDP | UDP | 15 | 5 | 120 | 2 | 104 |

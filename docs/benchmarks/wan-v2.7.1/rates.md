@@ -176,15 +176,15 @@ The client sent data to the fixed server in Japan. Each column names the target 
 
 | Case | 35 | 105 | 525 | 955 |
 | --- | ---: | ---: | ---: | ---: |
-| shadowsocks.2022-blake3-aes-128-gcm.tcp | 18.088 | — | — | — |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 18.088 | 85.983 | 358.613 | 698.876 |
 | shadowsocks.2022-blake3-aes-128-gcm-eih.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm.udp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm-eih.udp | — | — | — | — |
-| shadowsocks.2022-blake3-aes-256-gcm.tcp | — | — | — | — |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 15.729 | 78.905 | 373.293 | 872.940 |
 | shadowsocks.2022-blake3-aes-256-gcm-eih.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-256-gcm.udp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-256-gcm-eih.udp | — | — | — | — |
-| shadowsocks.2022-blake3-chacha20-poly1305.tcp | — | — | — | — |
+| shadowsocks.2022-blake3-chacha20-poly1305.tcp | 19.137 | 89.129 | 378.536 | 876.085 |
 | shadowsocks.2022-blake3-chacha20-poly1305.udp | — | — | — | — |
 | shadowsocks.aes-128-gcm.tcp | 18.874 | 99.090 | 464.781 | 856.687 |
 | shadowsocks.aes-128-gcm.udp | 35.000 | 104.995 | 218.534† | — |
@@ -260,15 +260,15 @@ The fixed server in Japan sent data to the client. Each column names the target 
 
 | Case | 35 | 105 | 525 | 955 |
 | --- | ---: | ---: | ---: | ---: |
-| shadowsocks.2022-blake3-aes-128-gcm.tcp | 35.000 | — | — | — |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 35.000 | 104.858 | 442.237 | 570.950 |
 | shadowsocks.2022-blake3-aes-128-gcm-eih.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm.udp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-128-gcm-eih.udp | — | — | — | — |
-| shadowsocks.2022-blake3-aes-256-gcm.tcp | — | — | — | — |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 35.000 | 105.000 | 483.131 | 589.038 |
 | shadowsocks.2022-blake3-aes-256-gcm-eih.tcp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-256-gcm.udp | — | — | — | — |
 | shadowsocks.2022-blake3-aes-256-gcm-eih.udp | — | — | — | — |
-| shadowsocks.2022-blake3-chacha20-poly1305.tcp | — | — | — | — |
+| shadowsocks.2022-blake3-chacha20-poly1305.tcp | 35.000 | 105.000 | 458.752 | 587.727 |
 | shadowsocks.2022-blake3-chacha20-poly1305.udp | — | — | — | — |
 | shadowsocks.aes-128-gcm.tcp | 35.000 | 105.000 | 448.791 | 575.144 |
 | shadowsocks.aes-128-gcm.udp | 35.000 | 89.098 | — | — |

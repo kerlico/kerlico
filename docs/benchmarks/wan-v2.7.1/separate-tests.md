@@ -14,7 +14,9 @@ ShadowTLS reference tests use AnyTLS 0.0.13 and sing-shadowtls 0.2.1 against the
 
 The first thirteen records in [separate-openvpn.jsonl](separate-openvpn.jsonl) contain twelve successful four-probe checks and one skip before testing. All six combinations completed the probes against both servers. The first 35 Mbit/s attempt used AES-256-GCM with the TLS exporter against Kerlico. Both warm-ups and the upload had matching receipts with timing warnings. The download lacked a final receipt and the receiver recorded a partial frame of 32,704 bytes. Neither endpoint supplied final transport counts. This failed session provides no clean comparison or throughput limit.
 
-In the bilateral AnyTLS series, upstream attempt 2 failed after a timing warning on the upload warm-up. No other step triggered a warning. Both endpoints confirmed both steady windows. The four steady rates across the two servers remain separate from the primary comparison.
+In the bilateral AnyTLS series, upstream attempt 2 failed after a timing warning on the upload warm-up. No other step triggered a warning. Both endpoints confirmed both steady windows. The two steady windows from this failed attempt remain visible in the [rate ledger](coverage.md#separate-steady-windows). They do not qualify for rate coverage.
+
+In the same bilateral series, Kerlico completed all eight AnyTLS steady windows in attempt 8 at R4. Mieru attempt 5 against Kerlico stopped during probes. The [endpoint evidence](field-evidence.md#separate-anytls-and-mieru-tcp-results) gives the directional byte totals, on-time rates and stop readings. Neither session changes the primary comparison.
 
 | Case | Client | Server | Attempt | Level | Outcome | Original stage | Reason | Replay | Client probes | Median ns |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -37,6 +39,8 @@ In the bilateral AnyTLS series, upstream attempt 2 failed after a timing warning
 | anytls.shadowtls-v3.tcp | reference | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 245831400 |
 | anytls.shadowtls-v1.tcp | reference | kerlico | 2 | 1 | ok | passed | none | — | 12/12 | 244479200 |
 | anytls.shadowtls-v2.tcp | reference | kerlico | 2 | 1 | skipped | before probes | paging | — | — | — |
+| anytls.tls.tcp | bilateral | kerlico | 8 | 4 | ok | passed | none | — | 12/12 | 244614600 |
+| mieru.v3-tcp.tcp | bilateral | kerlico | 5 | 1 | failed | during probes | interrupted | — | 8/12 | — |
 | openvpn.aes-256-gcm-tls-ekm.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 238590000 |
 | openvpn.aes-256-gcm-tls-ekm.tcp | revised | upstream | 1 | 0 | ok | passed | none | — | 4/4 | 238914200 |
 | openvpn.aes-256-gcm-prf.tcp | revised | kerlico | 1 | 0 | ok | passed | none | — | 4/4 | 238898400 |
@@ -79,6 +83,8 @@ The start flag refers to the application test. Each endpoint has a separate comp
 | anytls.shadowtls-v3.tcp | reference | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |
 | anytls.shadowtls-v1.tcp | reference | kerlico | 2 | yes | yes | yes | yes | yes | yes | yes | yes |
 | anytls.shadowtls-v2.tcp | reference | kerlico | 2 | no | no | no | — | no | no | no | no |
+| anytls.tls.tcp | bilateral | kerlico | 8 | yes | yes | yes | yes | yes | yes | yes | yes |
+| mieru.v3-tcp.tcp | bilateral | kerlico | 5 | yes | no | no | — | yes | no | no | no |
 | openvpn.aes-256-gcm-tls-ekm.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |
 | openvpn.aes-256-gcm-tls-ekm.tcp | revised | upstream | 1 | yes | yes | yes | yes | yes | no | yes | yes |
 | openvpn.aes-256-gcm-prf.tcp | revised | kerlico | 1 | yes | yes | yes | yes | yes | no | yes | yes |

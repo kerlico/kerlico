@@ -115,6 +115,8 @@ These initial outcomes remain visible even if a later session succeeded. Clean s
 | Region | Case | Implementation | First R4 | Outcome | Clean steps | First complete R4 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | eu | hysteria2.quic-salamander.tcp | kerlico | 2 | unconfirmed | 10 | — |
+| eu | shadowsocks.2022-blake3-aes-256-gcm.tcp | upstream | 2 | interrupted | 9 | — |
+| eu | shadowsocks.2022-blake3-chacha20-poly1305.tcp | kerlico | 1 | interrupted | 9 | — |
 | eu | shadowsocks.aes-128-gcm.tcp | kerlico | 6 | skipped | 0 | 7 |
 | eu | shadowsocks.aes-128-gcm.udp | kerlico | 6 | interrupted | 6 | — |
 | eu | shadowsocks.aes-256-gcm.tcp | kerlico | 2 | skipped | 0 | 3 |

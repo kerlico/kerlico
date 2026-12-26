@@ -89,38 +89,38 @@ eu,anytls,anytls.shadowtls-v3-uot-v2-connect.udp,udp,tcp,shadowtls-v3-uot-v2-con
 eu,anytls,anytls.shadowtls-v3-uot-v2-nonconnect.udp,udp,tcp,shadowtls-v3-uot-v2-nonconnect,unsupported,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0
 eu,anytls,anytls.shadowtls-v3.tcp,tcp,tcp,shadowtls-v3,unsupported,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0
 eu,anytls,anytls.tls-uot-v1.udp,udp,tcp,tls-uot-v1,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,1,1,untried,0,0,0,0,0,0,0,0,8,0,1,1,0,0,0,0,0,0,0
-eu,anytls,anytls.tls-uot-v2-connect.udp,udp,tcp,tls-uot-v2-connect,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,2,1,untried,0,0,0,0,0,0,0,0,8,0,1,1,0,0,0,0,0,0,0
+eu,anytls,anytls.tls-uot-v2-connect.udp,udp,tcp,tls-uot-v2-connect,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,2,1,untried,0,0,0,0,0,0,0,0,8,0,2,1,0,0,0,0,0,0,0
 eu,anytls,anytls.tls-uot-v2-nonconnect.udp,udp,tcp,tls-uot-v2-nonconnect,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,1,1,untried,0,0,0,0,0,0,0,0,8,0,1,1,0,0,0,0,0,0,0
-eu,anytls,anytls.tls.tcp,tcp,tcp,tls,dual,8,8,probe stopped,1,0,0,1,0,0,0,0,8,0,6,3,untried,0,0,0,0,0,0,0,0,8,0,2,1,0,0,0,0,0,0,0
+eu,anytls,anytls.tls.tcp,tcp,tcp,tls,dual,8,8,probe stopped,1,0,0,1,0,0,0,0,8,0,7,4,untried,0,0,0,0,0,0,0,0,8,0,2,1,0,0,0,0,0,0,0
 eu,hysteria2,hysteria2.quic-none.tcp,tcp,udp,quic-none,alternate,8,8,complete,3,3,0,0,1,8,8,8,0,1,0,0,complete,4,3,1,0,1,8,8,8,0,1,0,0,8,0,8,0,0,0,8
 eu,hysteria2,hysteria2.quic-none.udp,udp,udp,quic-none,alternate,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,hysteria2,hysteria2.quic-salamander.tcp,tcp,udp,quic-salamander,alternate,8,8,measured,2,1,0,1,0,8,8,2,0,0,0,0,measured,1,1,0,0,0,2,2,2,6,0,0,0,2,0,2,0,0,0,0
 eu,hysteria2,hysteria2.quic-salamander.udp,udp,udp,quic-salamander,alternate,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
-eu,mieru,mieru.v3-tcp.tcp,tcp,tcp,v3-tcp,dual,8,8,probe stopped,1,0,0,1,0,0,0,0,8,0,3,2,untried,0,0,0,0,0,0,0,0,8,0,1,1,0,0,0,0,0,0,0
+eu,mieru,mieru.v3-tcp.tcp,tcp,tcp,v3-tcp,dual,8,8,probe stopped,1,0,0,1,0,0,0,0,8,0,4,2,untried,0,0,0,0,0,0,0,0,8,0,1,1,0,0,0,0,0,0,0
 eu,mieru,mieru.v3-tcp.udp,udp,tcp,v3-tcp,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,mieru,mieru.v3-udp.tcp,tcp,udp,v3-udp,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,mieru,mieru.v3-udp.udp,udp,udp,v3-udp,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,openvpn,openvpn.aes-128-gcm-prf.tcp,tcp,tcp,aes-128-gcm-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
-eu,openvpn,openvpn.aes-128-gcm-prf.udp,udp,tcp,aes-128-gcm-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,outside,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0
+eu,openvpn,openvpn.aes-128-gcm-prf.udp,udp,tcp,aes-128-gcm-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
 eu,openvpn,openvpn.aes-128-gcm-tls-ekm.tcp,tcp,tcp,aes-128-gcm-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,2,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
-eu,openvpn,openvpn.aes-128-gcm-tls-ekm.udp,udp,tcp,aes-128-gcm-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,outside,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0
+eu,openvpn,openvpn.aes-128-gcm-tls-ekm.udp,udp,tcp,aes-128-gcm-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,2,1,0,0,0,0,0,0,0
 eu,openvpn,openvpn.aes-256-gcm-prf.tcp,tcp,tcp,aes-256-gcm-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
-eu,openvpn,openvpn.aes-256-gcm-prf.udp,udp,tcp,aes-256-gcm-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,outside,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0
+eu,openvpn,openvpn.aes-256-gcm-prf.udp,udp,tcp,aes-256-gcm-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
 eu,openvpn,openvpn.aes-256-gcm-tls-ekm.tcp,tcp,tcp,aes-256-gcm-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,4,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
-eu,openvpn,openvpn.aes-256-gcm-tls-ekm.udp,udp,tcp,aes-256-gcm-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,outside,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0
+eu,openvpn,openvpn.aes-256-gcm-tls-ekm.udp,udp,tcp,aes-256-gcm-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
 eu,openvpn,openvpn.chacha20-poly1305-prf.tcp,tcp,tcp,chacha20-poly1305-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
-eu,openvpn,openvpn.chacha20-poly1305-prf.udp,udp,tcp,chacha20-poly1305-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,outside,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0
+eu,openvpn,openvpn.chacha20-poly1305-prf.udp,udp,tcp,chacha20-poly1305-prf,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
 eu,openvpn,openvpn.chacha20-poly1305-tls-ekm.tcp,tcp,tcp,chacha20-poly1305-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
-eu,openvpn,openvpn.chacha20-poly1305-tls-ekm.udp,udp,tcp,chacha20-poly1305-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,outside,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0,0,0,0
-eu,shadowsocks,shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,tcp,tcp,2022-blake3-aes-128-gcm-eih,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
+eu,openvpn,openvpn.chacha20-poly1305-tls-ekm.udp,udp,tcp,chacha20-poly1305-tls-ekm,helper,8,0,untried,0,0,0,0,0,0,0,0,8,0,1,1,outside,0,0,0,0,0,0,0,0,,0,1,1,0,0,0,0,0,0,0
+eu,shadowsocks,shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,tcp,tcp,2022-blake3-aes-128-gcm-eih,dual,8,8,transfer,1,0,0,1,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,shadowsocks,shadowsocks.2022-blake3-aes-128-gcm-eih.udp,udp,udp,2022-blake3-aes-128-gcm-eih,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
-eu,shadowsocks,shadowsocks.2022-blake3-aes-128-gcm.tcp,tcp,tcp,2022-blake3-aes-128-gcm,dual,8,8,measured,3,2,1,0,1,2,2,2,6,0,0,0,measured,2,1,0,1,1,2,2,0,6,0,0,0,2,0,0,2,0,0,0
+eu,shadowsocks,shadowsocks.2022-blake3-aes-128-gcm.tcp,tcp,tcp,2022-blake3-aes-128-gcm,dual,8,8,complete,4,3,1,0,1,8,8,8,0,1,0,0,measured,2,1,0,1,1,2,2,0,6,0,0,0,2,0,0,2,0,0,0
 eu,shadowsocks,shadowsocks.2022-blake3-aes-128-gcm.udp,udp,udp,2022-blake3-aes-128-gcm,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,shadowsocks,shadowsocks.2022-blake3-aes-256-gcm-eih.tcp,tcp,tcp,2022-blake3-aes-256-gcm-eih,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,shadowsocks,shadowsocks.2022-blake3-aes-256-gcm-eih.udp,udp,udp,2022-blake3-aes-256-gcm-eih,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
-eu,shadowsocks,shadowsocks.2022-blake3-aes-256-gcm.tcp,tcp,tcp,2022-blake3-aes-256-gcm,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
+eu,shadowsocks,shadowsocks.2022-blake3-aes-256-gcm.tcp,tcp,tcp,2022-blake3-aes-256-gcm,dual,8,8,complete,1,1,0,0,0,8,8,8,0,1,0,0,measured,2,1,0,1,0,7,7,2,1,0,0,0,7,0,0,7,0,0,0
 eu,shadowsocks,shadowsocks.2022-blake3-aes-256-gcm.udp,udp,udp,2022-blake3-aes-256-gcm,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
-eu,shadowsocks,shadowsocks.2022-blake3-chacha20-poly1305.tcp,tcp,tcp,2022-blake3-chacha20-poly1305,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
+eu,shadowsocks,shadowsocks.2022-blake3-chacha20-poly1305.tcp,tcp,tcp,2022-blake3-chacha20-poly1305,dual,8,8,measured,1,0,0,1,0,8,8,0,0,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,shadowsocks,shadowsocks.2022-blake3-chacha20-poly1305.udp,udp,udp,2022-blake3-chacha20-poly1305,dual,8,8,untried,0,0,0,0,0,0,0,0,8,0,0,0,untried,0,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0
 eu,shadowsocks,shadowsocks.aes-128-gcm.tcp,tcp,tcp,aes-128-gcm,dual,8,8,complete,7,3,2,2,1,8,8,8,0,1,0,0,complete,3,3,0,0,1,8,8,8,0,1,0,0,8,8,0,0,8,0,0
 eu,shadowsocks,shadowsocks.aes-128-gcm.udp,udp,udp,aes-128-gcm,dual,8,8,measured,6,2,1,3,1,5,4,2,3,0,0,0,measured,2,2,0,0,1,2,2,2,6,0,0,0,2,2,0,0,0,0,0

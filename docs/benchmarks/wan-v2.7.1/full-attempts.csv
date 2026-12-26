@@ -2,6 +2,10 @@ client_region,case_id,implementation,attempt,first_r4,status,outcome,clean_steps
 eu,hysteria2.quic-none.tcp,kerlico,3,1,ok,complete,10,1,win-eu-drain-v1,v3
 eu,hysteria2.quic-none.tcp,upstream,4,1,ok,complete,10,1,win-eu-drain-v1,v3
 eu,hysteria2.quic-salamander.tcp,kerlico,2,1,failed,unconfirmed,10,0,win-eu-drain-v1,v3
+eu,shadowsocks.2022-blake3-aes-128-gcm.tcp,kerlico,4,1,ok,complete,10,1,win-eu-drain-v1,tcp_gate
+eu,shadowsocks.2022-blake3-aes-256-gcm.tcp,kerlico,1,1,ok,complete,10,1,win-eu-drain-v1,tcp_gate
+eu,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,2,1,failed,interrupted,9,0,win-eu-drain-v1,tcp_gate
+eu,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,1,1,failed,interrupted,9,0,win-eu-drain-v1,tcp_gate
 eu,shadowsocks.aes-128-gcm.tcp,kerlico,6,1,skipped,skipped,0,0,win-eu-drain-v1,tcp_gate
 eu,shadowsocks.aes-128-gcm.tcp,kerlico,7,0,ok,complete,10,1,win-eu-drain-v1,tcp_gate
 eu,shadowsocks.aes-128-gcm.tcp,upstream,3,1,ok,complete,10,1,win-eu-drain-v1,tcp_gate

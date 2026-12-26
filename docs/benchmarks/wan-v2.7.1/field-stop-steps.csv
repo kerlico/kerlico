@@ -97,6 +97,34 @@ field-europe,win-eu-fin-shadow-5f121f50,anytls.shadowtls-v2.tcp,kerlico,1,2,skip
 field-europe,win-eu-fin-shadow-5f121f50,anytls.shadowtls-v2.tcp,kerlico,1,2,skipped,1,warmup,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
 field-europe,win-eu-fin-shadow-5f121f50,anytls.shadowtls-v2.tcp,kerlico,1,2,skipped,2,steady,up,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
 field-europe,win-eu-fin-shadow-5f121f50,anytls.shadowtls-v2.tcp,kerlico,1,2,skipped,3,steady,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-fin-arms-03647b77,mieru.v3-tcp.tcp,kerlico,1,5,failed,0,warmup,up,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-fin-arms-03647b77,mieru.v3-tcp.tcp,kerlico,1,5,failed,1,warmup,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-fin-arms-03647b77,mieru.v3-tcp.tcp,kerlico,1,5,failed,2,steady,up,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-fin-arms-03647b77,mieru.v3-tcp.tcp,kerlico,1,5,failed,3,steady,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,kerlico,1,1,failed,0,warmup,up,35,tail_warning,,14,14,1093750,491520,602230,15,0,458192,1,491520,15,0,491520,32768,32728,458752,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,kerlico,1,1,failed,1,warmup,down,35,unconfirmed,,14,14,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,32768,32728,1060982,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,kerlico,1,1,failed,2,steady,up,35,one_peer,receiver event missing,7,,4375000,688128,3686872,21,,654560,0,,,,,,,,,
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,kerlico,1,1,failed,3,steady,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,0,warmup,up,35,tail_warning,,14,14,1093750,491520,602230,15,0,458192,1,491520,15,0,491520,65536,65456,425984,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,1,warmup,down,35,paired,,0,0,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,65536,65456,1028214,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,2,steady,up,35,paired,,0,0,4375000,2654208,1720792,81,0,2618240,1,2654208,81,0,2654208,2392064,2389144,262144,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,3,steady,down,35,paired,,0,0,4375000,4375000,0,134,0,4369640,1,4375000,134,0,4375000,4375000,4369640,0,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,4,steady,up,105,paired,,0,0,13125000,11141120,1983880,340,0,11127520,1,11141120,340,0,11141120,11141120,11127520,0,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,5,steady,down,105,paired,,0,0,13125000,13125000,0,401,0,13108960,1,13125000,401,0,13125000,13125000,13108960,0,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,6,steady,up,525,paired,,0,0,65625000,49938432,15686568,1524,0,49877472,1,49938432,1524,0,49938432,47316992,47259232,2621440,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,7,steady,down,525,paired,,0,0,65625000,58163200,7461800,1775,0,58092200,1,58163200,1775,0,58163200,57344000,57274000,819200,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,8,steady,up,955,paired,,0,0,119375000,111968256,7406744,3417,0,111831576,1,111968256,3417,0,111968256,109510656,109376976,2457600,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-chacha20-poly1305.tcp,kerlico,4,1,failed,9,steady,down,955,paired,,0,0,119375000,78184448,41190552,2386,0,78089008,1,78184448,2386,0,78184448,73465856,73376176,4718592,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,0,warmup,up,35,paired,,0,0,1093750,491520,602230,15,0,458192,1,491520,15,0,491520,65536,65456,425984,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,1,warmup,down,35,paired,,0,0,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,65536,65456,1028214,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,2,steady,up,35,paired,,0,0,4375000,2523136,1851864,77,0,2520056,1,2523136,77,0,2523136,2195456,2192776,327680,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,3,steady,down,35,paired,,0,0,4375000,4375000,0,134,0,4369640,1,4375000,134,0,4375000,4375000,4369640,0,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,4,steady,up,105,paired,,0,0,13125000,11337728,1787272,346,0,11323888,1,11337728,346,0,11337728,11108352,11094792,229376,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,5,steady,down,105,paired,,0,0,13125000,13125000,0,401,0,13108960,1,13125000,401,0,13125000,13125000,13108960,0,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,6,steady,up,525,paired,,0,0,65625000,49250304,16374696,1503,0,49190184,1,49250304,1503,0,49250304,44138496,44084616,5111808,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,7,steady,down,525,paired,,0,0,65625000,65625000,0,2003,0,65544880,1,65625000,2003,0,65625000,55279616,55212136,10345384,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,8,steady,up,955,paired,,0,0,119375000,105218048,14156952,3211,0,105056880,1,105218048,3211,0,105218048,97222656,97103976,7995392,1,1
+field-europe,win-eu-drain-v1,shadowsocks.2022-blake3-aes-256-gcm.tcp,upstream,4,2,failed,9,steady,down,955,one_peer,sender event missing,,16,,,,,,,,,3552,0,116391936,71073792,70987032,45318144,1,0
 field-openvpn-tcp,win-eu-ovpn-6c6a3b20e175,openvpn.aes-256-gcm-tls-ekm.tcp,kerlico,1,2,failed,0,warmup,up,35,tail_warning,,14,14,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,98304,98184,995446,1,1
 field-openvpn-tcp,win-eu-ovpn-6c6a3b20e175,openvpn.aes-256-gcm-tls-ekm.tcp,kerlico,1,2,failed,1,warmup,down,35,tail_warning,,14,14,1093750,1093750,0,34,0,1092390,1,1093750,34,0,1093750,98304,98184,995446,1,1
 field-openvpn-tcp,win-eu-ovpn-6c6a3b20e175,openvpn.aes-256-gcm-tls-ekm.tcp,kerlico,1,2,failed,2,steady,up,35,tail_warning,,14,14,4375000,3145728,1229272,96,0,3141888,1,3145728,96,0,3145728,1179648,1178208,1966080,1,1
@@ -109,3 +137,7 @@ field-association-gated,win-eu-gated-shadow-2d24a32a,anytls.shadowtls-v3-uot-v2-
 field-association-gated,win-eu-gated-shadow-2d24a32a,anytls.shadowtls-v3-uot-v2-connect.udp,kerlico,1,2,failed,1,warmup,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
 field-association-gated,win-eu-gated-shadow-2d24a32a,anytls.shadowtls-v3-uot-v2-connect.udp,kerlico,1,2,failed,2,steady,up,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
 field-association-gated,win-eu-gated-shadow-2d24a32a,anytls.shadowtls-v3-uot-v2-connect.udp,kerlico,1,2,failed,3,steady,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-association-gated,win-eu-gated-native-b16c9793,anytls.tls-uot-v2-connect.udp,upstream,1,2,failed,0,warmup,up,35,one_peer,receiver event missing,13,,1093750,1093750,0,912,499,1057270,1,494950,,,,,,,,
+field-association-gated,win-eu-gated-native-b16c9793,anytls.tls-uot-v2-connect.udp,upstream,1,2,failed,1,warmup,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-association-gated,win-eu-gated-native-b16c9793,anytls.tls-uot-v2-connect.udp,upstream,1,2,failed,2,steady,up,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,
+field-association-gated,win-eu-gated-native-b16c9793,anytls.tls-uot-v2-connect.udp,upstream,1,2,failed,3,steady,down,35,unobserved,both events missing,,,,,,,,,,,,,,,,,,

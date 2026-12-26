@@ -381,10 +381,26 @@ The fixed server received uploads and sent downloads. The table covers 46 comple
 
 ## Europe client
 
-The fixed server received uploads and sent downloads. The table covers 5 complete sweeps.
+The fixed server received uploads and sent downloads. The table covers 7 complete sweeps.
 
 | Case | Attempt | Direction | Target | Submitted | On time | Late bytes | Final | Delivery % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 4 | up | 35 | 20.971520 | 18.874368 | 262,144 | 20.971520 | 100.0000 |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 4 | down | 35 | 35.000000 | 35.000000 | 0 | 35.000000 | 100.0000 |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 4 | up | 105 | 89.391104 | 85.983232 | 425,984 | 89.391104 | 100.0000 |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 4 | down | 105 | 104.857600 | 104.857600 | 0 | 104.857600 | 100.0000 |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 4 | up | 525 | 392.691712 | 358.612992 | 4,259,840 | 392.691712 | 100.0000 |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 4 | down | 525 | 460.062720 | 442.236928 | 2,228,224 | 460.062720 | 100.0000 |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 4 | up | 955 | 796.393472 | 698.875904 | 12,189,696 | 796.393472 | 100.0000 |
+| shadowsocks.2022-blake3-aes-128-gcm.tcp | 4 | down | 955 | 627.310592 | 570.949632 | 7,045,120 | 627.310592 | 100.0000 |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 1 | up | 35 | 19.660800 | 15.728640 | 491,520 | 19.660800 | 100.0000 |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 1 | down | 35 | 35.000000 | 35.000000 | 0 | 35.000000 | 100.0000 |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 1 | up | 105 | 78.905344 | 78.905344 | 0 | 78.905344 | 100.0000 |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 1 | down | 105 | 105.000000 | 105.000000 | 0 | 105.000000 | 100.0000 |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 1 | up | 525 | 384.827392 | 373.293056 | 1,441,792 | 384.827392 | 100.0000 |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 1 | down | 525 | 485.228544 | 483.131392 | 262,144 | 485.228544 | 100.0000 |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 1 | up | 955 | 887.619584 | 872.939520 | 1,835,008 | 887.619584 | 100.0000 |
+| shadowsocks.2022-blake3-aes-256-gcm.tcp | 1 | down | 955 | 626.262016 | 589.037568 | 4,653,056 | 626.262016 | 100.0000 |
 | shadowsocks.aes-128-gcm.tcp | 7 | up | 35 | 19.922944 | 18.350080 | 196,608 | 19.922944 | 100.0000 |
 | shadowsocks.aes-128-gcm.tcp | 7 | down | 35 | 35.000000 | 35.000000 | 0 | 35.000000 | 100.0000 |
 | shadowsocks.aes-128-gcm.tcp | 7 | up | 105 | 99.090432 | 99.090432 | 0 | 99.090432 | 100.0000 |
