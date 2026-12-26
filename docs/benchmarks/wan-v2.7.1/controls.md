@@ -129,6 +129,8 @@ The [Linux SOCKS5 UDP controls](local-linux-associate.jsonl) ran on the fixed se
 
 ## SOCKS5 UDP setup
 
+A separate macOS loopback test used a TCP control connection and a UDP data path together against Kerlico. Both the unauthenticated and password modes completed four probes at R0 and twelve probes, two warm-ups and two steady windows at R1. In each mode, warm-up and steady transfers together delivered all 5,468,750 submitted bytes per direction. Earlier setup and shutdown failures remain failures. The local checks sampled socket ownership at specific points. They cannot establish continuous ownership, joint shutdown on Windows or WAN throughput. Neither mode adds a European field result.
+
 The [local association checks](local-associate.jsonl) tested an additional server setup signal with the same client and driver. The waiting period precedes the probe clock. Two short trials completed four probes, including one after a 6,100 ms wait. An invalid signal, an early close and a timeout each stopped before the first probe. Rung 1 covered 35 Mbit/s without authentication. Rung 4 used a password and covered all four targets. The [later checks](local-associate-drain.jsonl) repeated the setup with the revised driver. Two trials succeeded and an invalid signal stopped the third before preflight.
 
 ## EU-PILOT system observations

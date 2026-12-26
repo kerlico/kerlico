@@ -126,3 +126,5 @@ hysteria2.quic-none.tcp,eu,3,win-eu-drain-v1,2,all,955,,0,ok,ok,,0,0,84138,12,48
 hysteria2.quic-salamander.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,ok,ok,,0,0,74194,12,482639700,242051800,482639700,482639700,0,,2,0,0,EU-C,,,
 hysteria2.quic-salamander.tcp,eu,2,win-eu-drain-v1,2,all,955,,0,failed,failed,validation,1,0,82298,12,485093500,242888400,485093500,485093500,0,,8,0,0,EU-C,1,unconfirmed,0
 vless.vision.tcp,eu,2,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,0,0,77267,12,1017891900,240747200,1017891900,1017891900,0,0,2,0,0,EU-C,,,
+vless.vision-inner-tls.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,0,0,78351,12,240719100,240908700,241446100,241446100,0,0,2,0,0,EU-C,,,
+vless.xhttp-stream-one.tcp,eu,1,win-eu-drain-v1,2,prefix,35,,0,failed,failed,validation,1,0,74663,12,1037360200,243599800,1037360200,1037360200,0,,2,0,0,EU-C,,,

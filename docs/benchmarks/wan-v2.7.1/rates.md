@@ -198,10 +198,10 @@ The client sent data to the fixed server in Japan. Each column names the target 
 | socks.password.udp | — | — | — | — |
 | vless.vision.tcp | 21.234 | — | — | — |
 | vless.vision.udp | — | — | — | — |
-| vless.vision-inner-tls.tcp | — | — | — | — |
+| vless.vision-inner-tls.tcp | 21.496 | — | — | — |
 | vless.vision-direct-udp.udp | — | — | — | — |
 | vless.vision-empty-xudp.udp | — | — | — | — |
-| vless.xhttp-stream-one.tcp | — | — | — | — |
+| vless.xhttp-stream-one.tcp | 19.661 | — | — | — |
 | vless.xhttp-stream-one-mux.tcp | — | — | — | — |
 | vless.xhttp-stream-one.udp | — | — | — | — |
 | vless.xhttp-stream-one-mux.udp | — | — | — | — |
@@ -282,10 +282,10 @@ The fixed server in Japan sent data to the client. Each column names the target 
 | socks.password.udp | — | — | — | — |
 | vless.vision.tcp | 35.000 | — | — | — |
 | vless.vision.udp | — | — | — | — |
-| vless.vision-inner-tls.tcp | — | — | — | — |
+| vless.vision-inner-tls.tcp | 35.000 | — | — | — |
 | vless.vision-direct-udp.udp | — | — | — | — |
 | vless.vision-empty-xudp.udp | — | — | — | — |
-| vless.xhttp-stream-one.tcp | — | — | — | — |
+| vless.xhttp-stream-one.tcp | 35.000 | — | — | — |
 | vless.xhttp-stream-one-mux.tcp | — | — | — | — |
 | vless.xhttp-stream-one.udp | — | — | — | — |
 | vless.xhttp-stream-one-mux.udp | — | — | — | — |

@@ -359,11 +359,11 @@ vless.vision-inner-tls.tcp,jp,down,35,2,1,1,2,ok,,1,skipped,unobserved,,paired,v
 vless.vision-inner-tls.tcp,jp,down,105,2,1,1,2,ok,,1,skipped,unobserved,,paired,v2safe,2,all,0,0,0,0,0,,,,104.8576,104.8576,104.7296,100.0,99.864381,0,0,0,JP-C
 vless.vision-inner-tls.tcp,jp,down,525,2,1,1,2,ok,,1,skipped,unobserved,,paired,v2safe,2,all,0,0,0,0,0,,,,522.452992,522.452992,521.815232,100.0,99.514856,0,0,0,JP-C
 vless.vision-inner-tls.tcp,jp,down,955,2,1,1,2,ok,,1,skipped,unobserved,,paired,v2safe,2,all,0,0,0,0,0,,,,915.144704,889.454592,887.618716,100.0,93.136606,0,0,0,JP-C
-vless.vision-inner-tls.tcp,eu,up,35,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
+vless.vision-inner-tls.tcp,eu,up,35,1,1,1,1,failed,,1,failed,paired,21.495808,paired,win-eu-drain-v1,2,prefix,0,0,0,0,0,435593400,1199543489,False,24.641536,21.495808,20.5176,100.0,61.416594,0,0,0,EU-C
 vless.vision-inner-tls.tcp,eu,up,105,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 vless.vision-inner-tls.tcp,eu,up,525,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 vless.vision-inner-tls.tcp,eu,up,955,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
-vless.vision-inner-tls.tcp,eu,down,35,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
+vless.vision-inner-tls.tcp,eu,down,35,1,1,1,1,failed,,1,failed,paired,35.0,paired,win-eu-drain-v1,2,prefix,0,0,0,0,0,240203721,994859100,False,35.0,35.0,34.95712,100.0,100.0,0,0,0,EU-C
 vless.vision-inner-tls.tcp,eu,down,105,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 vless.vision-inner-tls.tcp,eu,down,525,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 vless.vision-inner-tls.tcp,eu,down,955,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
@@ -407,11 +407,11 @@ vless.xhttp-stream-one.tcp,jp,down,35,1,1,1,1,ok,,1,ok,paired,35.0,paired,v2safe
 vless.xhttp-stream-one.tcp,jp,down,105,1,1,1,1,ok,,1,ok,paired,105.0,paired,v2safe,2,all,0,0,0,0,0,,,,105.0,105.0,104.87168,100.0,100.0,0,0,0,JP-C
 vless.xhttp-stream-one.tcp,jp,down,525,1,1,1,1,ok,,1,ok,paired,522.190848,paired,v2safe,2,all,0,0,0,0,0,,,,522.190848,522.190848,521.553408,100.0,99.464923,0,0,0,JP-C
 vless.xhttp-stream-one.tcp,jp,down,955,1,1,1,1,ok,,1,ok,paired,935.329792,paired,v2safe,2,all,0,0,0,0,0,,,,954.990592,935.329792,934.659813,100.0,97.940292,0,0,0,JP-C
-vless.xhttp-stream-one.tcp,eu,up,35,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
+vless.xhttp-stream-one.tcp,eu,up,35,1,1,1,1,failed,,1,failed,paired,19.6608,paired,win-eu-drain-v1,2,prefix,0,0,0,0,0,249504700,1013508513,False,22.020096,19.6608,21.700206,100.0,56.173714,0,0,0,EU-C
 vless.xhttp-stream-one.tcp,eu,up,105,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 vless.xhttp-stream-one.tcp,eu,up,525,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 vless.xhttp-stream-one.tcp,eu,up,955,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
-vless.xhttp-stream-one.tcp,eu,down,35,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
+vless.xhttp-stream-one.tcp,eu,down,35,1,1,1,1,failed,,1,failed,paired,35.0,paired,win-eu-drain-v1,2,prefix,0,0,0,0,0,243043367,994987700,False,35.0,35.0,34.95712,100.0,100.0,0,0,0,EU-C
 vless.xhttp-stream-one.tcp,eu,down,105,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 vless.xhttp-stream-one.tcp,eu,down,525,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C
 vless.xhttp-stream-one.tcp,eu,down,955,0,0,0,,,not_attempted,,,,,,,,,0,0,0,,,,,,,,,,,,,,EU-C

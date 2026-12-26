@@ -98,10 +98,10 @@ eu,socks.password.tcp,partial,1,1,,0,2,0,0,EU-C
 eu,socks.password.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,vless.vision.tcp,partial,1,1,,0,2,0,0,EU-C
 eu,vless.vision.udp,not_scheduled,0,0,,0,0,0,0,EU-C
-eu,vless.vision-inner-tls.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
+eu,vless.vision-inner-tls.tcp,partial,1,1,,0,2,0,0,EU-C
 eu,vless.vision-direct-udp.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,vless.vision-empty-xudp.udp,not_scheduled,0,0,,0,0,0,0,EU-C
-eu,vless.xhttp-stream-one.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
+eu,vless.xhttp-stream-one.tcp,partial,1,1,,0,2,0,0,EU-C
 eu,vless.xhttp-stream-one-mux.tcp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,vless.xhttp-stream-one.udp,not_scheduled,0,0,,0,0,0,0,EU-C
 eu,vless.xhttp-stream-one-mux.udp,not_scheduled,0,0,,0,0,0,0,EU-C

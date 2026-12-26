@@ -1,0 +1,95 @@
+# European session evidence
+
+The files below contain **108 attempts**. Each row in a file describes one attempt. The first file includes the 62 [primary field records](european-field.jsonl) and 19 [separate client attempts](separate-field.jsonl). The [separate OpenVPN TCP series](separate-openvpn.jsonl) has its own numbering. These are additional readings for the same attempts. The two sets of readings overlap the corresponding original ledgers. Each additional UDP file describes a separate series.
+
+| File | Records | Passed | Skipped | Other stops | Final check failed | VM series |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [field-europe](field-europe.jsonl) | 81 | 47 | 13 | 21 | 2 | 7 |
+| [field-openvpn-tcp](field-openvpn-tcp.jsonl) | 14 | 12 | 1 | 1 | 0 | 0 |
+| [field-association-gated](field-association-gated.jsonl) | 12 | 9 | 1 | 2 | 0 | 12 |
+| [field-vless-udp](field-vless-udp.jsonl) | 1 | 0 | 0 | 1 | 0 | 1 |
+
+The file, driver, case, implementation, level and attempt identify a record. Compare results only within a matching client build, application, carrier, level and transport configuration. The arm names describe the test design. Counts in this table include failed attempts. Only the primary field ledger contributes European rates to the [two-route totals](overview.md).
+
+## Interrupted and skipped attempts
+
+The [stop ledger](field-stops.csv) lists every European field attempt in these files whose original outcome was unsuccessful. The [step ledger](field-stop-steps.csv) lists their requested warm-ups and steady windows separately. R0 has no transfer steps. A step with one event counts as seen. A blank means the corresponding reading was unavailable. A requested target alone cannot establish that the transfer started.
+
+An acknowledgment reports total delivery without splitting bytes by arrival time. Only the receiver’s interval counts and drain bytes provide that split. The sender’s body count excludes frame headers. A receiver event alone can show partial data without a final receipt. Neither ledger selects rates or changes the original result.
+
+In the gated AnyTLS UoT v2 connect test, Kerlico attempt 2 completed twelve probes and stopped during the upload warm-up. The sender reported status 13 (UDP gap limit) after submitting 1,093,200 bytes in 911 frames. The receipt reported 576,000 bytes delivered and 431 frames missing. Another 550 planned bytes were never submitted. The 1,056,760 body bytes counted by the sender cannot establish on-time reception. The receiver event and association summary are absent. On-time and late receive counts are unknown. No steady window was recorded.
+
+The first ShadowTLS v3 UoT v1 reference attempt stopped before the application started. During the last 1,001 ms preparation interval, server memory pressure reached 1.313%. No probe, association summary or steady window was recorded. The final check passed. The separate end-of-run flag was false. The skip gives no evidence about protocol support.
+
+## Client and server configurations
+
+| Protocol | Driver | Client release | Implementation | Server release | Arm | Carrier | Records | Passed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AnyTLS | win-eu-gated-native-b16c9793 | v0.0.13 | upstream | v0.0.13 | dual | tcp_gate | 3 | 3 |
+| AnyTLS | win-eu-gated-native-b16c9793 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 4 | 3 |
+| AnyTLS | win-eu-gated-shadow-2d24a32a | anytls-go v0.0.13 + sing-shadowtls v0.2.1 | kerlico | Kerlico v2.7.1 | reference | tcp_gate | 5 | 3 |
+| AnyTLS | win-eu-drain-v1 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 1 | 0 |
+| AnyTLS | win-eu-fin-arms-03647b77 | v0.0.13 | upstream | v0.0.13 | dual | tcp_gate | 2 | 1 |
+| AnyTLS | win-eu-fin-arms-03647b77 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 2 | 2 |
+| AnyTLS | win-eu-fin-shadow-5f121f50 | anytls-go v0.0.13 + sing-shadowtls v0.2.1 | kerlico | Kerlico v2.7.1 | reference | tcp_gate | 5 | 4 |
+| AnyTLS | win-eu-fin-v1 | v0.0.13 | kerlico | v2.7.1 | dual | tcp_gate | 4 | 1 |
+| Hysteria 2 | win-eu-drain-v1 | app/v2.14.1 | upstream | app/v2.14.1 | dual | v3 | 5 | 4 |
+| Hysteria 2 | win-eu-drain-v1 | app/v2.14.1 | kerlico | v2.7.1 | dual | v3 | 5 | 4 |
+| Mieru | win-eu-drain-v1 | v3.41.0 | kerlico | v2.7.1 | dual | tcp_gate | 1 | 0 |
+| Mieru | win-eu-fin-arms-03647b77 | v3.41.0 | kerlico | v2.7.1 | dual | tcp_gate | 1 | 1 |
+| Mieru | win-eu-fin-arms-03647b77 | v3.41.0 | upstream | v3.41.0 | dual | tcp_gate | 1 | 1 |
+| Mieru | win-eu-fin-v1 | v3.41.0 | kerlico | v2.7.1 | dual | tcp_gate | 2 | 1 |
+| OpenVPN | win-eu-drain-v1 | OpenVPN key-method-2 fixture, Go 1.26.12, ae5e1acf1a44 | kerlico | Kerlico v2.7.1 | common | tcp_gate | 2 | 0 |
+| Shadowsocks | win-eu-drain-v1 | v1.25.0 | upstream | v1.25.0 | dual | tcp_gate | 10 | 8 |
+| Shadowsocks | win-eu-drain-v1 | v1.25.0 | kerlico | v2.7.1 | dual | tcp_gate | 15 | 9 |
+| Shadowsocks | win-eu-drain-v1 | v1.25.0 | kerlico | v2.7.1 | dual | v3 | 3 | 0 |
+| Shadowsocks | win-eu-udp-loop-b910ea841634 | v1.25.0 | upstream | v1.25.0 | dual | v3 | 2 | 2 |
+| Shadowsocks | win-eu-udp-loop-b910ea841634 | v1.25.0 | kerlico | v2.7.1 | dual | v3 | 3 | 2 |
+| SOCKS | win-eu-drain-v1 | sing v0.5.1 | kerlico | v2.7.1 | reference | socks_tcp | 4 | 3 |
+| VLESS | win-eu-drain-v1 | v26.12.22 | kerlico | v2.7.1 | dual | tcp_gate | 4 | 1 |
+| VLESS | win-eu-drain-v1 | v26.12.22 | upstream | v26.12.22 | dual | tcp_gate | 3 | 0 |
+| WireGuard | win-eu-drain-v1 | 0.0.20250522 | upstream | 0.0.20250522 | dual | v3 | 3 | 2 |
+| WireGuard | win-eu-drain-v1 | 0.0.20250522 | kerlico | v2.7.1 | dual | v3 | 3 | 1 |
+| OpenVPN | win-eu-ovpn-6c6a3b20e175 | OpenVPN key-method-2 fixture, Go 1.26.12, 6c6a3b20e175 | kerlico | Kerlico v2.7.1 | common | tcp_gate | 8 | 6 |
+| OpenVPN | win-eu-ovpn-6c6a3b20e175 | OpenVPN key-method-2 fixture, Go 1.26.12, 6c6a3b20e175 | upstream | OpenVPN Community v2.7.10 | common | tcp_gate | 6 | 6 |
+| VLESS | win-eu-command-62f45c3f | Xray-core v26.12.22 source-linked CommandUdp | kerlico | Kerlico v2.7.1 | common | tcp_gate | 1 | 0 |
+
+## Endpoint and resource readings
+
+Elapsed milliseconds are relative to each recorder. No shared start time is implied. Null means unreported. Empty arrays contain no samples. A skipped session can have resource readings without application events. The [method](method.md) defines application counters and the treatment of partial windows.
+
+- `status` preserves the original outcome. The reason and phase describe the reporting stage. The exception field retains the error class without the message. Endpoint marks identify reported milestones in observation order. `exit_codes` lists server and client in order. Where reported, `endpoint_result` gives two flags for whether outer and inner components had exited before shutdown, followed by their final exit codes in the same order. A negative code denotes a signal.
+- `server_before` gives interval ms, CPU idle percent, non-loopback Mbit/s in both directions, available MiB, memory pressure stall percent, pages swapped in, pages swapped out and out-of-memory events. `server_during` has the same first four fields followed by resident KiB, memory pressure percent, the combined paging and out-of-memory increment and estimated background CPU percent. `server_bytes` and `server_ms` give the reported traffic total and measurement duration.
+- `client_history` gives elapsed ms, cumulative receive and send bytes, available memory bytes, peak test memory bytes and background CPU percent. `client_totals` includes interface bytes, elapsed ms, CPU microseconds, memory bytes and sample counts where available. The per-component CPU and memory counters in `stats` and `carrier` use microseconds and KiB. Transport bytes include encapsulation and cannot establish application delivery.
+- Where available, each `vm` sample gives increments in pages swapped in, pages swapped out and out-of-memory events. Preparation and active samples have separate arrays. The active series describes the monitoring interval and can include a stop before the application started. Array positions cannot synchronize readings across endpoints or identify the cause of a stop.
+
+## Final checks
+
+The start flag describes the application. The original check records the overall final result. The end check reports the separate end-of-run condition, which can be false if the session never started. [Follow-up readings](field-rechecks.jsonl) record subsequent observations of remaining processes and files. They cannot change the original outcome. The last three columns sum the active monitoring samples. A dash means that the individual counters were unavailable.
+
+| Case | Server | Attempt | Outcome | Started | Original check | Rechecks | Passed | Pages in | Pages out | OOM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| vless.vision.tcp | upstream | 2 | skipped | False | False | 2 | 2 | — | — | — |
+| anytls.shadowtls-v2.tcp | kerlico | 2 | skipped | False | False | 2 | 2 | 1 | 0 | 0 |
+
+## Separate UDP measurements
+
+Each driver build has its own series. Association reports give mode, upload and download datagrams, and transmitted and received bytes. CommandUdp reports give the command, flow, mode and packet counts. XUDP exposes no such packet counters. No missing count is inferred from encrypted traffic. Four probes at R0 provide no rate. At higher levels the application events retain the warm-ups, steady windows and any interruptions.
+
+| Driver | Case | Server | Attempt | Rung | Outcome | Stop | Client probes | Steady readings |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| win-eu-gated-native-b16c9793 | anytls.tls-uot-v2-connect.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-native-b16c9793 | anytls.tls-uot-v2-connect.udp | upstream | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-native-b16c9793 | anytls.tls-uot-v2-nonconnect.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-native-b16c9793 | anytls.tls-uot-v2-nonconnect.udp | upstream | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-native-b16c9793 | anytls.tls-uot-v1.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-native-b16c9793 | anytls.tls-uot-v1.udp | upstream | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-native-b16c9793 | anytls.tls-uot-v2-connect.udp | kerlico | 2 | 1 | failed | client result | 12 | 0 |
+| win-eu-gated-shadow-2d24a32a | anytls.shadowtls-v3-uot-v2-connect.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-shadow-2d24a32a | anytls.shadowtls-v3-uot-v2-nonconnect.udp | kerlico | 1 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-shadow-2d24a32a | anytls.shadowtls-v3-uot-v1.udp | kerlico | 1 | 0 | skipped | server setup | — | 0 |
+| win-eu-gated-shadow-2d24a32a | anytls.shadowtls-v3-uot-v1.udp | kerlico | 2 | 0 | ok | — | 4 | 0 |
+| win-eu-gated-shadow-2d24a32a | anytls.shadowtls-v3-uot-v2-connect.udp | kerlico | 2 | 1 | failed | client result | 12 | 0 |
+| win-eu-command-62f45c3f | vless.vision-direct-udp.udp | kerlico | 1 | 0 | failed | client shutdown | 4 | 0 |
+
+The first Kerlico Vision Direct CommandUdp attempt completed four probes. The first took 1024.4969 ms and the median was 241.5274 ms. The client stream ended during shutdown. The server and client returned 1 and 2 respectively. The attempt failed without a wire report or a rate.

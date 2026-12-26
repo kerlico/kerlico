@@ -2,18 +2,18 @@ protocol,case_id,original_scope,stops,cases,attempted,primary_rate,separate_rate
 anytls,anytls.shadowtls-v1-uot-v1.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 anytls,anytls.shadowtls-v1-uot-v2-connect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 anytls,anytls.shadowtls-v1-uot-v2-nonconnect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.shadowtls-v1.tcp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v1.tcp,unsupported_composition,,1,1,0,1,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,1,1,0,0,0,0,0,0
 anytls,anytls.shadowtls-v2-uot-v1.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 anytls,anytls.shadowtls-v2-uot-v2-connect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 anytls,anytls.shadowtls-v2-uot-v2-nonconnect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.shadowtls-v2.tcp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.shadowtls-v3-uot-v1.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.shadowtls-v3-uot-v2-connect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.shadowtls-v3-uot-v2-nonconnect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.shadowtls-v3.tcp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.tls-uot-v1.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.tls-uot-v2-connect.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-anytls,anytls.tls-uot-v2-nonconnect.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v2.tcp,unsupported_composition,paging,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v3-uot-v1.udp,unsupported_composition,server setup,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v3-uot-v2-connect.udp,unsupported_composition,UDP gap limit during warmup,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v3-uot-v2-nonconnect.udp,unsupported_composition,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,1,1,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v3.tcp,unsupported_composition,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,1,1,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+anytls,anytls.tls-uot-v1.udp,candidate,,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+anytls,anytls.tls-uot-v2-connect.udp,candidate,UDP gap limit during warmup,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,3,3,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+anytls,anytls.tls-uot-v2-nonconnect.udp,candidate,,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
 anytls,anytls.tls.tcp,candidate,"exit after probes, network, validation, warmup timing warning",1,1,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,0,9,8,8,0,0,0,0,0,0,1,1,1,1,0,0,0,0,0,0
 hysteria2,hysteria2.quic-none.tcp,candidate,paging,1,1,1,0,1,0,0,1,0,0,0,0,1,1,0,0,0,0,7,0,8,8,8,0,8,1,1,1,1,1,1,0,0,0,0,1,1
 hysteria2,hysteria2.quic-none.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
@@ -55,9 +55,9 @@ socks,socks.noauth.tcp,kerlico_reference_only,,1,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,0
 socks,socks.noauth.udp,separate_association,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 socks,socks.password.tcp,kerlico_reference_only,"validation, warmup timing warning",1,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,8,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0
 socks,socks.password.udp,separate_association,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-vless,vless.vision-direct-udp.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.vision-direct-udp.udp,candidate,client shutdown,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,1,1,8,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0
 vless,vless.vision-empty-xudp.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-vless,vless.vision-inner-tls.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.vision-inner-tls.tcp,candidate,"validation, warmup timing warning",1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,1,0,8,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0
 vless,vless.vision.tcp,candidate,"paging, validation, warmup timing warning",1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,5,0,8,2,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
 vless,vless.vision.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 vless,vless.xhttp-packet-up-mux.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
@@ -66,7 +66,7 @@ vless,vless.xhttp-packet-up.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0
 vless,vless.xhttp-packet-up.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 vless,vless.xhttp-stream-one-mux.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 vless,vless.xhttp-stream-one-mux.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-vless,vless.xhttp-stream-one.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-one.tcp,candidate,measurement shutdown,1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,1,0,8,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0
 vless,vless.xhttp-stream-one.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 vless,vless.xhttp-stream-up-mux.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 vless,vless.xhttp-stream-up-mux.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
