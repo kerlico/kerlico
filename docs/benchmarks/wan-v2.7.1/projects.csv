@@ -1,0 +1,10 @@
+project,repo,kind,tag,commit,release_url,source_url
+ss,shadowsocks/shadowsocks-rust,release,v1.25.0,ab388c7466d21f979430e33cc9ef10e22fb05955,https://github.com/shadowsocks/shadowsocks-rust/releases/tag/v1.25.0,https://github.com/shadowsocks/shadowsocks-rust/tree/ab388c7466d21f979430e33cc9ef10e22fb05955
+vless,XTLS/Xray-core,release,v26.12.22,cb0b20ee851d7fd68a903756b0c6ae3cd6486349,https://github.com/XTLS/Xray-core/releases/tag/v26.12.22,https://github.com/XTLS/Xray-core/tree/cb0b20ee851d7fd68a903756b0c6ae3cd6486349
+anytls,anytls/anytls-go,release,v0.0.13,9666872946857b50a74fdb692896d77b53773cb2,https://github.com/anytls/anytls-go/releases/tag/v0.0.13,https://github.com/anytls/anytls-go/tree/9666872946857b50a74fdb692896d77b53773cb2
+shadowtls,ihciah/shadow-tls,release,v0.2.25,dee3a5a819d6f56cfdd56c44a0d42be186c44238,https://github.com/ihciah/shadow-tls/releases/tag/v0.2.25,https://github.com/ihciah/shadow-tls/tree/dee3a5a819d6f56cfdd56c44a0d42be186c44238
+mieru,enfein/mieru,release,v3.41.0,adc9a97a613353578f06784b2cd61f3816e4cc69,https://github.com/enfein/mieru/releases/tag/v3.41.0,https://github.com/enfein/mieru/tree/adc9a97a613353578f06784b2cd61f3816e4cc69
+hy,apernet/hysteria,release,app/v2.14.1,9e099131c474a699d2c310bab676d0d717c497f0,https://github.com/HyNetworks/hysteria/releases/tag/app/v2.14.1,https://github.com/apernet/hysteria/tree/9e099131c474a699d2c310bab676d0d717c497f0
+wg,WireGuard/wireguard-go,tag,0.0.20250522,f333402bd9cbe0f3eeb02507bd14e23d7d639280,https://github.com/WireGuard/wireguard-go/tree/0.0.20250522,https://github.com/WireGuard/wireguard-go/tree/f333402bd9cbe0f3eeb02507bd14e23d7d639280
+ov,OpenVPN/openvpn,release,v2.7.10,fa51f369c51806271a75be813169e368dc13885d,https://github.com/OpenVPN/openvpn/releases/tag/v2.7.10,https://github.com/OpenVPN/openvpn/tree/fa51f369c51806271a75be813169e368dc13885d
+socks,SagerNet/sing,reference tag,v0.5.1,8c0bf1c05e576e854cb071ca1116958df7bf6692,https://github.com/SagerNet/sing/tree/v0.5.1,https://github.com/SagerNet/sing/tree/8c0bf1c05e576e854cb071ca1116958df7bf6692

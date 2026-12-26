@@ -1,0 +1,3 @@
+case_id,client_region,attempt,driver,version,scope,max_target_mbps,requested_step,probe_failures,status,checked,reason,server_exit,client_exit,elapsed_ms,preflight_samples,first_ns,p50_ns,p95_ns,p99_ns,legacy_overruns,first_gap_step,paired_steady,flagged_steady,single_peer_steps
+mieru.v3-udp.tcp,jp,3,v2safe,2,all,955,,0,ok,ok,,0,0,91621,12,8206742,1751753,8206742,8206742,0,,8,0,0
+mieru.v3-udp.udp,jp,7,v2safe,2,all,955,,0,ok,ok,,0,0,38533,12,9540162,2210725,9540162,9540162,0,,8,0,0

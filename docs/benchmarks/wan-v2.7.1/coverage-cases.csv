@@ -1,0 +1,78 @@
+protocol,case_id,original_scope,stops,cases,attempted,primary_rate,separate_rate,complete,strict,common,alternate,untried,no_primary_rate,partial,one_or_unmatched,paired,candidates,reference,helper,association,composition,attempts,separate,planned,kerlico,upstream,matched,alternate_positions,kerlico_full,upstream_full,r0_requested,r0_passed,r1_requested,r1_passed,r2_requested,r2_passed,r3_requested,r3_passed,r4_requested,r4_passed
+anytls,anytls.shadowtls-v1-uot-v1.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v1-uot-v2-connect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v1-uot-v2-nonconnect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v1.tcp,unsupported_composition,,1,1,0,1,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,1,1,0,0,0,0,0,0
+anytls,anytls.shadowtls-v2-uot-v1.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v2-uot-v2-connect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v2-uot-v2-nonconnect.udp,unsupported_composition,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v2.tcp,unsupported_composition,paging,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v3-uot-v1.udp,unsupported_composition,server setup,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v3-uot-v2-connect.udp,unsupported_composition,UDP gap limit during warmup,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v3-uot-v2-nonconnect.udp,unsupported_composition,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,1,1,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+anytls,anytls.shadowtls-v3.tcp,unsupported_composition,"validation, warmup timing warning",1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,2,2,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+anytls,anytls.tls-uot-v1.udp,candidate,,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+anytls,anytls.tls-uot-v2-connect.udp,candidate,UDP gap limit during warmup,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,4,4,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+anytls,anytls.tls-uot-v2-nonconnect.udp,candidate,,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+anytls,anytls.tls.tcp,candidate,"exit after probes, network, validation, warmup timing warning",1,1,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,0,10,9,8,0,0,0,0,0,0,1,1,1,1,0,0,0,0,1,1
+hysteria2,hysteria2.quic-none.tcp,candidate,paging,1,1,1,0,1,0,0,1,0,0,0,0,1,1,0,0,0,0,7,0,8,8,8,0,8,1,1,1,1,1,1,0,0,0,0,1,1
+hysteria2,hysteria2.quic-none.udp,candidate,server setup,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+hysteria2,hysteria2.quic-salamander.tcp,candidate,measurement shutdown,1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,3,0,8,8,2,0,2,0,0,0,0,1,1,0,0,0,0,1,0
+hysteria2,hysteria2.quic-salamander.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+mieru,mieru.v3-tcp.tcp,candidate,"background CPU, exit after probes, interrupted",1,1,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,0,7,6,8,0,0,0,0,0,0,1,1,1,1,0,0,0,0,0,0
+mieru,mieru.v3-tcp.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+mieru,mieru.v3-udp.tcp,candidate,CPU check,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,1,0,8,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0
+mieru,mieru.v3-udp.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+openvpn,openvpn.aes-128-gcm-prf.tcp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.aes-128-gcm-prf.udp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.aes-128-gcm-tls-ekm.tcp,missing_platform_helper,memory pressure,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,3,3,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.aes-128-gcm-tls-ekm.udp,missing_platform_helper,server setup,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,3,3,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.aes-256-gcm-prf.tcp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.aes-256-gcm-prf.udp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.aes-256-gcm-tls-ekm.tcp,missing_platform_helper,"interrupted, measurement shutdown, memory pressure, steady timing warning, warmup timing warning",1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,5,5,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+openvpn,openvpn.aes-256-gcm-tls-ekm.udp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.chacha20-poly1305-prf.tcp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.chacha20-poly1305-prf.udp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.chacha20-poly1305-tls-ekm.tcp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+openvpn,openvpn.chacha20-poly1305-tls-ekm.udp,missing_platform_helper,,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,2,2,8,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0
+shadowsocks,shadowsocks.2022-blake3-aes-128-gcm-eih.tcp,candidate,"validation, warmup timing warning",1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,1,0,8,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0
+shadowsocks,shadowsocks.2022-blake3-aes-128-gcm-eih.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+shadowsocks,shadowsocks.2022-blake3-aes-128-gcm.tcp,candidate,"memory pressure, validation, warmup timing warning",1,1,1,0,1,0,0,0,0,0,0,1,0,1,0,0,0,0,6,0,8,8,2,0,0,1,0,1,1,1,1,0,0,0,0,1,1
+shadowsocks,shadowsocks.2022-blake3-aes-128-gcm.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+shadowsocks,shadowsocks.2022-blake3-aes-256-gcm-eih.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+shadowsocks,shadowsocks.2022-blake3-aes-256-gcm-eih.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+shadowsocks,shadowsocks.2022-blake3-aes-256-gcm.tcp,candidate,paging,1,1,1,0,1,0,0,0,0,0,0,1,0,1,0,0,0,0,3,0,8,8,7,0,0,1,0,0,0,1,1,0,0,0,0,1,1
+shadowsocks,shadowsocks.2022-blake3-aes-256-gcm.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+shadowsocks,shadowsocks.2022-blake3-chacha20-poly1305.tcp,candidate,"validation, warmup timing warning",1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,1,0,8,8,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0
+shadowsocks,shadowsocks.2022-blake3-chacha20-poly1305.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+shadowsocks,shadowsocks.aes-128-gcm.tcp,candidate,"network check, paging, report order, setup",1,1,1,0,1,1,0,0,0,0,0,0,1,1,0,0,0,0,10,0,8,8,8,8,0,1,1,1,1,1,1,0,0,0,0,1,1
+shadowsocks,shadowsocks.aes-128-gcm.udp,candidate,"UDP gap limit, network check, resource check",1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,8,0,8,5,2,2,0,0,0,1,1,1,1,0,0,0,0,1,0
+shadowsocks,shadowsocks.aes-256-gcm.tcp,candidate,"network check, setup",1,1,1,0,1,1,0,0,0,0,0,0,1,1,0,0,0,0,6,0,8,8,8,8,0,1,1,0,0,1,1,0,0,0,0,1,1
+shadowsocks,shadowsocks.aes-256-gcm.udp,candidate,,1,1,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,0,4,4,8,0,0,0,0,0,0,1,1,1,1,0,0,0,0,0,0
+shadowsocks,shadowsocks.chacha20-ietf-poly1305.tcp,candidate,,1,1,1,0,1,1,0,0,0,0,0,0,1,1,0,0,0,0,4,0,8,8,8,8,0,1,1,0,0,1,1,0,0,0,0,1,1
+shadowsocks,shadowsocks.chacha20-ietf-poly1305.udp,candidate,,1,1,0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,0,4,4,8,0,0,0,0,0,0,1,1,1,1,0,0,0,0,0,0
+socks,socks.noauth.tcp,kerlico_reference_only,,1,1,1,0,1,0,0,0,0,0,0,1,0,0,1,0,0,0,3,0,8,8,0,0,0,1,0,1,1,1,1,0,0,0,0,1,1
+socks,socks.noauth.udp,separate_association,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+socks,socks.password.tcp,kerlico_reference_only,"validation, warmup timing warning",1,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,8,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0
+socks,socks.password.udp,separate_association,,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.vision-direct-udp.udp,candidate,client shutdown,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,1,1,8,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0
+vless,vless.vision-empty-xudp.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.vision-inner-tls.tcp,candidate,"validation, warmup timing warning",1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,1,0,8,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0
+vless,vless.vision.tcp,candidate,"paging, validation, warmup timing warning",1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,5,0,8,2,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+vless,vless.vision.udp,candidate,server setup,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,1,1,8,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-packet-up-mux.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-packet-up-mux.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-packet-up.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-packet-up.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-one-mux.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-one-mux.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-one.tcp,candidate,measurement shutdown,1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,1,0,8,2,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-one.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-up-mux.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-up-mux.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-up.tcp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+vless,vless.xhttp-stream-up.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+wireguard,wireguard.ikpsk2-psk.tcp,candidate,"memory pressure, validation",1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,4,0,8,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0
+wireguard,wireguard.ikpsk2-psk.udp,candidate,,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+wireguard,wireguard.ikpsk2.tcp,candidate,"memory pressure, setup, steady timing warning, validation, warmup timing warning",1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,6,0,8,1,2,0,0,0,0,1,1,1,1,0,0,0,0,1,0
+wireguard,wireguard.ikpsk2.udp,candidate,client preparation,1,1,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,1,1,8,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0

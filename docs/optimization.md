@@ -367,6 +367,8 @@ Before optimizing another protocol, decide whether it is a **layered composite p
 
 52. **Keep the HTTP/2 reader draining when both peers fill their send buffers.** In [VLESS XHTTP](../protocols/vless/docs/design.md#xhttp-full-duplex-writes), a reader that waits for the wire lock to send a window update can stall both directions. Queue control replies under the connection state lock and release it before transport I/O. One control worker per connection serializes output with DATA and HEADERS. DATA senders drain queued replies before each batch to prevent starvation. Account for receive credit when the writer takes the batch. Bound pending and in-flight control bytes to 16 KiB each and interrupt the transport on overflow. The extra worker requests a 256 KiB stack per connection. Test by blocking DATA writes on both sides and checking that control frames and payloads still progress after backpressure clears.
 
+53. **Separate on-time delivery from late data.** The [Kerlico 2.7.1 WAN study](benchmarks/wan-v2.7.1/README.md) records verified throughput during each scheduled window and final delivery after the drain period. Check the attempt history and the [client and server choices](benchmarks/wan-v2.7.1/upstream.md) before comparing results.
+
 ### 7.3 Verification discipline and the measured `mieru` gains as a yardstick
 
 Every deep-optimization commit must pass four verification gates:
