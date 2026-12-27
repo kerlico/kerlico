@@ -50,7 +50,7 @@ flowchart TB
 
 - `src/module.cpp` is the only entry point: it defines `kerlico::modules::<name>()` and nothing else is called from outside.
 - `cmake/KerlicoSdk.cmake` is a byte-identical copy of `sdk/cmake/KerlicoSdk.cmake` from the main repository.
-- `third_party/` holds only libraries no other repository needs (for example lsquic in `hysteria2`, BLAKE3 in `shadowsocks`). Anything two protocols need belongs in `sdk/third_party/`.
+- `third_party/` holds only libraries no other repository needs (for example `lsquic` in `hysteria2`). Anything two protocols need belongs in `sdk/third_party/` (for example `kerlico-blake3` and `kerlico-lshpack`).
 - A repository builds and passes its tests standalone, and again as a submodule of the main repository. Test pending SDK changes with `-DKERLICO_SDK_DIR=<path-to-checkout>`. For remote builds, select a branch or tag containing the SDK with `KERLICO_SDK_REF` (default `main`).
 
 ## 2. Documentation

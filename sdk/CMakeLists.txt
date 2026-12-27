@@ -37,9 +37,7 @@ add_library(kerlico-ipstack STATIC ${K}/ip_stack/ip_stack.cpp)
 target_include_directories(kerlico-ipstack PUBLIC ${K}/ip_stack)
 target_link_libraries(kerlico-ipstack PUBLIC kerlico-outbound PRIVATE kerlico-crypto)
 
-if(NOT EXISTS "${CMAKE_SOURCE_DIR}/protocols/shadowsocks/third_party/blake3/CMakeLists.txt")
-  add_subdirectory(${SDK}/third_party/blake3)
-endif()
+add_subdirectory(${SDK}/third_party/blake3)
 
 include(CheckIncludeFiles)
 check_include_files("sys/queue.h" KERLICO_HAVE_SYS_QUEUE_H)
