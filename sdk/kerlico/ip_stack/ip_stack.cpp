@@ -1,4 +1,5 @@
 #include "ip_stack.hpp"
+#include "relay.hpp"
 
 #include <openssl/rand.h>
 
@@ -249,72 +250,6 @@ std::vector<uint8_t> build_tcp_ip_packet_raw(const IpAddr& src_ip, uint16_t src_
     tcp[17] = static_cast<uint8_t>(csum & 0xFFu);
     return pkt;
 }
-
-class ByteRingBuffer {
-public:
-    size_t size() const { return size_; }
-    bool empty() const { return size_ == 0; }
-
-    void append(const uint8_t* src, size_t len) {
-        if (len == 0 || src == nullptr) return;
-        ensure_capacity(size_ + len);
-        const size_t cap = buf_.size();
-        const size_t tail = (head_ + size_) & (cap - 1);
-        const size_t first = std::min(len, cap - tail);
-        std::memcpy(buf_.data() + tail, src, first);
-        if (len > first) {
-            std::memcpy(buf_.data(), src + first, len - first);
-        }
-        size_ += len;
-    }
-
-    size_t pop(uint8_t* dst, size_t len) {
-        const size_t n = std::min(len, size_);
-        if (n == 0) return 0;
-        const size_t cap = buf_.size();
-        if (dst != nullptr) {
-            const size_t first = std::min(n, cap - head_);
-            std::memcpy(dst, buf_.data() + head_, first);
-            if (n > first) {
-                std::memcpy(dst + first, buf_.data(), n - first);
-            }
-        }
-        head_ = (head_ + n) & (cap - 1);
-        size_ -= n;
-        if (size_ == 0) head_ = 0;
-        return n;
-    }
-
-    void release() {
-        std::vector<uint8_t>().swap(buf_);
-        head_ = 0;
-        size_ = 0;
-    }
-
-private:
-    void ensure_capacity(size_t needed) {
-        if (needed <= buf_.size()) return;
-        size_t new_cap = buf_.empty() ? 16'384 : buf_.size();
-        while (new_cap < needed) {
-            new_cap <<= 1;
-        }
-        std::vector<uint8_t> next(new_cap);
-        if (size_ > 0) {
-            const size_t cap = buf_.size();
-            const size_t first = std::min(size_, cap - head_);
-            std::memcpy(next.data(), buf_.data() + head_, first);
-            if (size_ > first) {
-                std::memcpy(next.data() + first, buf_.data(), size_ - first);
-            }
-        }
-        buf_ = std::move(next);
-        head_ = 0;
-    }
-
-    std::vector<uint8_t> buf_;
-    size_t head_{0};
-    size_t size_{0};
-};
 
 struct ParsedIpPacket {
     IpAddr src{};
@@ -688,23 +623,87 @@ void WorkerReaper::join_all() {
 
 // --------------------------------------------------------------- UdpFlow ---
 
-class UserSpaceStack::UdpFlow {
+class UserSpaceStack::UdpFlow : public IpStackRelayReactor::Flow {
 public:
     UdpFlow(UserSpaceStack& owner, FlowTuple tuple)
         : owner_(owner), tuple_(tuple),
-          last_active_(std::chrono::steady_clock::now()) {}
+          last_active_ns_(relay_ns()) {}
 
-    void enqueue(std::vector<uint8_t> datagram) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) return;
-            if (rx_queue_.size() < 512) {
-                rx_queue_.push_back(std::move(datagram));
-            }
-            last_active_ = std::chrono::steady_clock::now();
-        }
-        cv_.notify_one();
+    using Reactor = IpStackRelayReactor;
+    bool adopt(const std::shared_ptr<UdpFlow>& self, int fd, const TrafficCounters& stats,
+               int idle, const uint8_t* initial, size_t size) {
+        std::lock_guard table_lock(owner_.mutex_);
+        auto it = owner_.udp_flows_.find(tuple_);
+        if (owner_.closed_ || it == owner_.udp_flows_.end() || it->second != self) return false;
+        std::lock_guard lock(mutex_);
+        if (closed_ || is_adopted() || !owner_.ensure_reactor() || !Reactor::nonblocking(fd)) return false;
+        counters.handles = stats;
+        timeout_ns = int64_t(idle) * 1000000000;
+        if (size) send_datagram(fd, initial, size);
+        for (auto& pkt : rx_queue_) send_datagram(fd, pkt.data(), pkt.size());
+        rx_queue_.clear();
+        adopted_fd_.store(fd);
+        // An enqueue may already have released the table lock. Publish the
+        // descriptor and counters before it can take the direct-send path.
+        adopted.store(true, std::memory_order_release);
+        owner_.reactor_->add(&owner_, tuple_.peer_id, fd, self);
+        return true;
     }
+
+    void send_datagram(int fd, const uint8_t* data, size_t size) {
+        ssize_t n;
+        do n = ::send(fd, data, size, MSG_DONTWAIT | MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
+        if (n > 0) counters.add_up(n);
+    }
+
+    void enqueue(const uint8_t* data, size_t size) {
+        if (closed_) return;
+        last_active_ns_.store(relay_ns(), std::memory_order_relaxed);
+        if (!is_adopted()) {
+            std::lock_guard lock(mutex_);
+            if (closed_) return;
+            if (!is_adopted()) {
+                if (rx_queue_.size() < 512) rx_queue_.emplace_back(data, data + size);
+                cv_.notify_all();
+                return;
+            }
+        }
+        // A close invalidates the fd before checking the number of borrowers.
+        // These operations are sequentially consistent across both atomics.
+        borrowers_.fetch_add(1);
+        int fd = adopted_fd_.load();
+        if (fd >= 0) send_datagram(fd, data, size);
+        borrowers_.fetch_sub(1);
+    }
+
+    int ready(int events, int64_t available, AlignedRawBuf& scratch) override {
+        if (closed_) return Reactor::Done;
+        if (events == Reactor::Failed || relay_ns() - last_active_ns_.load() > timeout_ns) {
+            return Reactor::Failed;
+        }
+        if (!(events & Reactor::Read)) return Reactor::Read;
+        scratch.ensure_capacity(65536);
+        for (int i = 0; i < 32 && !closed_; ++i) {
+            ssize_t n = ::recv(adopted_fd_.load(), scratch.data(), 65536, MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return errno == EAGAIN || errno == EWOULDBLOCK ? Reactor::Read : Reactor::Failed;
+            }
+            if (n > 0) {
+                write(scratch.data(), size_t(n));
+                counters.add_down(n);
+            }
+            if (available >= 0 && (available -= n) <= 0) break;
+        }
+        return Reactor::Read;
+    }
+
+    void retire(bool error) override {
+        adopted_fd_.store(-1);
+        while (borrowers_.load() != 0) std::this_thread::yield();
+        close(error);
+    }
+
 
     size_t read(uint8_t* buffer, size_t capacity) {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -721,7 +720,7 @@ public:
             if (rx_queue_.empty() && closed_) {
                 std::deque<std::vector<uint8_t>>().swap(rx_queue_);
             }
-            last_active_ = std::chrono::steady_clock::now();
+            last_active_ns_.store(relay_ns(), std::memory_order_relaxed);
             return n;
         }
         if (!ready) {
@@ -735,11 +734,8 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) throw OpenError(OpenError::Kind::Transport);
-            last_active_ = std::chrono::steady_clock::now();
-        }
+        if (closed_) throw OpenError(OpenError::Kind::Transport);
+        last_active_ns_.store(relay_ns(), std::memory_order_relaxed);
         size_t ip_overhead = (tuple_.dst_ip.is_v4() ? 20 : 40) + 8;
         size_t max_payload = owner_.mtu() > ip_overhead ? (owner_.mtu() - ip_overhead) : 1200;
         if (length > max_payload) {
@@ -769,14 +765,11 @@ public:
     }
 
     bool should_prune(std::chrono::steady_clock::time_point now) {
-        std::lock_guard<std::mutex> lock(mutex_);
         if (closed_) return true;
-        if (now - last_active_ > std::chrono::seconds(kUdpIdleSeconds + 5)) {
-            closed_ = true;
-            cv_.notify_all();
-            return true;
-        }
-        return false;
+        if (relay_ns(now) - last_active_ns_.load(std::memory_order_relaxed) <=
+            int64_t(kUdpIdleSeconds + 5) * 1000000000) return false;
+        close(true);
+        return true;
     }
 
 private:
@@ -785,8 +778,10 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::vector<uint8_t>> rx_queue_;
-    std::chrono::steady_clock::time_point last_active_;
-    bool closed_{false};
+    std::atomic<int64_t> last_active_ns_;
+    std::atomic<int> adopted_fd_{-1};
+    std::atomic<unsigned> borrowers_{0};
+    std::atomic<bool> closed_{false};
     bool aborted_{false};
 };
 
@@ -796,7 +791,7 @@ public:
         : flow_(std::move(flow)), close_on_destroy_(close_on_destroy) {}
 
     ~UdpFlowStream() override {
-        if (close_on_destroy_) flow_->close(false);
+        if (close_on_destroy_ && !is_adopted()) flow_->close(false);
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
@@ -808,7 +803,13 @@ public:
     void report_connect(bool ok) override {
         if (!ok) flow_->close(true);
     }
+    bool is_adopted() const override { return flow_->is_adopted(); }
+    bool try_adopt_native_udp_fd(int fd, const TrafficCounters& stats, int idle,
+                                  const uint8_t* first, size_t size) override {
+        return flow_->adopt(flow_, fd, stats, idle, first, size);
+    }
     void finish_downlink() override {
+        if (is_adopted()) return;
         flow_->close(false);
     }
     void abort() override {
@@ -822,7 +823,7 @@ private:
 
 // --------------------------------------------------------------- TcpConn ---
 
-class UserSpaceStack::TcpConn {
+class UserSpaceStack::TcpConn : public IpStackRelayReactor::Flow {
 public:
     enum class State {
         SynReceived,
@@ -953,6 +954,172 @@ public:
             owner_.send_fn_(tuple_.peer_id, std::move(pkt));
         }
     }
+
+    using Reactor = IpStackRelayReactor;
+    bool adopt(const std::shared_ptr<TcpConn>& self, int fd, const TrafficCounters& stats,
+               int idle, const uint8_t* initial, size_t size) {
+        std::lock_guard table_lock(owner_.mutex_);
+        auto it = owner_.tcp_conns_.find(tuple_);
+        if (owner_.closed_ || it == owner_.tcp_conns_.end() || it->second != self) return false;
+        std::lock_guard lock(mutex_);
+        if (aborted_ || is_adopted() || (state_ != State::Established && state_ != State::CloseWait) ||
+            !owner_.ensure_reactor() || !Reactor::nonblocking(fd)) return false;
+        counters.handles = stats;
+        timeout_ns = int64_t(idle) * 1000000000;
+        if (size) {
+            std::vector<uint8_t> queued(rcv_buf_.size());
+            if (!queued.empty()) rcv_buf_.pop(queued.data(), queued.size());
+            rcv_buf_.append(initial, size);
+            rcv_buf_.append(queued.data(), queued.size());
+        }
+        adopted_fd_ = fd;
+        drain_locked();
+        adopted.store(true, std::memory_order_release);
+        owner_.reactor_->add(&owner_, tuple_.peer_id, fd, self);
+        return true;
+    }
+
+    void deliver_locked(const uint8_t* p, size_t n) {
+        if (adopted_fd_ >= 0 && rcv_buf_.empty() && !io_error_) {
+            ssize_t sent;
+            do sent = ::send(adopted_fd_, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+            while (sent < 0 && errno == EINTR);
+            if (sent > 0) {
+                counters.add_up(sent);
+                p += sent;
+                n -= sent;
+            } else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                io_error_ = true;
+                return;
+            }
+        } else if (parked_ && rcv_buf_.empty()) {
+            auto direct = std::min(n, parked_cap_ - parked_n_);
+            std::memcpy(parked_ + parked_n_, p, direct);
+            parked_n_ += direct;
+            p += direct;
+            n -= direct;
+        }
+        rcv_buf_.append(p, n);
+    }
+
+    void shutdown_if_drained_locked() {
+        if (!write_eof_ && peer_eof_ && rcv_buf_.empty()) {
+            ::shutdown(adopted_fd_, SHUT_WR);
+            write_eof_ = true;
+        }
+    }
+
+    void drain_locked() {
+        while (!rcv_buf_.empty()) {
+            iovec spans[2];
+            msghdr msg{};
+            msg.msg_iov = spans;
+            msg.msg_iovlen = rcv_buf_.readable_iov(spans);
+            ssize_t n = ::sendmsg(adopted_fd_, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n > 0) {
+                counters.add_up(n);
+                rcv_buf_.consume(n);
+                last_active_ = std::chrono::steady_clock::now();
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) io_error_ = true;
+                break;
+            }
+        }
+        shutdown_if_drained_locked();
+    }
+
+    size_t available_locked() const {
+        const size_t limit = send_budget_locked();
+        if (fin_queued_ || in_flight_bytes_ >= limit) return 0;
+        const size_t avail = limit - in_flight_bytes_;
+        // With no outstanding ACK, allow a short advertised window or one persist byte.
+        if (avail < peer_mss_ && in_flight_bytes_) return 0;
+        return std::min<size_t>(avail, 65536);
+    }
+
+    void refresh_locked() {
+        if (adopted_fd_ < 0 || refresh_pending_) return;
+        if (aborted_ || io_error_ || (write_eof_ && fin_queued_) ||
+            (!watch_write_ && !rcv_buf_.empty()) || (!watch_read_ && available_locked())) {
+            refresh_pending_ = true;
+            owner_.reactor_->refresh(token);
+        }
+    }
+
+    // Only the immutable retransmission copy and the borrowed source need to
+    // coexist. Finish one owned packet at a time after releasing the flow lock.
+    struct PendingSegment {
+        const uint8_t* data;
+        uint32_t seq, ack;
+        uint16_t length, window;
+    };
+    using Pending = SmallVec<PendingSegment, 64>;
+
+    void emit(const Pending& packets) {
+        for (const auto& p : packets) {
+            auto id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+            auto packet = build_tcp_ip_packet_raw(tuple_.dst_ip, tuple_.dst_port,
+                                                  tuple_.src_ip, tuple_.src_port,
+                                                  p.seq, p.ack, kTcpPsh | kTcpAck, p.window,
+                                                  nullptr, 0, p.data, p.length, id);
+            owner_.send_fn_(tuple_.peer_id, std::move(packet));
+        }
+    }
+
+    int ready(int events, int64_t, AlignedRawBuf& scratch) override {
+        Pending packets;
+        std::vector<uint8_t> window_update;
+        bool eof = false;
+        {
+            std::lock_guard lock(mutex_);
+            refresh_pending_ = false;
+            if (aborted_) return Reactor::Done;
+            if (events == Reactor::Failed || io_error_ ||
+                relay_ns() - relay_ns(last_active_) >= timeout_ns) return Reactor::Failed;
+            if ((events & Reactor::Write) && !rcv_buf_.empty()) {
+                const size_t before = available_rcv_window_locked();
+                drain_locked();
+                if (before < 2u * local_mss_ && available_rcv_window_locked() >= 2u * local_mss_) {
+                    window_update = build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck);
+                }
+            }
+            const size_t budget = available_locked();
+            if ((events & Reactor::Read) && budget && !io_error_) {
+                scratch.ensure_capacity(65536);
+                ssize_t n = ::recv(adopted_fd_, scratch.data(), budget, MSG_DONTWAIT);
+                if (n > 0) {
+                    stage_locked(scratch.data(), size_t(n), packets);
+                    counters.add_down(n);
+                } else if (!n) {
+                    eof = true;
+                } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    io_error_ = true;
+                }
+            }
+        }
+        if (!window_update.empty()) owner_.send_fn_(tuple_.peer_id, std::move(window_update));
+        emit(packets);
+        if (eof) finish_downlink_from_reactor();
+        std::lock_guard lock(mutex_);
+        if (io_error_) return Reactor::Failed;
+        if (aborted_ || (write_eof_ && fin_queued_)) return Reactor::Done;
+        watch_read_ = available_locked() > 0;
+        watch_write_ = !rcv_buf_.empty();
+        return (watch_read_ ? Reactor::Read : 0) | (watch_write_ ? Reactor::Write : 0);
+    }
+
+    void finish_downlink_from_reactor() { finish_downlink(); }
+    void abort_from_reactor() { abort(true); }
+    void retire(bool error) override {
+        {
+            std::lock_guard lock(mutex_);
+            adopted_fd_ = -1;
+        }
+        if (error) abort_from_reactor();
+    }
+
 
     void on_segment(const ParsedTcpSegment& seg,
                     std::vector<std::vector<uint8_t>>& out_pkts,
@@ -1124,6 +1291,8 @@ public:
             write_cv_.notify_all();
         }
 
+        refresh_locked();
+
         // Check if our FIN was just acknowledged.
         if (fin_queued_ && tx_unacked_.empty()) {
             if (state_ == State::LastAck || (state_ == State::FinWait && peer_eof_)) {
@@ -1174,7 +1343,7 @@ public:
                 has_fin = false;
             }
             if (accept_len > 0) {
-                rcv_buf_.append(pay, accept_len);
+                deliver_locked(pay, accept_len);
                 rcv_nxt_ += static_cast<uint32_t>(accept_len);
             }
             if (has_fin) {
@@ -1183,7 +1352,12 @@ public:
                 drain_ooo_locked();
             }
             out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
-            read_cv_.notify_all();
+            if (adopted_fd_ >= 0) {
+                shutdown_if_drained_locked();
+                refresh_locked();
+            } else {
+                read_cv_.notify_all();
+            }
         } else if (seq_gt(seg_seq, rcv_nxt_)) {
             uint32_t distance = seg_seq - rcv_nxt_;
             if (distance < avail_wnd && ooo_segs_.size() < kMaxOooSegments) {
@@ -1214,10 +1388,19 @@ public:
         size_t n = 0;
         {
             std::unique_lock<std::mutex> lock(mutex_);
+            if (rcv_buf_.empty() && !parked_ && buffer && capacity) {
+                parked_ = buffer;
+                parked_cap_ = capacity;
+                parked_n_ = 0;
+            }
             read_cv_.wait(lock, [&] {
-                return unread_bytes_locked() > 0 || peer_eof_ || aborted_ ||
+                return (parked_ == buffer && parked_n_) || unread_bytes_locked() > 0 || peer_eof_ || aborted_ ||
                        state_ == State::Closed;
             });
+            if (parked_ == buffer) {
+                parked_ = nullptr;
+                if (parked_n_) return std::exchange(parked_n_, 0);
+            }
             size_t unread = unread_bytes_locked();
             if (unread > 0) {
                 size_t prev_wnd = available_rcv_window_locked();
@@ -1287,11 +1470,45 @@ public:
         return result;
     }
 
+    size_t stage_locked(const uint8_t* data, size_t length, Pending& batch) {
+        size_t sent = 0;
+        auto now = std::chrono::steady_clock::now();
+        last_active_ = now;
+        if (peer_wnd_ == 0 && tx_unacked_.empty()) {
+            persist_sent_at_ = now;
+            persist_rto_ms_ = kInitialPersistMs;
+        }
+        while (sent < length && in_flight_bytes_ < send_budget_locked()) {
+            size_t budget = send_budget_locked() - in_flight_bytes_;
+            size_t chunk = std::min({length - sent,
+                                     static_cast<size_t>(peer_mss_),
+                                     budget});
+            if (chunk == 0) break;
+
+            TxSeg seg;
+            seg.seq = snd_nxt_;
+            seg.flags = kTcpPsh | kTcpAck;
+            seg.payload.assign(data + sent, data + sent + chunk);
+            seg.sent_at = now;
+            seg.rto_ms = rto_ms_;
+            seg.retries = 0;
+
+            snd_nxt_ += static_cast<uint32_t>(chunk);
+            in_flight_bytes_ += chunk;
+            sent += chunk;
+
+            batch.push_back({data + sent - chunk, seg.seq, rcv_nxt_, uint16_t(chunk),
+                             scaled_rcv_window_locked()});
+            tx_unacked_.push_back(std::move(seg));
+        }
+        return sent;
+    }
+
     size_t write(const uint8_t* data, size_t length) {
         if (length == 0) return 0;
         size_t sent = 0;
         while (sent < length) {
-            std::vector<std::vector<uint8_t>> batch;
+            Pending batch;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 write_cv_.wait(lock, [&] {
@@ -1303,39 +1520,9 @@ public:
                     throw OpenError(OpenError::Kind::Transport);
                 }
 
-                auto now = std::chrono::steady_clock::now();
-                last_active_ = now;
-                if (peer_wnd_ == 0 && tx_unacked_.empty()) {
-                    persist_sent_at_ = now;
-                    persist_rto_ms_ = kInitialPersistMs;
-                }
-                batch.reserve((length - sent) / std::max<size_t>(1, peer_mss_) + 1);
-                while (sent < length && in_flight_bytes_ < send_budget_locked()) {
-                    size_t budget = send_budget_locked() - in_flight_bytes_;
-                    size_t chunk = std::min({length - sent,
-                                             static_cast<size_t>(peer_mss_),
-                                             budget});
-                    if (chunk == 0) break;
-
-                    TxSeg seg;
-                    seg.seq = snd_nxt_;
-                    seg.flags = kTcpPsh | kTcpAck;
-                    seg.payload.assign(data + sent, data + sent + chunk);
-                    seg.sent_at = now;
-                    seg.rto_ms = rto_ms_;
-                    seg.retries = 0;
-
-                    snd_nxt_ += static_cast<uint32_t>(chunk);
-                    in_flight_bytes_ += chunk;
-                    sent += chunk;
-
-                    batch.push_back(build_data_packet_locked(seg));
-                    tx_unacked_.push_back(std::move(seg));
-                }
+                sent += stage_locked(data + sent, length - sent, batch);
             }
-            for (auto& pkt : batch) {
-                owner_.send_fn_(tuple_.peer_id, std::move(pkt));
-            }
+            emit(batch);
         }
         return length;
     }
@@ -1560,7 +1747,7 @@ private:
                     uint32_t overlap = rcv_nxt_ - it->seq;
                     if (overlap < it->payload.size()) {
                         size_t rem = it->payload.size() - overlap;
-                        rcv_buf_.append(it->payload.data() + overlap, rem);
+                        deliver_locked(it->payload.data() + overlap, rem);
                         rcv_nxt_ += static_cast<uint32_t>(rem);
                     }
                     bool fin = it->has_fin &&
@@ -1584,6 +1771,7 @@ private:
         std::deque<TxSeg>().swap(tx_unacked_);
         std::vector<OooSeg>().swap(ooo_segs_);
         in_flight_bytes_ = 0;
+        refresh_locked();
         connect_cv_.notify_all();
         read_cv_.notify_all();
         write_cv_.notify_all();
@@ -1672,7 +1860,12 @@ private:
     uint32_t syn_rto_ms_{kInitialRtoMs};
     int syn_retries_{0};
 
-    ByteRingBuffer rcv_buf_;
+    ContiguousByteRing rcv_buf_;
+    int adopted_fd_{-1};
+    bool write_eof_{false}, io_error_{false};
+    bool watch_write_{false}, watch_read_{false}, refresh_pending_{false};
+    uint8_t* parked_{nullptr};
+    size_t parked_cap_{0}, parked_n_{0};
     std::vector<OooSeg> ooo_segs_;
     std::deque<TxSeg> tx_unacked_;
     size_t in_flight_bytes_{0};
@@ -1692,7 +1885,7 @@ public:
         : conn_(std::move(conn)), finish_on_destroy_(finish_on_destroy) {}
 
     ~TcpFlowStream() override {
-        if (finish_on_destroy_) {
+        if (finish_on_destroy_ && !is_adopted()) {
             conn_->finish_downlink();
         }
     }
@@ -1709,7 +1902,13 @@ public:
     void report_connect(bool ok) override {
         conn_->report_connect(ok);
     }
+    bool is_adopted() const override { return conn_->is_adopted(); }
+    bool try_adopt_native_tcp_fd(int fd, const TrafficCounters& stats, int idle,
+                                  const uint8_t* first, size_t size) override {
+        return conn_->adopt(conn_, fd, stats, idle, first, size);
+    }
     void finish_downlink() override {
+        if (is_adopted()) return;
         conn_->finish_downlink();
     }
     void abort() override {
@@ -1725,6 +1924,17 @@ private:
 
 UserSpaceStack::UserSpaceStack(uint16_t mtu, SendPacketFn send_fn, NewFlowFn new_flow_fn)
     : mtu_(mtu), send_fn_(std::move(send_fn)), new_flow_fn_(std::move(new_flow_fn)) {}
+
+bool UserSpaceStack::ensure_reactor() {
+    if (!reactor_) {
+        try {
+            reactor_ = IpStackRelayReactor::acquire(this);
+        } catch (const std::system_error&) {
+            return false;
+        }
+    }
+    return true;
+}
 
 UserSpaceStack::~UserSpaceStack() {
     close_all();
@@ -1865,8 +2075,7 @@ void UserSpaceStack::handle_udp(uint64_t peer_id, const IpAddr& src_ip,
         }
     }
 
-    std::vector<uint8_t> payload(l4 + 8, l4 + udp_len);
-    flow->enqueue(std::move(payload));
+    flow->enqueue(l4 + 8, udp_len - 8);
 
     if (new_stream && new_flow_fn_) {
         Destination dest{dst_ip.to_string(), dst_port, Transport::Udp};
@@ -2000,10 +2209,12 @@ void UserSpaceStack::tick_at(std::chrono::steady_clock::time_point now) {
 }
 
 void UserSpaceStack::remove_peer(uint64_t peer_id) {
+    std::shared_ptr<IpStackRelayReactor> reactor;
     std::vector<std::shared_ptr<TcpConn>> tcps;
     std::vector<std::shared_ptr<UdpFlow>> udps;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        reactor = reactor_;
         for (auto it = tcp_conns_.begin(); it != tcp_conns_.end();) {
             if (it->first.peer_id == peer_id) {
                 tcps.push_back(it->second);
@@ -2027,14 +2238,17 @@ void UserSpaceStack::remove_peer(uint64_t peer_id) {
     }
     for (auto& c : tcps) c->abort(false);
     for (auto& u : udps) u->close(true);
+    if (reactor) reactor->close_owner_sync(this, peer_id);
 }
 
 void UserSpaceStack::close_all() {
     closed_.store(true, std::memory_order_relaxed);
+    std::shared_ptr<IpStackRelayReactor> reactor;
     std::vector<std::shared_ptr<TcpConn>> tcps;
     std::vector<std::shared_ptr<UdpFlow>> udps;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        reactor = reactor_;
         for (auto& kv : tcp_conns_) tcps.push_back(kv.second);
         for (auto& kv : udp_flows_) udps.push_back(kv.second);
         tcp_conns_.clear();
@@ -2044,6 +2258,14 @@ void UserSpaceStack::close_all() {
     }
     for (auto& c : tcps) c->abort(false);
     for (auto& u : udps) u->close(true);
+    if (reactor) {
+        reactor->close_owner_sync(this);
+        // A carrier callback can close its own stack. Leave the shard pinned
+        // until an external close or the stack destructor can join it.
+        if (reactor->on_shard()) return;
+    }
+    std::lock_guard lock(mutex_);
+    reactor_.reset();
 }
 
 uint16_t UserSpaceStack::allocate_ephemeral_port_locked(const IpAddr& local_ip,

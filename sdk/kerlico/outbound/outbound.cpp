@@ -2262,7 +2262,9 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
     const int down_poll_slice =
         (destination.transport == Transport::Udp) ? kUdpPollSliceMs : kTcpPollSliceMs;
 
-    CompactThread down([&]() {
+    CompactThread down;
+    try {
+        down = CompactThread([&]() {
         std::optional<RelayBuffer> down_buf;
         // This thread owns reads on the native socket. A receive
         // timeout preserves idle checks without a poll before every read.
@@ -2355,7 +2357,12 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         } else {
             flow.stream->abort();
         }
-    });
+        });
+    } catch (const std::system_error&) {
+        ::close(fd);
+        flow.stream->abort();
+        return false;
+    }
 
     std::optional<RelayBuffer> up_buf;
     bool up_error = false;
@@ -2491,7 +2498,9 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
         std::atomic<bool> down_done{false};
         std::atomic<bool> down_clean_eof{false};
         std::atomic<int64_t> last_activity_sec{now_steady_sec()};
-        CompactThread down([&]() {
+        CompactThread down;
+        try {
+            down = CompactThread([&]() {
             std::optional<RelayBuffer> down_buf;
 #ifdef __linux__
             bool splice_disabled = false;
@@ -2561,7 +2570,12 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             } else {
                 flow.stream->abort();
             }
-        });
+            });
+        } catch (const std::system_error&) {
+            remote->abort();
+            flow.stream->abort();
+            return false;
+        }
 
         std::optional<RelayBuffer> up_buf;
         bool up_error = false;

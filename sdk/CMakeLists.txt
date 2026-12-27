@@ -7,6 +7,7 @@
 #   kerlico-outbound  the only dialer: rules, exits, landings, stats
 #   kerlico-ipstack   user-space IPv4/IPv6 TCP/UDP stack
 #   kerlico-lshpack   HPACK for HTTP/2
+#   kerlico-blake3    BLAKE3 hash / KDF (shared by shadowsocks, vless)
 #   kerlico-module    ProtocolModule contract + JSON helpers
 #   kerlico-server    config, gRPC API, Server (protocol-agnostic)
 cmake_minimum_required(VERSION 3.21)
@@ -35,6 +36,10 @@ target_link_libraries(kerlico-outbound PUBLIC kerlico-core kerlico-dns)
 add_library(kerlico-ipstack STATIC ${K}/ip_stack/ip_stack.cpp)
 target_include_directories(kerlico-ipstack PUBLIC ${K}/ip_stack)
 target_link_libraries(kerlico-ipstack PUBLIC kerlico-outbound PRIVATE kerlico-crypto)
+
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/protocols/shadowsocks/third_party/blake3/CMakeLists.txt")
+  add_subdirectory(${SDK}/third_party/blake3)
+endif()
 
 include(CheckIncludeFiles)
 check_include_files("sys/queue.h" KERLICO_HAVE_SYS_QUEUE_H)
