@@ -633,7 +633,20 @@ public:
             }
         }
         if (spawn) {
-            CompactThread t([this]() { worker_loop(); });
+            CompactThread t;
+            try {
+                t = CompactThread([this]() { worker_loop(); });
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (total_workers_ > 0) --total_workers_;
+                if (total_workers_ > 0) {
+                    cv_.notify_all();
+                } else if (!queue_.empty()) {
+                    queue_.pop_back();
+                    inflight_.fetch_sub(1, std::memory_order_relaxed);
+                }
+                return;
+            }
             std::lock_guard<std::mutex> lock(mu_);
             threads_.push_back(std::move(t));
         } else {

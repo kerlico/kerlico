@@ -110,8 +110,11 @@ std::vector<uint8_t> build_tcp_ip_packet(const IpAddr& src_ip, uint16_t src_port
                                          const uint8_t* payload, size_t payload_len,
                                          uint16_t ip_id = 1);
 
+class IpStackRelayReactor;
+
 class TunnelStream : public InboundStream {
 public:
+    virtual bool is_adopted() const { return false; }
     // Signals graceful downlink completion (sends TCP FIN|ACK on TCP flows).
     virtual void finish_downlink() = 0;
     void close_write() override { finish_downlink(); }
@@ -197,6 +200,9 @@ public:
                                            uint16_t target_port);
 
 private:
+    // Acquired on the first native handoff while holding mutex_.
+    bool ensure_reactor();
+    std::shared_ptr<IpStackRelayReactor> reactor_;
     class TcpConn;
     class TcpFlowStream;
     class UdpFlow;
