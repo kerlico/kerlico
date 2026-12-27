@@ -24,7 +24,7 @@ flowchart LR
 |---|---|---|
 | [`socks`](https://github.com/kerlico/socks) | SOCKS5 `noauth` / `password`, CONNECT + UDP ASSOCIATE | yes |
 | [`shadowsocks`](https://github.com/kerlico/shadowsocks) | `ss2022` (SIP022 2022-blake3-*) and classic AEAD `ss`, TCP + UDP | yes |
-| [`vless`](https://github.com/kerlico/vless) | `vless + tcp + XTLS-Vision + REALITY`, `vless + xhttp + REALITY`, CommandMux / XUDP | yes |
+| [`vless`](https://github.com/kerlico/vless) | `vless + tcp + XTLS-Vision + REALITY`, `vless + xhttp + REALITY`, `VLESS Encryption` (`mlkem768x25519plus`, raw TCP / `h2c` XHTTP / layered REALITY), CommandMux / XUDP | yes |
 | [`anytls`](https://github.com/kerlico/anytls) | `AnyTLS + TLS`, `AnyTLS + ShadowTLS v1/v2/v3`, UoT v1/v2 | yes |
 | [`mieru`](https://github.com/kerlico/mieru) | mieru over TCP / UDP, interoperable with official `mita` | yes |
 | [`hysteria2`](https://github.com/kerlico/hysteria2) | Hysteria 2 (QUIC/HTTP3, UDP datagrams, Salamander) | yes |
