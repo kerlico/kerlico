@@ -1,6 +1,6 @@
 # Kerlico
 
-A multi-protocol proxy **server**, written in C++20. It builds one executable, `kerlico-server`. Clients are any standard external implementation (Xray, sing-box, Hysteria 2, shadowsocks-rust, mita / mihomo, WireGuard, OpenVPN, …), and Kerlico nodes can also form encrypted L3 peer meshes routed over MP-BGP.
+A multi-protocol proxy **server**, written in C++20. It builds one executable, `kerlico-server`. Clients are any standard external implementation (Xray, sing-box, Hysteria 2, shadowsocks-rust, mita / mihomo, WireGuard, OpenVPN, …), and Kerlico servers can interconnect as multi-AS (Tier 1 / Tier 2 / downstream) Layer-3 autonomous systems routed over MP-BGP.
 
 This is the main repository. It holds the SDK every protocol builds against and the integration tests. Each protocol lives in its own repository and is included here as a git submodule.
 
