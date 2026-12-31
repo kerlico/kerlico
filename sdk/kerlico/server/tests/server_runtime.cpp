@@ -45,6 +45,28 @@ uint16_t free_loopback_port(int socktype = SOCK_STREAM) {
     return port;
 }
 
+// DNS needs the same port for TCP and UDP. A UDP-only probe can select a
+// port still occupied by an earlier TCP connection, even in a serial run.
+uint16_t free_dns_port(uint16_t excluded_port) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const uint16_t port = free_loopback_port(SOCK_STREAM);
+        if (port == excluded_port) continue;
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        const int rc = ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        const int error = errno;
+        ::close(fd);
+        if (rc == 0) return port;
+        assert(error == EADDRINUSE);
+    }
+    assert(false && "no shared TCP and UDP port available");
+    return 0;
+}
+
 bool wait_until(const std::function<bool()>& pred, int timeout_ms = 5000) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -971,8 +993,8 @@ void test_server_start_stop_ordering() {
     opts.custom_route_backend = std::make_shared<bgp::MockRouteBackend>();
     server.set_overlay_options(std::move(opts));
 
-    const uint16_t dns_port = free_loopback_port(SOCK_DGRAM);
     const uint16_t in_port = free_loopback_port(SOCK_STREAM);
+    const uint16_t dns_port = free_dns_port(in_port);
     const std::string cfg = R"({
       "dns": { "listen": "127.0.0.1", "port": )" + std::to_string(dns_port) + R"( },
       "inbounds": [
@@ -1000,6 +1022,7 @@ void test_server_start_stop_ordering() {
 
     std::string err;
     const bool ok = server.run(cfg, err);
+    if (!ok || !err.empty()) std::fprintf(stderr, "Server startup failed: %s\n", err.c_str());
     assert(ok && err.empty());
     server.stop();
 
