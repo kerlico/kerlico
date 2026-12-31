@@ -4,12 +4,34 @@
 #include <chrono>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <unistd.h>
 
 namespace kerlico {
 
+namespace {
+
+struct StopPipeLock {
+    std::atomic<bool>& gate;
+
+    explicit StopPipeLock(std::atomic<bool>& g) noexcept : gate(g) {
+        while (gate.exchange(true, std::memory_order_acquire)) {
+            while (gate.load(std::memory_order_relaxed)) {
+                ::sched_yield();
+            }
+        }
+    }
+
+    ~StopPipeLock() {
+        gate.store(false, std::memory_order_release);
+    }
+};
+
+}  // namespace
+
 bool StopPipe::open() noexcept {
-    if (reader_ >= 0) return true;
+    StopPipeLock lk(gate_);
+    if (reader_.load(std::memory_order_relaxed) >= 0) return true;
     int fds[2];
 #ifdef __linux__
     if (::pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) return false;
@@ -23,30 +45,36 @@ bool StopPipe::open() noexcept {
         return false;
     }
 #endif
-    reader_ = fds[0];
-    writer_ = fds[1];
+    signaled_.store(false, std::memory_order_relaxed);
+    writer_.store(fds[1], std::memory_order_release);
+    reader_.store(fds[0], std::memory_order_release);
     return true;
 }
 
 void StopPipe::signal() noexcept {
-    if (writer_ < 0 || signaled_.exchange(true)) return;
+    StopPipeLock lk(gate_);
+    int w = writer_.load(std::memory_order_relaxed);
+    if (w < 0 || signaled_.exchange(true, std::memory_order_acq_rel)) return;
     // Leave one byte queued so even later pollers observe the signal.
-    while (::write(writer_, "x", 1) < 0 && errno == EINTR) {}
+    while (::write(w, "x", 1) < 0 && errno == EINTR) {}
 }
 
 void StopPipe::reset() noexcept {
-    if (writer_ >= 0) ::close(writer_);
-    if (reader_ >= 0) ::close(reader_);
-    reader_ = writer_ = -1;
-    signaled_.store(false);
+    StopPipeLock lk(gate_);
+    int w = writer_.exchange(-1, std::memory_order_acq_rel);
+    int r = reader_.exchange(-1, std::memory_order_acq_rel);
+    signaled_.store(false, std::memory_order_release);
+    if (w >= 0) ::close(w);
+    if (r >= 0) ::close(r);
 }
 
 int StopPipe::wait_readable(int fd, int timeout_ms) const noexcept {
-    if (reader_ < 0 || fd < 0) return -1;
+    int rfd = reader_.load(std::memory_order_acquire);
+    if (rfd < 0 || fd < 0) return -1;
     using namespace std::chrono;
     const auto deadline = timeout_ms > 0 ? steady_clock::now() + milliseconds(timeout_ms)
                                          : steady_clock::time_point{};
-    pollfd events[] = {{fd, POLLIN, 0}, {reader_, POLLIN, 0}};
+    pollfd events[] = {{fd, POLLIN, 0}, {rfd, POLLIN, 0}};
     for (;;) {
         int n = ::poll(events, 2, timeout_ms);
         if (n == 0) return 0;
@@ -98,18 +126,63 @@ int accept_client(int listener, const StopPipe& stop, sockaddr* peer, socklen_t*
             return client;
         }
         switch (errno) {
-            case EBADF: case ENOTSOCK: case EINVAL: case EFAULT:
+            case EBADF:
+            case ENOTSOCK:
+            case EINVAL:
+            case EFAULT:
                 return -1;
-            case EINTR: case EAGAIN: case ECONNABORTED:
-                break;
-            default: {
-                // EMFILE, ENFILE and memory pressure leave the listener
-                // readable. Back off on unexpected persistent errors too.
-                pollfd wake{stop.fd(), POLLIN, 0};
+            case EMFILE:
+            case ENFILE:
+            case ENOBUFS:
+            case ENOMEM:
+#ifdef ENOSR
+            case ENOSR:
+#endif
+            {
+                // Descriptor or kernel buffer exhaustion leaves the listener
+                // readable; back off briefly while still watching the stop pipe.
+                int wake_fd = stop.fd();
+                if (wake_fd < 0) return -1;
+                pollfd wake{wake_fd, POLLIN, 0};
                 int result = ::poll(&wake, 1, 100);
                 if (result > 0 || (result < 0 && errno != EINTR)) return -1;
                 break;
             }
+            case EINTR:
+            case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+            case EWOULDBLOCK:
+#endif
+            case ECONNABORTED:
+            case ECONNRESET:
+            case ETIMEDOUT:
+            case EPERM:
+#ifdef EPROTO
+            case EPROTO:
+#endif
+#ifdef ENOPROTOOPT
+            case ENOPROTOOPT:
+#endif
+#ifdef EHOSTDOWN
+            case EHOSTDOWN:
+#endif
+#ifdef ENONET
+            case ENONET:
+#endif
+#ifdef EHOSTUNREACH
+            case EHOSTUNREACH:
+#endif
+#ifdef ENETUNREACH
+            case ENETUNREACH:
+#endif
+#ifdef ENETDOWN
+            case ENETDOWN:
+#endif
+#ifdef EOPNOTSUPP
+            case EOPNOTSUPP:
+#endif
+            default:
+                break;
         }
     }
     return -1;

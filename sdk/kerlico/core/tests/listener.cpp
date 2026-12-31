@@ -93,4 +93,29 @@ int main() {
         stop.reset();
         assert(::fcntl(reader, F_GETFD) == -1 && errno == EBADF);
     }
+
+    // Concurrent signal() vs reset() must never leave a stale signaled state
+    // for the next open() cycle or write into closed descriptors.
+    for (int i = 0; i < 64; ++i) {
+        assert(stop.open());
+        std::latch go(2);
+        std::thread sig_th([&]() {
+            go.count_down();
+            go.wait();
+            stop.signal();
+        });
+        go.count_down();
+        go.wait();
+        stop.reset();
+        sig_th.join();
+
+        assert(stop.open());
+        int dummy_sock = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(dummy_sock >= 0);
+        assert(stop.wait_readable(dummy_sock, 0) == 0);
+        stop.signal();
+        assert(stop.wait_readable(dummy_sock, 50) == -1);
+        ::close(dummy_sock);
+        stop.reset();
+    }
 }

@@ -1,13 +1,15 @@
 #include "kerlico/server/server.hpp"
 
-#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
+#include <exception>
+#include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 
 #if defined(__linux__)
 #include <sys/prctl.h>
@@ -32,18 +34,45 @@ std::string module_list() {
     }
     return out;
 }
-std::atomic<bool> g_stop_requested{false};
+volatile std::sig_atomic_t g_stop_requested = 0;
 
 void on_signal(int) {
-    g_stop_requested.store(true);
+    g_stop_requested = 1;
 }
 
 std::optional<std::string> read_file_text(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return std::nullopt;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
+    constexpr off_t kMaxConfigBytes = 32 * 1024 * 1024;
+    int open_flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), open_flags);
+    if (fd < 0) return std::nullopt;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > kMaxConfigBytes) {
+        ::close(fd);
+        return std::nullopt;
+    }
+    std::string out;
+    if (st.st_size > 0) out.reserve(static_cast<size_t>(st.st_size));
+    char buf[8192];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (out.size() + static_cast<size_t>(n) > static_cast<size_t>(kMaxConfigBytes)) {
+                ::close(fd);
+                return std::nullopt;
+            }
+            out.append(buf, static_cast<size_t>(n));
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return std::nullopt;
+    }
+    ::close(fd);
+    return out;
 }
 
 void print_usage(const char* argv0) {
@@ -119,7 +148,12 @@ int main(int argc, char** argv) {
     }
 
     std::string error;
-    auto checked = kerlico::Server::check_config(*text, kerlico::builtin_modules(), error);
+    std::optional<kerlico::ServerConfig> checked;
+    try {
+        checked = kerlico::Server::check_config(*text, kerlico::builtin_modules(), error);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
     if (check_only) {
         if (!checked) {
             std::fprintf(stderr, "config invalid: %s\n", error.c_str());
@@ -137,13 +171,20 @@ int main(int argc, char** argv) {
     }
 
     kerlico::Server server;
-    if (!server.run(*text, error)) {
+    bool started = false;
+    try {
+        started = server.run(*text, error);
+    } catch (const std::exception& e) {
+        error = e.what();
+        started = false;
+    }
+    if (!started) {
         std::fprintf(stderr, "server start failed: %s\n", error.c_str());
         return 1;
     }
 
     uint32_t ticks = 0;
-    while (!g_stop_requested.load()) {
+    while (g_stop_requested == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (++ticks >= 300) {  // Every ~30 seconds
             ticks = 0;

@@ -1,16 +1,21 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <optional>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
 
 namespace kerlico {
@@ -87,10 +92,26 @@ inline constexpr size_t kDefaultWorkerStackBytes = 1024 * 1024;
 inline size_t clamp_worker_stack_bytes(size_t requested) noexcept {
     size_t min_bytes = 65536;
 #ifdef PTHREAD_STACK_MIN
-    const size_t sys_min = static_cast<size_t>(PTHREAD_STACK_MIN);
-    if (sys_min > min_bytes) min_bytes = sys_min;
+    const long sys_min_raw = static_cast<long>(PTHREAD_STACK_MIN);
+    if (sys_min_raw > 0 && static_cast<size_t>(sys_min_raw) > min_bytes) {
+        min_bytes = static_cast<size_t>(sys_min_raw);
+    }
 #endif
-    return std::max(requested, min_bytes);
+    static const size_t page_size = []() noexcept -> size_t {
+#ifdef _SC_PAGESIZE
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        if (ps > 0) return static_cast<size_t>(ps);
+#endif
+        return 4096;
+    }();
+    size_t bytes = std::max(requested, min_bytes);
+    if (page_size > 1) {
+        const size_t rem = bytes % page_size;
+        if (rem != 0 && bytes <= static_cast<size_t>(-1) - (page_size - rem)) {
+            bytes += (page_size - rem);
+        }
+    }
+    return bytes;
 }
 
 template <typename Fn>
@@ -107,9 +128,9 @@ inline void spawn_detached_worker(Fn&& fn,
     pthread_attr_t attr;
     if (::pthread_attr_init(&attr) == 0) {
         (void)::pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        (void)::pthread_attr_setstacksize(&attr, clamp_worker_stack_bytes(stack_bytes));
+        int stack_rc = ::pthread_attr_setstacksize(&attr, clamp_worker_stack_bytes(stack_bytes));
         pthread_t tid{};
-        int rc = ::pthread_create(&tid, &attr, entry, task);
+        int rc = (stack_rc == 0) ? ::pthread_create(&tid, &attr, entry, task) : stack_rc;
         ::pthread_attr_destroy(&attr);
         if (rc == 0) return;
     }
@@ -126,44 +147,82 @@ public:
     template <typename Fn>
     explicit CompactThread(Fn&& fn, size_t stack_bytes = kDefaultWorkerStackBytes) {
         using Task = std::decay_t<Fn>;
-        auto* task = new Task(std::forward<Fn>(fn));
-        auto entry = +[](void* raw) -> void* {
-            std::unique_ptr<Task> owned(static_cast<Task*>(raw));
-            (*owned)();
+        struct TaskState final : State {
+            std::optional<Task> task;
+            explicit TaskState(Fn&& f) : task(std::in_place, std::forward<Fn>(f)) {}
+        };
+
+        auto* ts = new TaskState(std::forward<Fn>(fn));
+        state_.store(ts, std::memory_order_release);
+
+        auto run_child = [](TaskState* self) {
+            current_thread_state() = self;
+            while (self->launch_state.load(std::memory_order_acquire) == 0) {
+                ::sched_yield();
+            }
+            struct ExitGuard {
+                TaskState* s;
+                ~ExitGuard() {
+                    s->task.reset();
+                    current_thread_state() = nullptr;
+                    s->release();
+                }
+            } guard{self};
+            (*self->task)();
+        };
+
+        auto pthread_entry = +[](void* raw) -> void* {
+            auto* self = static_cast<TaskState*>(raw);
+            current_thread_state() = self;
+            while (self->launch_state.load(std::memory_order_acquire) == 0) {
+                ::sched_yield();
+            }
+            struct ExitGuard {
+                TaskState* s;
+                ~ExitGuard() {
+                    s->task.reset();
+                    current_thread_state() = nullptr;
+                    s->release();
+                }
+            } guard{self};
+            (*self->task)();
             return nullptr;
         };
 
         pthread_attr_t attr;
         if (::pthread_attr_init(&attr) == 0) {
-            (void)::pthread_attr_setstacksize(&attr, clamp_worker_stack_bytes(stack_bytes));
-            int rc = ::pthread_create(&tid_, &attr, entry, task);
+            int stack_rc =
+                ::pthread_attr_setstacksize(&attr, clamp_worker_stack_bytes(stack_bytes));
+            int rc = (stack_rc == 0) ? ::pthread_create(&ts->tid, &attr, pthread_entry, ts)
+                                     : stack_rc;
             ::pthread_attr_destroy(&attr);
             if (rc == 0) {
-                has_pthread_ = true;
+                ts->launch_state.store(1, std::memory_order_release);
                 return;
             }
         }
-        std::unique_ptr<Task> fallback_owned(task);
-        fallback_ = std::thread(std::move(*fallback_owned));
+
+        try {
+            ts->fallback = std::thread(run_child, ts);
+            ts->launch_state.store(2, std::memory_order_release);
+        } catch (...) {
+            state_.store(nullptr, std::memory_order_relaxed);
+            delete ts;
+            throw;
+        }
     }
 
     CompactThread(const CompactThread&) = delete;
     CompactThread& operator=(const CompactThread&) = delete;
 
     CompactThread(CompactThread&& other) noexcept
-        : tid_(other.tid_),
-          has_pthread_(other.has_pthread_),
-          fallback_(std::move(other.fallback_)) {
-        other.has_pthread_ = false;
-    }
+        : state_(other.state_.exchange(nullptr, std::memory_order_acq_rel)) {}
 
     CompactThread& operator=(CompactThread&& other) noexcept {
         if (this != &other) {
             if (joinable()) std::terminate();
-            tid_ = other.tid_;
-            has_pthread_ = other.has_pthread_;
-            fallback_ = std::move(other.fallback_);
-            other.has_pthread_ = false;
+            State* next = other.state_.exchange(nullptr, std::memory_order_acq_rel);
+            state_.store(next, std::memory_order_release);
         }
         return *this;
     }
@@ -172,35 +231,65 @@ public:
         if (joinable()) std::terminate();
     }
 
-    bool joinable() const noexcept { return has_pthread_ || fallback_.joinable(); }
+    bool joinable() const noexcept {
+        return state_.load(std::memory_order_acquire) != nullptr;
+    }
 
     bool is_current_thread() const noexcept {
-        if (has_pthread_) return ::pthread_equal(tid_, ::pthread_self()) != 0;
-        return fallback_.joinable() && fallback_.get_id() == std::this_thread::get_id();
+        const State* s = state_.load(std::memory_order_acquire);
+        return s != nullptr && s == current_thread_state();
     }
 
     void join() {
-        if (has_pthread_) {
-            has_pthread_ = false;
-            (void)::pthread_join(tid_, nullptr);
-            return;
+        State* s = state_.load(std::memory_order_acquire);
+        if (s == nullptr) return;
+        const uint8_t mode = s->launch_state.load(std::memory_order_acquire);
+        if (mode == 1) {
+            (void)::pthread_join(s->tid, nullptr);
+        } else if (mode == 2 && s->fallback.joinable()) {
+            s->fallback.join();
         }
-        if (fallback_.joinable()) fallback_.join();
+        state_.store(nullptr, std::memory_order_release);
+        s->release();
     }
 
     void detach() {
-        if (has_pthread_) {
-            has_pthread_ = false;
-            (void)::pthread_detach(tid_);
-            return;
+        State* s = state_.exchange(nullptr, std::memory_order_acq_rel);
+        if (s == nullptr) return;
+        const uint8_t mode = s->launch_state.load(std::memory_order_acquire);
+        if (mode == 1) {
+            (void)::pthread_detach(s->tid);
+        } else if (mode == 2 && s->fallback.joinable()) {
+            s->fallback.detach();
         }
-        if (fallback_.joinable()) fallback_.detach();
+        s->release();
     }
 
 private:
-    pthread_t tid_{};
-    bool has_pthread_{false};
-    std::thread fallback_;
+    struct State {
+        // Initial refcount = 2: one owned by the CompactThread handle and one
+        // owned by the running child thread until it exits.
+        std::atomic<uint32_t> refs{2};
+        // 0 = launching, 1 = pthread_t ready, 2 = std::thread fallback ready.
+        std::atomic<uint8_t> launch_state{0};
+        pthread_t tid{};
+        std::thread fallback;
+
+        virtual ~State() = default;
+
+        void release() noexcept {
+            if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                delete this;
+            }
+        }
+    };
+
+    static const State*& current_thread_state() noexcept {
+        thread_local const State* current = nullptr;
+        return current;
+    }
+
+    std::atomic<State*> state_{nullptr};
 };
 
 }  // namespace kerlico

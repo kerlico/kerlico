@@ -1,7 +1,11 @@
 #include "kerlico/module/module.hpp"
 
-#include <fstream>
-#include <sstream>
+#include <cerrno>
+#include <fcntl.h>
+#include <stdexcept>
+#include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace kerlico {
 
@@ -64,12 +68,19 @@ uint16_t u16(const json& obj, const char* key, uint16_t fallback) {
         uint64_t v = it->get<uint64_t>();
         return (v <= 65535) ? static_cast<uint16_t>(v) : fallback;
     }
+    if (it->is_number_integer()) {
+        int64_t v = it->get<int64_t>();
+        return (v >= 0 && v <= 65535) ? static_cast<uint16_t>(v) : fallback;
+    }
     if (it->is_string()) {
-        try {
-            int v = std::stoi(it->get<std::string>());
-            if (v >= 0 && v <= 65535) return static_cast<uint16_t>(v);
-        } catch (...) {
+        const std::string s = it->get<std::string>();
+        if (s.empty() || s.size() > 5) return fallback;
+        uint32_t v = 0;
+        for (unsigned char c : s) {
+            if (c < '0' || c > '9') return fallback;
+            v = v * 10u + static_cast<uint32_t>(c - '0');
         }
+        if (v <= 65535u) return static_cast<uint16_t>(v);
     }
     return fallback;
 }
@@ -111,28 +122,39 @@ std::vector<std::string> str_list(const json& obj, const char* key, const char* 
 
 bool split_host_port(const std::string& target, std::string& host, uint16_t& port) {
     if (target.empty()) return false;
-    std::string port_text;
-    if (target.front() == '[') {
-        auto rb = target.find(']');
-        if (rb == std::string::npos || rb + 2 > target.size() || target[rb + 1] != ':') {
+    std::string_view sv(target);
+    std::string_view host_part;
+    std::string_view port_part;
+    if (sv.front() == '[') {
+        const size_t rb = sv.find(']');
+        if (rb == std::string_view::npos || rb + 2 > sv.size() || sv[rb + 1] != ':') {
             return false;
         }
-        host = target.substr(1, rb - 1);
-        port_text = target.substr(rb + 2);
+        host_part = sv.substr(1, rb - 1);
+        if (host_part.empty() || host_part.find('[') != std::string_view::npos ||
+            host_part.find(']') != std::string_view::npos) {
+            return false;
+        }
+        port_part = sv.substr(rb + 2);
     } else {
-        auto colon = target.rfind(':');
-        if (colon == std::string::npos) return false;
-        host = target.substr(0, colon);
-        port_text = target.substr(colon + 1);
+        const size_t first_colon = sv.find(':');
+        if (first_colon == std::string_view::npos) return false;
+        // Reject unbracketed IPv6 literals without a port (more than one ':').
+        if (sv.rfind(':') != first_colon) return false;
+        host_part = sv.substr(0, first_colon);
+        if (host_part.empty()) return false;
+        port_part = sv.substr(first_colon + 1);
     }
-    try {
-        int p = std::stoi(port_text);
-        if (p <= 0 || p > 65535) return false;
-        port = static_cast<uint16_t>(p);
-        return !host.empty();
-    } catch (...) {
-        return false;
+    if (port_part.empty() || port_part.size() > 5) return false;
+    uint32_t parsed_port = 0;
+    for (unsigned char c : port_part) {
+        if (c < '0' || c > '9') return false;
+        parsed_port = parsed_port * 10u + static_cast<uint32_t>(c - '0');
     }
+    if (parsed_port == 0 || parsed_port > 65535u) return false;
+    host.assign(host_part.data(), host_part.size());
+    port = static_cast<uint16_t>(parsed_port);
+    return true;
 }
 
 std::string strip_cidr_prefix(const std::string& ip_or_cidr) {
@@ -141,12 +163,49 @@ std::string strip_cidr_prefix(const std::string& ip_or_cidr) {
 }
 
 std::string pem_or_file(const std::string& text) {
-    if (text.empty() || text.find("-----BEGIN") != std::string::npos) return text;
-    std::ifstream in(text, std::ios::binary);
-    if (!in) return text;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
+    if (text.empty()) return {};
+    if (std::string_view(text).starts_with("-----BEGIN ")) return text;
+
+    constexpr off_t kMaxPemFileBytes = 16 * 1024 * 1024;
+    int open_flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(text.c_str(), open_flags);
+    if (fd < 0) {
+        throw std::runtime_error("PEM file cannot be opened");
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size > kMaxPemFileBytes) {
+        ::close(fd);
+        throw std::runtime_error("PEM file is empty or not a regular file");
+    }
+
+    std::string out;
+    out.reserve(static_cast<size_t>(st.st_size));
+    char buf[8192];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (out.size() + static_cast<size_t>(n) > static_cast<size_t>(kMaxPemFileBytes)) {
+                ::close(fd);
+                throw std::runtime_error("PEM file exceeds maximum allowed size");
+            }
+            out.append(buf, static_cast<size_t>(n));
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        ::close(fd);
+        throw std::runtime_error("failed to read PEM file");
+    }
+    ::close(fd);
+    if (out.empty()) {
+        throw std::runtime_error("PEM file is empty");
+    }
+    return out;
 }
 
 std::string setting(const Settings& s, const char* key, const char* alt_key) {

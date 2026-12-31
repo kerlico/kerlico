@@ -17,10 +17,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -28,7 +31,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#include <condition_variable>
 
 namespace kerlico {
 
@@ -70,7 +72,10 @@ public:
 
     void ensure_capacity(size_t min_cap, size_t preserve_bytes = 0) {
         if (min_cap <= cap_) return;
-        const size_t grown = (cap_ > 0) ? std::max(min_cap, cap_ * 2) : min_cap;
+        constexpr size_t kMaxAligned = std::numeric_limits<size_t>::max() & ~size_t(63u);
+        if (min_cap > kMaxAligned) throw std::bad_alloc();
+        const size_t doubled = (cap_ <= kMaxAligned / 2) ? (cap_ * 2) : kMaxAligned;
+        const size_t grown = (cap_ > 0) ? std::max(min_cap, doubled) : min_cap;
         const size_t aligned_cap = (grown + 63u) & ~size_t(63u);
         auto* next = static_cast<uint8_t*>(
             ::operator new[](aligned_cap, std::align_val_t{64}));
@@ -88,6 +93,8 @@ public:
             release();
             return;
         }
+        constexpr size_t kMaxAligned = std::numeric_limits<size_t>::max() & ~size_t(63u);
+        if (target_cap > kMaxAligned) return;
         const size_t aligned_cap = (target_cap + 63u) & ~size_t(63u);
         if (aligned_cap >= cap_) return;
         auto* next = static_cast<uint8_t*>(
@@ -124,10 +131,10 @@ public:
     SmallVec& operator=(const SmallVec&) = delete;
 
     T* data() noexcept {
-        return heap_ != nullptr ? heap_ : reinterpret_cast<T*>(storage_);
+        return heap_ != nullptr ? heap_ : std::launder(reinterpret_cast<T*>(storage_));
     }
     const T* data() const noexcept {
-        return heap_ != nullptr ? heap_ : reinterpret_cast<const T*>(storage_);
+        return heap_ != nullptr ? heap_ : std::launder(reinterpret_cast<const T*>(storage_));
     }
     size_t size() const noexcept { return size_; }
     size_t capacity() const noexcept { return cap_; }
@@ -153,33 +160,45 @@ public:
 
     void reserve(size_t need) {
         if (need <= cap_) return;
-        size_t next_cap = cap_ * 2;
-        while (next_cap < need) next_cap *= 2;
+        const size_t next_cap = compute_next_cap(need);
         auto* next_buf = static_cast<T*>(
             ::operator new[](next_cap * sizeof(T), std::align_val_t{alignof(T)}));
-        T* cur = data();
-        if constexpr (std::is_trivially_copyable_v<T>) {
-            if (size_ > 0) std::memcpy(next_buf, cur, size_ * sizeof(T));
-        } else {
-            for (size_t i = 0; i < size_; ++i) {
-                new (next_buf + i) T(std::move(cur[i]));
-                cur[i].~T();
-            }
-        }
-        if (heap_ != nullptr) {
-            ::operator delete[](heap_, std::align_val_t{alignof(T)});
-        }
-        heap_ = next_buf;
-        cap_ = next_cap;
+        relocate_into(next_buf, next_cap);
     }
 
     template <typename... Args>
     T& emplace_back(Args&&... args) {
-        if (size_ == cap_) reserve(cap_ + 1);
-        T* slot = data() + size_;
-        new (slot) T(std::forward<Args>(args)...);
+        if (size_ == cap_) {
+            constexpr size_t kMaxCap = std::numeric_limits<size_t>::max() / sizeof(T);
+            if (cap_ >= kMaxCap) throw std::bad_alloc();
+            const size_t next_cap = compute_next_cap(cap_ + 1);
+            auto* next_buf = static_cast<T*>(
+                ::operator new[](next_cap * sizeof(T), std::align_val_t{alignof(T)}));
+            // Construct the new element BEFORE moving/freeing old storage so
+            // self-aliasing calls like `v.push_back(v[0])` never read freed memory.
+            try {
+                new (static_cast<void*>(next_buf + size_)) T(std::forward<Args>(args)...);
+            } catch (...) {
+                ::operator delete[](next_buf, std::align_val_t{alignof(T)});
+                throw;
+            }
+            try {
+                relocate_into(next_buf, next_cap);
+            } catch (...) {
+                if constexpr (!std::is_trivially_destructible_v<T>) {
+                    std::launder(next_buf + size_)->~T();
+                }
+                throw;
+            }
+            ++size_;
+            return *std::launder(heap_ + (size_ - 1));
+        }
+        void* raw_slot = (heap_ != nullptr)
+                             ? static_cast<void*>(heap_ + size_)
+                             : static_cast<void*>(storage_ + size_ * sizeof(T));
+        T* constructed = new (raw_slot) T(std::forward<Args>(args)...);
         ++size_;
-        return *slot;
+        return *constructed;
     }
 
     void push_back(const T& v) { emplace_back(v); }
@@ -194,6 +213,50 @@ public:
     }
 
 private:
+    size_t compute_next_cap(size_t need) const {
+        constexpr size_t kMaxCap = std::numeric_limits<size_t>::max() / sizeof(T);
+        if (need > kMaxCap) throw std::bad_alloc();
+        size_t next_cap = cap_;
+        while (next_cap < need) {
+            if (next_cap > kMaxCap / 2) {
+                next_cap = need;
+                break;
+            }
+            next_cap *= 2;
+        }
+        return next_cap;
+    }
+
+    void relocate_into(T* next_buf, size_t next_cap) {
+        T* cur = data();
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            if (size_ > 0) std::memcpy(next_buf, cur, size_ * sizeof(T));
+        } else {
+            size_t moved = 0;
+            try {
+                for (; moved < size_; ++moved) {
+                    new (static_cast<void*>(next_buf + moved)) T(std::move_if_noexcept(cur[moved]));
+                }
+            } catch (...) {
+                if constexpr (!std::is_trivially_destructible_v<T>) {
+                    for (size_t j = 0; j < moved; ++j) {
+                        std::launder(next_buf + j)->~T();
+                    }
+                }
+                ::operator delete[](next_buf, std::align_val_t{alignof(T)});
+                throw;
+            }
+            if constexpr (!std::is_trivially_destructible_v<T>) {
+                for (size_t i = 0; i < size_; ++i) cur[i].~T();
+            }
+        }
+        if (heap_ != nullptr) {
+            ::operator delete[](heap_, std::align_val_t{alignof(T)});
+        }
+        heap_ = next_buf;
+        cap_ = next_cap;
+    }
+
     void destroy_all() noexcept {
         clear();
         if (heap_ != nullptr) {
@@ -237,7 +300,11 @@ class FlatHashMap {
 public:
     FlatHashMap() = default;
     explicit FlatHashMap(size_t initial_cap) {
-        if (initial_cap > 0) rehash(next_pow2(std::max<size_t>(8, initial_cap * 2)));
+        if (initial_cap > 0) {
+            constexpr size_t kMaxHalf = (std::numeric_limits<size_t>::max() >> 2);
+            if (initial_cap > kMaxHalf) throw std::bad_alloc();
+            rehash(next_pow2(std::max<size_t>(8, initial_cap * 2)));
+        }
     }
     ~FlatHashMap() { clear_and_free(); }
 
@@ -335,22 +402,27 @@ public:
     bool erase(const K& key) noexcept {
         if (size_ == 0) return false;
         const size_t mask = cap_ - 1;
-        size_t idx = hash_(key) & mask;
-        for (;;) {
-            Slot& s = slots_[idx];
-            if (s.state == State::Empty) return false;
-            if (s.state == State::Full && eq_(s.ptr()->first, key)) {
-                s.destroy();
-                --size_;
-                ++tombs_;
-                if (cap_ >= 64 && size_ == 0) {
-                    clear();
-                } else if (tombs_ * 4 > cap_) {
-                    rehash(cap_);
+        size_t idx = 0;
+        try {
+            idx = hash_(key) & mask;
+            for (;;) {
+                Slot& s = slots_[idx];
+                if (s.state == State::Empty) return false;
+                if (s.state == State::Full && eq_(s.ptr()->first, key)) {
+                    s.destroy();
+                    --size_;
+                    ++tombs_;
+                    if (size_ == 0) {
+                        clear();
+                    } else if (tombs_ * 4 > cap_) {
+                        try_rehash_noexcept(cap_);
+                    }
+                    return true;
                 }
-                return true;
+                idx = (idx + 1) & mask;
             }
-            idx = (idx + 1) & mask;
+        } catch (...) {
+            return false;
         }
     }
 
@@ -404,22 +476,27 @@ public:
         if (size_ == 0) {
             clear();
         } else if (tombs_ * 4 > cap_) {
-            rehash(cap_);
+            try_rehash_noexcept(cap_);
         }
     }
 
 private:
-    static size_t next_pow2(size_t n) noexcept {
-        size_t p = 8;
-        while (p < n) p <<= 1;
-        return p;
+    static size_t next_pow2(size_t n) {
+        constexpr size_t kMaxPow2 = (std::numeric_limits<size_t>::max() >> 1) + 1;
+        if (n > kMaxPow2) throw std::bad_alloc();
+        return std::bit_ceil(std::max<size_t>(8, n));
     }
 
     void ensure_space() {
         if (cap_ == 0) {
             rehash(16);
-        } else if ((size_ + tombs_ + 1) * 10 >= cap_ * 7) {
-            size_t target = (size_ * 2 >= cap_) ? (cap_ * 2) : cap_;
+        } else if ((size_ + tombs_ + 1) >= (cap_ * 7) / 10) {
+            size_t target = cap_;
+            if (size_ * 2 >= cap_) {
+                constexpr size_t kMaxPow2 = (std::numeric_limits<size_t>::max() >> 1) + 1;
+                if (cap_ >= kMaxPow2) throw std::bad_alloc();
+                target = cap_ * 2;
+            }
             rehash(std::max<size_t>(16, target));
         }
     }
@@ -443,6 +520,44 @@ private:
         slots_ = next;
         cap_ = new_cap;
         tombs_ = 0;
+    }
+
+    void try_rehash_noexcept(size_t new_cap) noexcept {
+        if constexpr (std::is_nothrow_move_constructible_v<std::pair<K, V>>) {
+            auto* next = new (std::nothrow) Slot[new_cap];
+            if (next == nullptr) return;
+            if constexpr (!noexcept(hash_(std::declval<const K&>()))) {
+                try {
+                    if (slots_ != nullptr) {
+                        for (size_t i = 0; i < cap_; ++i) {
+                            if (slots_[i].state == State::Full) {
+                                (void)hash_(slots_[i].ptr()->first);
+                            }
+                        }
+                    }
+                } catch (...) {
+                    delete[] next;
+                    return;
+                }
+            }
+            const size_t mask = new_cap - 1;
+            if (slots_ != nullptr) {
+                for (size_t i = 0; i < cap_; ++i) {
+                    if (slots_[i].state == State::Full) {
+                        auto* kv = slots_[i].ptr();
+                        size_t idx = hash_(kv->first) & mask;
+                        while (next[idx].state == State::Full) idx = (idx + 1) & mask;
+                        new (next[idx].storage) std::pair<K, V>(std::move(*kv));
+                        next[idx].state = State::Full;
+                        kv->~pair();
+                    }
+                }
+                delete[] slots_;
+            }
+            slots_ = next;
+            cap_ = new_cap;
+            tombs_ = 0;
+        }
     }
 
     void clear_and_free() noexcept {
@@ -541,8 +656,13 @@ public:
         if (size_ > 0) return;
         if (max_keep_cap == 0) {
             release();
-        } else if (cap_ > max_keep_cap) {
-            shrink_to(max_keep_cap);
+            return;
+        }
+        constexpr size_t kMaxPow2 = (std::numeric_limits<size_t>::max() >> 1) + 1;
+        if (max_keep_cap > kMaxPow2) return;
+        const size_t target_cap = std::bit_ceil(std::max<size_t>(max_keep_cap, 64));
+        if (cap_ > target_cap) {
+            shrink_to(target_cap);
             idle_drains_ = 0;
         }
     }
@@ -566,9 +686,14 @@ public:
 private:
     void ensure_free(size_t extra) {
         if (cap_ - size_ >= extra) return;
-        size_t need = size_ + extra;
-        size_t next_cap = std::max<size_t>(16384, cap_ == 0 ? 16384 : cap_ * 2);
-        while (next_cap < need) next_cap <<= 1;
+        if (extra > std::numeric_limits<size_t>::max() - size_) throw std::bad_alloc();
+        const size_t need = size_ + extra;
+        constexpr size_t kMaxPow2 = (std::numeric_limits<size_t>::max() >> 1) + 1;
+        if (need > kMaxPow2) throw std::bad_alloc();
+        size_t next_cap = std::max<size_t>(16384, std::bit_ceil(need));
+        if (cap_ > 0 && cap_ <= kMaxPow2 / 2) {
+            next_cap = std::max(next_cap, cap_ * 2);
+        }
         auto* next = static_cast<uint8_t*>(
             ::operator new[](next_cap, std::align_val_t{64}));
         if (size_ > 0 && buf_ != nullptr) {
@@ -588,12 +713,21 @@ private:
     }
 
     void shrink_to(size_t target_cap) noexcept {
-        if (cap_ <= target_cap || size_ > 0) return;
+        if (size_ > 0) return;
+        if (target_cap == 0) {
+            release();
+            return;
+        }
+        constexpr size_t kMaxPow2 = (std::numeric_limits<size_t>::max() >> 1) + 1;
+        if (target_cap > kMaxPow2) return;
+        const size_t pow2_cap = std::bit_ceil(std::max<size_t>(target_cap, 64));
+        if (cap_ <= pow2_cap) return;
         auto* next = static_cast<uint8_t*>(
-            ::operator new[](target_cap, std::align_val_t{64}));
+            ::operator new[](pow2_cap, std::align_val_t{64}, std::nothrow));
+        if (next == nullptr) return;
         ::operator delete[](buf_, std::align_val_t{64});
         buf_ = next;
-        cap_ = target_cap;
+        cap_ = pow2_cap;
         head_ = 0;
     }
 
@@ -608,7 +742,8 @@ private:
 
 class CompactWorkerPool {
 public:
-    explicit CompactWorkerPool(size_t max_workers = 64) : max_workers_(max_workers) {}
+    explicit CompactWorkerPool(size_t max_workers = 64)
+        : max_workers_(std::max<size_t>(1, max_workers)) {}
 
     ~CompactWorkerPool() { shutdown(); }
 
@@ -629,7 +764,12 @@ public:
             queue_.push_back(std::move(task));
             if (queue_.size() > idle_workers_ && total_workers_ < max_workers_) {
                 ++total_workers_;
+                ++spawning_;
                 spawn = true;
+            } else {
+                // Use notify_all() (`pthread_cond_broadcast`) while holding mu_ to
+                // avoid glibc BZ #25847 lost wakeups and prevent cv_ UAF on shutdown.
+                cv_.notify_all();
             }
         }
         if (spawn) {
@@ -638,7 +778,12 @@ public:
                 t = CompactThread([this]() { worker_loop(); });
             } catch (...) {
                 std::lock_guard<std::mutex> lock(mu_);
+                if (spawning_ > 0) --spawning_;
                 if (total_workers_ > 0) --total_workers_;
+                if (stopping_) {
+                    if (spawning_ == 0) cv_.notify_all();
+                    return;
+                }
                 if (total_workers_ > 0) {
                     cv_.notify_all();
                 } else if (!queue_.empty()) {
@@ -647,29 +792,52 @@ public:
                 }
                 return;
             }
-            std::lock_guard<std::mutex> lock(mu_);
-            threads_.push_back(std::move(t));
-        } else {
-            // Use notify_all() (`pthread_cond_broadcast`) to avoid glibc 2.25..2.35
-            // (RHEL 8/9, Ubuntu 20.04/22.04) `pthread_cond_signal` G1/G2 lost wakeup
-            // (glibc BZ #25847) under rapid LIFO worker reuse.
-            cv_.notify_all();
+
+            bool join_inline = false;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!stopping_) {
+                    threads_.push_back(std::move(t));
+                    --spawning_;
+                } else {
+                    // shutdown() is waiting on `spawning_ == 0`; wake the new worker
+                    // and join it before releasing our `spawning_` hold.
+                    join_inline = true;
+                    cv_.notify_all();
+                }
+            }
+            if (join_inline) {
+                if (t.joinable()) t.join();
+                std::lock_guard<std::mutex> lock(mu_);
+                --spawning_;
+                if (spawning_ == 0) cv_.notify_all();
+            }
         }
     }
 
     void shutdown() {
         std::vector<CompactThread> to_join;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (stopping_) return;
+            std::unique_lock<std::mutex> lock(mu_);
+            if (stopping_) {
+                cv_.wait(lock, [&]() { return shutdown_done_; });
+                return;
+            }
             stopping_ = true;
             inflight_.fetch_sub(queue_.size(), std::memory_order_relaxed);
             queue_.clear();
+            cv_.notify_all();
+            cv_.wait(lock, [&]() { return spawning_ == 0; });
             to_join.swap(threads_);
         }
         cv_.notify_all();
         for (auto& t : to_join) {
             if (t.joinable()) t.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            shutdown_done_ = true;
+            cv_.notify_all();
         }
     }
 
@@ -687,8 +855,11 @@ private:
                 task = std::move(queue_.back());
                 queue_.pop_back();
             }
+            struct InflightGuard {
+                std::atomic<size_t>& ctr;
+                ~InflightGuard() { ctr.fetch_sub(1, std::memory_order_relaxed); }
+            } guard{inflight_};
             if (task) task();
-            inflight_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
 
@@ -697,8 +868,10 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     bool stopping_{false};
+    bool shutdown_done_{false};
     size_t total_workers_{0};
     size_t idle_workers_{0};
+    size_t spawning_{0};
     std::vector<std::function<void()>> queue_;
     std::vector<CompactThread> threads_;
 };
