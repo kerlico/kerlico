@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <random>
 #include <set>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -2377,6 +2378,7 @@ struct BgpEngine::NeighborSession {
 
     std::chrono::steady_clock::time_point last_valid_bgp_rx{};
     std::chrono::steady_clock::time_point last_bgp_tx{};
+    std::chrono::milliseconds keepalive_wait_dur{0};
     std::chrono::steady_clock::time_point idle_hold_until{};
 
     std::vector<uint8_t> rx_buf;
@@ -3303,6 +3305,7 @@ void BgpEngine::handle_open_frame(NeighborSession& sess,
     const auto ka = encode_bgp_keepalive();
     sess.tx_buf.insert(sess.tx_buf.end(), ka.begin(), ka.end());
     sess.last_bgp_tx = now;
+    sess.keepalive_wait_dur = std::chrono::milliseconds(0);
     flush_session_tx(sess);
 }
 
@@ -3520,11 +3523,20 @@ void BgpEngine::check_session_timers(NeighborSession& sess,
     }
 
     if (sess.state == BgpFsmState::Established && sess.negotiated_keepalive_sec > 0) {
-        const auto ka_dur = std::chrono::seconds(sess.negotiated_keepalive_sec);
-        if (now - sess.last_bgp_tx >= ka_dur) {
+        // RFC 4271 §10: jitter each Keepalive interval uniformly in [0.75, 1.00] * KeepaliveTime
+        // to prevent periodic heartbeat synchronization across idle links.
+        if (sess.keepalive_wait_dur.count() <= 0) {
+            thread_local std::mt19937_64 rng{std::random_device{}()};
+            const int64_t base_ms = int64_t(sess.negotiated_keepalive_sec) * 1000;
+            const int64_t lo_ms = std::max<int64_t>(1, (base_ms * 75) / 100);
+            std::uniform_int_distribution<int64_t> dist(lo_ms, std::max<int64_t>(lo_ms, base_ms));
+            sess.keepalive_wait_dur = std::chrono::milliseconds(dist(rng));
+        }
+        if (now - sess.last_bgp_tx >= sess.keepalive_wait_dur) {
             const auto ka = encode_bgp_keepalive();
             sess.tx_buf.insert(sess.tx_buf.end(), ka.begin(), ka.end());
             sess.last_bgp_tx = now;
+            sess.keepalive_wait_dur = std::chrono::milliseconds(0);
             flush_session_tx(sess);
         }
     }
@@ -3613,13 +3625,13 @@ bool BgpEngine::validate_import_route_locked(const NeighborSession& sess,
     if (local_vll_.valid() && route.next_hop == local_vll_) {
         return false;
     }
-    for (const auto& tun_cidr : config_.tun.addresses) {
-        if (route.next_hop == tun_cidr.network) return false;
+    for (const auto& local_cidr : config_.effective_local_addresses()) {
+        if (route.next_hop == local_cidr.network) return false;
         // Reject learned prefixes that hijack a local interface address (except `/0` default).
-        if (prefix.prefix > 0 && prefix.network.family == tun_cidr.network.family) {
-            const ip_stack::IpCidr local_net = canonicalize_cidr(tun_cidr);
+        if (prefix.prefix > 0 && prefix.network.family == local_cidr.network.family) {
+            const ip_stack::IpCidr local_net = canonicalize_cidr(local_cidr);
             if (prefix == local_net ||
-                (prefix.prefix >= local_net.prefix && prefix.contains(tun_cidr.network))) {
+                (prefix.prefix >= local_net.prefix && prefix.contains(local_cidr.network))) {
                 return false;
             }
         }
@@ -3825,8 +3837,9 @@ void BgpEngine::recompute_routing_locked() {
     routing_dirty_ = false;
     std::map<ip_stack::IpCidr, std::vector<ResolvedCandidate>, IpCidrLess> candidates_by_prefix;
 
-    // 1. Originate `config_.networks` ONLY while a local delivery path (`tun.enabled`) exists.
-    if (config_.tun.enabled) {
+    // 1. Originate `config_.networks` while a local delivery path (`tun`, `egress`, or
+    //    `service_stack`) is active.
+    if (config_.has_local_delivery()) {
         for (const auto& raw_net : config_.networks) {
             const ip_stack::IpCidr net = canonicalize_cidr(raw_net);
             if (!net.network.valid() || is_bogon_or_reserved_nlri(net)) continue;
@@ -3975,8 +3988,8 @@ void BgpEngine::recompute_routing_locked() {
 
     std::optional<ip_stack::IpAddr> icmp_v4;
     std::optional<ip_stack::IpAddr> icmp_v6;
-    if (config_.tun.enabled) {
-        for (const auto& addr_cidr : config_.tun.addresses) {
+    if (config_.has_local_delivery()) {
+        for (const auto& addr_cidr : config_.effective_local_addresses()) {
             if (!addr_cidr.network.valid()) continue;
             if (addr_cidr.network.is_v4() && !icmp_v4.has_value()) {
                 icmp_v4 = addr_cidr.network;
@@ -3986,7 +3999,7 @@ void BgpEngine::recompute_routing_locked() {
                 icmp_v6 = addr_cidr.network;
             }
 
-            // Local TUN host `/32` or `/128` route + connected TUN subnet.
+            // Local interface host `/32` or `/128` route + connected subnet.
             FibRouteEntry host_entry;
             host_entry.disposition = FibDisposition::LocalTun;
             host_entry.prefix =
@@ -4111,7 +4124,10 @@ void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
 
                 // Pure transit router suppresses any route it cannot forward.
                 if (best.disposition == FibDisposition::Drop) continue;
-                if (!config_.tun.enabled && best.disposition != FibDisposition::PeerLink) continue;
+                if (!config_.has_local_delivery() &&
+                    best.disposition != FibDisposition::PeerLink) {
+                    continue;
+                }
 
                 // Split horizon: never export a route back to the neighbor it was learned from.
                 if (!best.is_local_origin && best.source_neighbor_id == target.id) continue;
@@ -4482,6 +4498,141 @@ std::vector<LocRibEntrySnapshot> BgpEngine::loc_rib_snapshot() const {
 
 // --------------------------------------------------------- OverlayRouter ---
 
+/// Client-only user-space L3/L4 adapter (`new_flow_fn = nullptr`) allowing `PortForwardManager`
+/// to inject forwarded TCP/UDP packets directly into `FibRouter` without crossing the host OS
+/// `TUN` descriptor. Intercepts return packets matching tracked port-forward 5-tuples while
+/// passing all other `LocalTun` packets straight through to `inner_tun_`.
+class OverlayRouter::OverlayForwardClientTun final : public TunDevice {
+public:
+    OverlayForwardClientTun(std::string name,
+                            uint16_t mtu,
+                            std::shared_ptr<TunDevice> inner_tun)
+        : name_(std::move(name)),
+          mtu_(mtu),
+          inner_tun_(std::move(inner_tun)) {
+        stack_ = std::make_unique<ip_stack::UserSpaceStack>(
+            mtu_,
+            [this](uint64_t, std::vector<uint8_t> ip_pkt) {
+                this->emit_to_router(ip_pkt);
+            },
+            nullptr);
+
+        tick_thread_ = CompactThread([this]() { this->tick_loop(); });
+    }
+
+    ~OverlayForwardClientTun() override {
+        stop();
+    }
+
+    uint16_t mtu() const override { return inner_tun_ ? inner_tun_->mtu() : mtu_; }
+
+    size_t read_packet(std::span<uint8_t> out) override {
+        return inner_tun_ ? inner_tun_->read_packet(out) : 0;
+    }
+
+    bool write_packet(std::span<const uint8_t> ip_packet) override {
+        if (stopped_.load(std::memory_order_acquire) || ip_packet.empty()) return false;
+        if (stack_->consume_if_tracked(0, ip_packet.data(), ip_packet.size())) {
+            return true;
+        }
+        if (inner_tun_) {
+            return inner_tun_->write_packet(ip_packet);
+        }
+        // Handle ICMP Echo ping replies when `tun.enabled == false` while rejecting unsolicited L4.
+        stack_->receive_ip_packet(0, ip_packet.data(), ip_packet.size());
+        return true;
+    }
+
+    void set_packet_sink(PacketSinkFn sink) override {
+        {
+            std::lock_guard<std::mutex> lock(sink_mutex_);
+            router_sink_ = sink;
+        }
+        if (inner_tun_) {
+            inner_tun_->set_packet_sink(std::move(sink));
+        }
+    }
+
+    std::string interface_name() const override {
+        return inner_tun_ ? inner_tun_->interface_name() : name_;
+    }
+
+    void stop() override {
+        if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+        {
+            std::lock_guard<std::mutex> lock(sink_mutex_);
+            router_sink_ = {};
+        }
+        {
+            std::lock_guard<std::mutex> lock(tick_mutex_);
+            tick_stop_ = true;
+        }
+        tick_cv_.notify_all();
+        if (tick_thread_.joinable()) {
+            tick_thread_.join();
+        }
+        if (stack_) {
+            stack_->close_all();
+        }
+        if (inner_tun_) {
+            inner_tun_->stop();
+        }
+    }
+
+    std::shared_ptr<ip_stack::TunnelStream> dial_tcp(const ip_stack::IpAddr& local_ip,
+                                                     const ip_stack::IpAddr& target_ip,
+                                                     uint16_t target_port,
+                                                     int connect_timeout_ms) {
+        if (stopped_.load(std::memory_order_acquire) || !stack_) return nullptr;
+        return stack_->dial_tcp(local_ip, target_ip, target_port, connect_timeout_ms);
+    }
+
+    std::shared_ptr<ip_stack::TunnelStream> open_udp(const ip_stack::IpAddr& local_ip,
+                                                     const ip_stack::IpAddr& target_ip,
+                                                     uint16_t target_port) {
+        if (stopped_.load(std::memory_order_acquire) || !stack_) return nullptr;
+        return stack_->open_udp(local_ip, target_ip, target_port);
+    }
+
+private:
+    void emit_to_router(std::span<const uint8_t> pkt) {
+        PacketSinkFn sink;
+        {
+            std::lock_guard<std::mutex> lock(sink_mutex_);
+            sink = router_sink_;
+        }
+        if (sink) {
+            sink(pkt);
+        }
+    }
+
+    void tick_loop() {
+        std::unique_lock<std::mutex> lock(tick_mutex_);
+        while (!tick_stop_) {
+            tick_cv_.wait_for(lock, std::chrono::milliseconds(10),
+                              [this]() { return tick_stop_; });
+            if (tick_stop_) break;
+            lock.unlock();
+            if (stack_) stack_->tick();
+            lock.lock();
+        }
+    }
+
+    std::string name_;
+    uint16_t mtu_{1360};
+    std::shared_ptr<TunDevice> inner_tun_;
+    std::unique_ptr<ip_stack::UserSpaceStack> stack_;
+
+    std::mutex sink_mutex_;
+    PacketSinkFn router_sink_;
+
+    std::mutex tick_mutex_;
+    std::condition_variable tick_cv_;
+    bool tick_stop_{false};
+    CompactThread tick_thread_;
+    std::atomic<bool> stopped_{false};
+};
+
 OverlayRouter::OverlayRouter(RouterConfig config)
     : OverlayRouter(std::move(config), Options{}) {}
 
@@ -4492,6 +4643,79 @@ OverlayRouter::OverlayRouter(RouterConfig config, Options options)
 
 OverlayRouter::~OverlayRouter() {
     stop();
+}
+
+std::shared_ptr<ip_stack::TunnelStream> OverlayRouter::dial_overlay_tcp(
+    const ip_stack::IpAddr& target_ip,
+    uint16_t target_port,
+    int connect_timeout_ms) {
+    if (!started_.load(std::memory_order_acquire) ||
+        stopped_.load(std::memory_order_acquire) ||
+        !forward_tun_ || !target_ip.valid() || target_port == 0) {
+        return nullptr;
+    }
+    const auto& src = target_ip.is_v4() ? local_v4_ : local_v6_;
+    if (!src.has_value()) return nullptr;
+    return forward_tun_->dial_tcp(*src, target_ip, target_port, connect_timeout_ms);
+}
+
+std::shared_ptr<ip_stack::TunnelStream> OverlayRouter::open_overlay_udp(
+    const ip_stack::IpAddr& target_ip,
+    uint16_t target_port) {
+    if (!started_.load(std::memory_order_acquire) ||
+        stopped_.load(std::memory_order_acquire) ||
+        !forward_tun_ || !target_ip.valid() || target_port == 0) {
+        return nullptr;
+    }
+    const auto& src = target_ip.is_v4() ? local_v4_ : local_v6_;
+    if (!src.has_value()) return nullptr;
+    return forward_tun_->open_udp(*src, target_ip, target_port);
+}
+
+std::shared_ptr<ip_stack::TunnelStream> OverlayRouter::dial_overlay_candidates(
+    const std::vector<std::string>& v4_ips,
+    const std::vector<std::string>& v6_ips,
+    uint16_t target_port,
+    Transport transport,
+    int connect_timeout_ms) {
+    if (!started_.load(std::memory_order_acquire) ||
+        stopped_.load(std::memory_order_acquire) ||
+        !forward_tun_ || target_port == 0) {
+        return nullptr;
+    }
+    auto fib = current_fib();
+    if (!fib) return nullptr;
+
+    std::vector<ip_stack::IpAddr> candidates;
+    auto push_candidates = [&](const std::vector<std::string>& list, bool want_v4) {
+        const auto& local_src = want_v4 ? local_v4_ : local_v6_;
+        if (!local_src.has_value()) return;
+        for (const auto& s : list) {
+            auto ip = ip_stack::IpAddr::parse(s);
+            if (!ip.has_value() || ip->is_v4() != want_v4) continue;
+            if (is_unspecified_addr(*ip) || is_loopback_addr(*ip) ||
+                is_multicast_or_broadcast_addr(*ip) || is_link_local_v6(*ip)) {
+                continue;
+            }
+            const FibRouteEntry* route = fib->lookup(*ip);
+            // Forward strictly to remote BGP peer routes (`PeerLink`), never local/drop.
+            if (!route || route->disposition != FibDisposition::PeerLink) continue;
+            candidates.push_back(*ip);
+        }
+    };
+    push_candidates(v4_ips, true);
+    push_candidates(v6_ips, false);
+
+    for (const auto& dst_ip : candidates) {
+        if (transport == Transport::Tcp) {
+            auto s = dial_overlay_tcp(dst_ip, target_port, connect_timeout_ms);
+            if (s) return s;
+        } else {
+            auto s = open_overlay_udp(dst_ip, target_port);
+            if (s) return s;
+        }
+    }
+    return nullptr;
 }
 
 bool OverlayRouter::add_peer_link(const std::string& link_name,
@@ -4524,20 +4748,48 @@ bool OverlayRouter::start(std::string& error) {
     if (started_.load(std::memory_order_acquire)) return true;
     if (!validate_router_config(config_, error)) return false;
 
-    // 1. Setup TUN device (`MemoryTunDevice` when `tun.enabled == false` or custom injected;
+    local_v4_.reset();
+    local_v6_.reset();
+    for (const auto& cidr : config_.effective_local_addresses()) {
+        if (!cidr.network.valid()) continue;
+        if (cidr.network.is_v4() && !local_v4_.has_value()) {
+            local_v4_ = cidr.network;
+        } else if (cidr.network.is_v6() && !is_link_local_v6(cidr.network) &&
+                   !local_v6_.has_value()) {
+            local_v6_ = cidr.network;
+        }
+    }
+
+    if (config_.forward_client_enabled && !local_v4_.has_value() && !local_v6_.has_value()) {
+        error = "BGP port forwarding requires at least one local BGP interface or network address";
+        return false;
+    }
+
+    // 1. Setup base TUN device (`MemoryTunDevice` when `tun.enabled == false` or custom injected;
     //    OS kernel TUN when `tun.enabled == true` and no custom TUN was injected).
+    std::shared_ptr<TunDevice> base_tun;
     if (options_.custom_tun) {
-        tun_ = options_.custom_tun;
-        memory_tun_ = std::dynamic_pointer_cast<MemoryTunDevice>(tun_);
+        base_tun = options_.custom_tun;
+        memory_tun_ = std::dynamic_pointer_cast<MemoryTunDevice>(base_tun);
     } else if (config_.tun.enabled) {
         auto os_tun = create_os_tun(config_.tun, error);
         if (!os_tun) return false;
-        tun_ = std::shared_ptr<TunDevice>(std::move(os_tun));
-        config_.tun.name = tun_->interface_name();
-    } else {
+        base_tun = std::shared_ptr<TunDevice>(std::move(os_tun));
+        config_.tun.name = base_tun->interface_name();
+    } else if (!config_.forward_client_enabled) {
         memory_tun_ = std::make_shared<MemoryTunDevice>(
             config_.tun.name.empty() ? "memtun0" : config_.tun.name, config_.tun.mtu);
-        tun_ = memory_tun_;
+        base_tun = memory_tun_;
+    }
+
+    if (config_.forward_client_enabled) {
+        forward_tun_ = std::make_shared<OverlayForwardClientTun>(
+            config_.tun.name.empty() ? "fwd0" : config_.tun.name,
+            config_.tun.mtu,
+            base_tun);
+        tun_ = forward_tun_;
+    } else {
+        tun_ = base_tun;
     }
 
     if (config_.tun.name.empty() && tun_) {

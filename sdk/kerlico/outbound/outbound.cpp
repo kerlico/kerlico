@@ -2954,6 +2954,24 @@ DialedLinkStream Outbound::dial_direct_tcp_stream(const std::string& host, uint1
     return {};
 }
 
+std::vector<std::string> Outbound::list_landing_endpoints(const std::string& via_ref) const {
+    std::optional<LandingSelection> selection;
+    if (via_ref == "landing") {
+        selection = resolve_landing(std::nullopt);
+    } else if (via_ref.rfind("landing:", 0) == 0 && via_ref.size() > 8) {
+        selection = resolve_landing(via_ref.substr(8));
+    }
+    std::vector<std::string> names;
+    if (!selection.has_value()) return names;
+    names.reserve(selection->endpoints.size());
+    for (const LandingEndpoint* ep : selection->endpoints) {
+        if (ep != nullptr && !ep->name.empty()) {
+            names.push_back(ep->name);
+        }
+    }
+    return names;
+}
+
 DialedLinkStream Outbound::dial_landing_stream(const std::string& via_ref,
                                                const Destination& destination,
                                                const std::string& pinned_endpoint,

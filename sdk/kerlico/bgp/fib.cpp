@@ -149,33 +149,51 @@ uint64_t compute_ecmp_leg_seed(std::string_view name) noexcept {
 }
 
 PeerLink* select_live_ecmp_peer_link(const FibRouteEntry& route, uint32_t flow_hash) noexcept {
-    auto is_leg_live = [](const std::shared_ptr<PeerLink>& link,
-                          const std::shared_ptr<std::atomic<bool>>& retired) noexcept -> bool {
+    auto query_leg_state = [](const std::shared_ptr<PeerLink>& link,
+                              const std::shared_ptr<std::atomic<bool>>& retired,
+                              bool& congested_out) noexcept -> bool {
+        congested_out = false;
         if (!link) return false;
         if (retired && retired->load(std::memory_order_acquire)) return false;
-        return link->metrics().data_ready;
+        const LinkMetrics m = link->metrics();
+        if (!m.data_ready) return false;
+        congested_out = m.congested;
+        return true;
     };
 
     if (route.ecmp_legs.size() <= 1) {
+        bool congested = false;
         if (!route.ecmp_legs.empty()) {
             const auto& leg = route.ecmp_legs.front();
-            return is_leg_live(leg.peer_link, leg.link_retired) ? leg.peer_link.get() : nullptr;
+            return query_leg_state(leg.peer_link, leg.link_retired, congested)
+                       ? leg.peer_link.get()
+                       : nullptr;
         }
-        return is_leg_live(route.peer_link, route.link_retired) ? route.peer_link.get() : nullptr;
+        return query_leg_state(route.peer_link, route.link_retired, congested)
+                   ? route.peer_link.get()
+                   : nullptr;
     }
 
     const uint64_t mixed_flow = static_cast<uint64_t>(flow_hash) * 0x9E3779B97F4A7C15ULL;
-    PeerLink* best_link = nullptr;
-    uint64_t best_score = 0;
+    PeerLink* best_uncongested = nullptr;
+    uint64_t best_uncongested_score = 0;
+    PeerLink* best_any_live = nullptr;
+    uint64_t best_any_score = 0;
+
     for (const auto& leg : route.ecmp_legs) {
-        if (!is_leg_live(leg.peer_link, leg.link_retired)) continue;
+        bool congested = false;
+        if (!query_leg_state(leg.peer_link, leg.link_retired, congested)) continue;
         const uint64_t score = avalanche64(mixed_flow ^ leg.hash_seed);
-        if (best_link == nullptr || score > best_score) {
-            best_link = leg.peer_link.get();
-            best_score = score;
+        if (best_any_live == nullptr || score > best_any_score) {
+            best_any_live = leg.peer_link.get();
+            best_any_score = score;
+        }
+        if (!congested && (best_uncongested == nullptr || score > best_uncongested_score)) {
+            best_uncongested = leg.peer_link.get();
+            best_uncongested_score = score;
         }
     }
-    return best_link;
+    return best_uncongested != nullptr ? best_uncongested : best_any_live;
 }
 
 struct Ipv6HeaderWalkResult {

@@ -82,10 +82,30 @@ enum class LinkHealthState : uint8_t {
     Recovering = 4,
 };
 
+enum class LinkReliabilityMode : uint8_t {
+    Off = 0,
+    Adaptive = 1,
+    Fec = 2,
+    Duplicate = 3,
+};
+
+struct LinkReliabilityConfig {
+    bool enabled{false};
+    LinkReliabilityMode mode{LinkReliabilityMode::Adaptive};
+    uint32_t window_ms{5};            // Max receiver reorder / FEC playout hold (1..50 ms)
+    uint32_t flush_ms{2};             // Max sender partial-block FEC parity flush delay (1..25 ms, <= window_ms)
+    uint32_t jitter_buffer_ms{0};     // Optional constant playout smoothing delay (0..20 ms, <= window_ms)
+    uint8_t data_shards{4};           // Systematic FEC data shards K (2..16)
+    uint8_t parity_shards{1};         // Cauchy RS parity shards M (1..4)
+    uint16_t small_packet_bytes{256}; // Adaptive mode threshold for instant 1+1 duplication (0..1500)
+    bool stripe_landings{true};       // Stripe slots and fail over slot 0 across `via` policy endpoints
+};
+
 struct LinkMetrics {
     LinkHealthState state{LinkHealthState::Down};
     bool control_up{false};
     bool data_ready{false};
+    bool congested{false};
     CarrierSharing carrier_sharing{CarrierSharing::Unknown};
     uint16_t active_data_slots{0};
     uint32_t data_rtt_us{0};
@@ -95,6 +115,12 @@ struct LinkMetrics {
     uint64_t tx_queue_drops{0};
     uint64_t slot_stalls{0};
     uint64_t slot_rebinds{0};
+    uint64_t fec_parity_tx_packets{0};
+    uint64_t duplicate_tx_packets{0};
+    uint64_t fec_recovered_packets{0};
+    uint64_t duplicate_packets_dropped{0};
+    uint64_t reorder_flushes{0};
+    uint64_t rescued_queue_packets{0};
 };
 
 struct LinkDefaults {
@@ -162,6 +188,9 @@ struct LinkSpec {
     uint32_t fast_failover_ms{0};
     bool fast_failover_explicit{false};
     bool p2p_enabled{false};
+    std::optional<LinkReliabilityConfig> reliability;
+    std::vector<std::string> allow_from;
+    std::vector<std::string> via_endpoints;
     json settings;
     LinkDialFn dial;
     LinkAcceptFn accept;

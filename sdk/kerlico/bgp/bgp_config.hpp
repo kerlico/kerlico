@@ -1035,12 +1035,52 @@ struct RouterConfig {
     ip_stack::IpAddr router_id{};
     uint32_t max_paths{1};
     TunConfig tun{};
+    bool forward_client_enabled{false};
     std::vector<ip_stack::IpCidr> networks;
     std::map<std::string, std::vector<RouteMapRule>> route_maps;
     std::optional<std::string> listen;
     uint16_t listen_port{179};
     std::vector<LinkNeighborConfig> neighbors;
     std::vector<ExternalNeighborConfig> external_neighbors;
+
+    bool has_local_delivery() const noexcept {
+        return tun.enabled || forward_client_enabled;
+    }
+
+    std::vector<ip_stack::IpCidr> effective_local_addresses() const {
+        if (!tun.addresses.empty()) return tun.addresses;
+        if (!forward_client_enabled) return {};
+
+        std::vector<ip_stack::IpCidr> inferred;
+        bool has_v4 = false;
+        bool has_v6 = false;
+        for (const auto& raw_net : networks) {
+            const ip_stack::IpCidr net = canonicalize_cidr(raw_net);
+            if (!net.network.valid() || is_bogon_or_reserved_nlri(net)) continue;
+            if (!has_v4 && router_id.is_v4() && net.network.is_v4() && net.contains(router_id)) {
+                inferred.push_back(ip_stack::IpCidr{router_id, 32});
+                has_v4 = true;
+            } else if (!has_v6 && net.network.is_v6() && net.prefix == 128 &&
+                       !is_unspecified_addr(net.network) && !is_loopback_addr(net.network) &&
+                       !is_link_local_v6(net.network) &&
+                       !is_multicast_or_broadcast_addr(net.network)) {
+                inferred.push_back(ip_stack::IpCidr{net.network, 128});
+                has_v6 = true;
+            }
+        }
+        if (!has_v4) {
+            for (const auto& raw_net : networks) {
+                const ip_stack::IpCidr net = canonicalize_cidr(raw_net);
+                if (net.network.is_v4() && net.prefix == 32 &&
+                    !is_unspecified_addr(net.network) && !is_loopback_addr(net.network) &&
+                    !is_multicast_or_broadcast_addr(net.network)) {
+                    inferred.insert(inferred.begin(), ip_stack::IpCidr{net.network, 32});
+                    break;
+                }
+            }
+        }
+        return inferred;
+    }
 
     static std::optional<RouterConfig> from_json(const nlohmann::json& j, std::string& error);
 };

@@ -114,7 +114,16 @@ class IpStackRelayReactor;
 
 class TunnelStream : public InboundStream {
 public:
+    using DatagramSinkFn = std::function<void(const uint8_t* data, size_t length)>;
+
     virtual bool is_adopted() const { return false; }
+    // Optional zero-thread return-datagram callback for UDP tunnel streams.
+    // Returning true delivers subsequent incoming tunnel datagrams (and drains any
+    // queued datagrams) straight to `sink` without spawning a blocking reader thread.
+    virtual bool set_datagram_sink(DatagramSinkFn sink) {
+        (void)sink;
+        return false;
+    }
     // Signals graceful downlink completion (sends TCP FIN|ACK on TCP flows).
     virtual void finish_downlink() = 0;
     void close_write() override { finish_downlink(); }
@@ -174,6 +183,10 @@ public:
 
     // Feeds a decrypted IPv4 or IPv6 packet from `peer_id`.
     void receive_ip_packet(uint64_t peer_id, const uint8_t* data, size_t len);
+
+    // Consumes `data[0..len)` only when it matches an existing tracked TCP or UDP flow
+    // tuple on `peer_id`, returning false for untracked packets.
+    bool consume_if_tracked(uint64_t peer_id, const uint8_t* data, size_t len);
 
     // Periodic timer tick (~25-50ms): handles TCP SYN/DATA/FIN retransmissions,
     // zero-window persist probes, and prunes closed/expired TCP and UDP sessions.

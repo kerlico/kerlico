@@ -66,6 +66,8 @@ struct LinkConfig {
     uint32_t fast_failover_ms{0};
     bool fast_failover_explicit{false};
     std::optional<LinkP2pConfig> p2p;
+    std::optional<LinkReliabilityConfig> reliability;
+    std::vector<std::string> allow_from;
     std::string settings_json{"{}"};
 };
 
@@ -146,10 +148,50 @@ struct BgpServerConfig {
     std::vector<BgpExternalNeighborServerConfig> external_neighbors;
 };
 
+enum class ForwardTransport : uint8_t {
+    Tcp = 1,
+    Udp = 2,
+    Both = 3,
+};
+
+enum class ForwardTargetPortMode : uint8_t {
+    Same = 0,    // targetPort == 0: local port P -> target:P
+    Offset = 1,  // targetPort > 0: P_start + k -> targetPort + k
+    Fixed = 2,   // targetPort > 0: every P -> targetPort
+};
+
+struct PortRange {
+    uint16_t start{0};
+    uint16_t end{0};
+};
+
+struct ForwardConfig {
+    std::string tag;
+    std::string listen{"0.0.0.0"};
+    std::vector<PortRange> port_ranges;
+    ForwardTransport transport{ForwardTransport::Both};
+    std::string target;
+    uint16_t target_port{0};
+    ForwardTargetPortMode target_port_mode{ForwardTargetPortMode::Same};
+
+    uint16_t map_target_port(uint16_t local_port) const noexcept {
+        if (target_port == 0 || target_port_mode == ForwardTargetPortMode::Same) {
+            return local_port;
+        }
+        if (target_port_mode == ForwardTargetPortMode::Fixed || port_ranges.empty()) {
+            return target_port;
+        }
+        return static_cast<uint16_t>(
+            target_port + (local_port - port_ranges.front().start));
+    }
+};
+
 struct ServerConfig {
+    std::optional<std::string> process_name;
     DnsConfig dns;  // standalone DNS config; default-initialized so nodes always invoke DNS
     std::optional<ApiConfig> api;
     std::vector<NodeConfig> nodes;
+    std::vector<ForwardConfig> forwards;
     std::vector<LandingEndpointConfig> landing_endpoints;
     std::vector<LandingPolicyConfig> landing_policies;
     std::optional<std::string> default_landing_policy;

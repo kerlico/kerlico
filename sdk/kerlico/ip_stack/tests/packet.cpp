@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -153,8 +155,243 @@ static void check_close_from_reply() {
     ::close(fd[1]);
 }
 
+// Verifies RFC 7323 window scaling (`WS = 7`, `8 MiB` buffer cap) on `dial_tcp`
+// allows `> 1 MiB` of unacknowledged TCP data in flight without stalling at `64 KiB` / `256 KiB`.
+static void check_window_scaling_high_bdp() {
+    const auto local_ip = *IpAddr::parse("10.10.0.1");
+    const auto remote_ip = *IpAddr::parse("10.30.0.1");
+    constexpr uint16_t kRemotePort = 9100;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    uint16_t client_port = 0;
+    uint32_t client_iss = 0;
+    bool syn_has_ws7 = false;
+    bool syn_has_sack_perm = false;
+    bool handshake_acked = false;
+    size_t rx_payload_bytes = 0;
+    std::vector<uint8_t> rx_bytes;
+    constexpr size_t kTotalBytes = 1024 * 1024;  // 1 MiB single burst without intermediate ACKs
+    rx_bytes.resize(kTotalBytes);
+
+    UserSpaceStack* stack_ptr = nullptr;
+    UserSpaceStack stack(
+        1400,
+        [&](uint64_t peer, std::vector<uint8_t> p) {
+            assert(peer == 0 && p.size() >= 40);
+            const size_t ihl = static_cast<size_t>(p[0] & 0x0Fu) * 4;
+            const uint8_t* tcp = p.data() + ihl;
+            const size_t tcp_hdr_len = static_cast<size_t>((tcp[12] >> 4) & 0x0Fu) * 4;
+            const uint16_t sport = static_cast<uint16_t>((uint16_t(tcp[0]) << 8) | tcp[1]);
+            const uint32_t seq = (uint32_t(tcp[4]) << 24) | (uint32_t(tcp[5]) << 16) |
+                                 (uint32_t(tcp[6]) << 8) | tcp[7];
+            const uint8_t flags = tcp[13];
+            const size_t pay_len = p.size() - ihl - tcp_hdr_len;
+
+            if ((flags & 0x02u) && !(flags & 0x10u)) {
+                // Outbound SYN: verify WS=7 (Kind 3, Len 3, Shift 7) and SACK-Permitted (Kind 4, Len 2).
+                for (size_t pos = 20; pos < tcp_hdr_len;) {
+                    const uint8_t kind = tcp[pos];
+                    if (kind == 0) break;
+                    if (kind == 1) {
+                        ++pos;
+                        continue;
+                    }
+                    const uint8_t olen = tcp[pos + 1];
+                    if (kind == 3 && olen == 3 && tcp[pos + 2] == 7) syn_has_ws7 = true;
+                    if (kind == 4 && olen == 2) syn_has_sack_perm = true;
+                    pos += olen;
+                }
+                {
+                    std::lock_guard lock(mu);
+                    client_port = sport;
+                    client_iss = seq;
+                }
+                // Reply with SYN|ACK carrying MSS=1360, SACK-Permitted, and WS=7,
+                // followed by a window-update ACK advertising scaled window `16384 << 7 = 2 MiB`.
+                const std::vector<uint8_t> synack_opts = {
+                    2, 4, 0x05, 0x50,
+                    4, 2,
+                    1, 3, 3, 7,
+                };
+                auto synack = build_tcp_ip_packet(
+                    remote_ip, kRemotePort, local_ip, sport,
+                    /*seq=*/5000, /*ack=*/seq + 1, /*flags=*/0x12,
+                    /*window=*/65535, synack_opts, nullptr, 0);
+                std::thread([stack_ptr, pkt = std::move(synack)]() {
+                    stack_ptr->receive_ip_packet(0, pkt.data(), pkt.size());
+                }).detach();
+                return;
+            }
+
+            if ((flags & 0x10u) && pay_len == 0 && !handshake_acked) {
+                {
+                    std::lock_guard lock(mu);
+                    handshake_acked = true;
+                }
+                // Send non-SYN ACK opening scaled peer window to `16384 << 7 = 2,097,152` bytes.
+                auto win_open = build_tcp_ip_packet(
+                    remote_ip, kRemotePort, local_ip, sport,
+                    /*seq=*/5001, /*ack=*/client_iss + 1, /*flags=*/0x10,
+                    /*window=*/16384, {}, nullptr, 0);
+                std::thread([stack_ptr, pkt = std::move(win_open), &mu, &cv]() {
+                    stack_ptr->receive_ip_packet(0, pkt.data(), pkt.size());
+                    std::lock_guard lock(mu);
+                    cv.notify_all();
+                }).detach();
+                return;
+            }
+
+            if (pay_len > 0) {
+                std::lock_guard lock(mu);
+                const size_t offset = static_cast<size_t>(seq - (client_iss + 1));
+                assert(offset + pay_len <= kTotalBytes);
+                std::memcpy(rx_bytes.data() + offset, tcp + tcp_hdr_len, pay_len);
+                rx_payload_bytes += pay_len;
+                cv.notify_all();
+            }
+        },
+        nullptr);
+    stack_ptr = &stack;
+
+    auto conn = stack.dial_tcp(local_ip, remote_ip, kRemotePort, 3000);
+    assert(conn != nullptr);
+    assert(syn_has_ws7 && syn_has_sack_perm);
+    (void)client_port;
+    {
+        std::unique_lock lock(mu);
+        assert(cv.wait_for(lock, std::chrono::seconds(2), [&] { return handshake_acked; }));
+    }
+    // Let the detached window-open ACK complete before writing 1 MiB without further ACKs.
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    std::vector<uint8_t> tx(kTotalBytes);
+    for (size_t i = 0; i < tx.size(); ++i) tx[i] = static_cast<uint8_t>((i * 131u) & 0xFFu);
+    assert(conn->write(tx.data(), tx.size()) == tx.size());
+
+    {
+        std::unique_lock lock(mu);
+        assert(cv.wait_for(lock, std::chrono::seconds(3),
+                           [&] { return rx_payload_bytes == kTotalBytes; }));
+        assert(rx_bytes == tx);
+    }
+    conn->abort();
+    stack.close_all();
+}
+
+// Verifies RFC 2018 SACK + 3x DupACK Fast Retransmit immediately retransmits ONLY the
+// missing hole segments without any `stack.tick()` RTO wait and skips already-SACKed segments.
+static void check_sack_fast_retransmit() {
+    const auto local_ip = *IpAddr::parse("10.10.0.1");
+    const auto remote_ip = *IpAddr::parse("10.30.0.1");
+    constexpr uint16_t kRemotePort = 9101;
+    constexpr size_t kSegSize = 1000;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    uint16_t client_port = 0;
+    uint32_t base_seq = 0;
+    std::vector<uint32_t> observed_data_seqs;
+
+    UserSpaceStack* stack_ptr = nullptr;
+    UserSpaceStack stack(
+        1400,
+        [&](uint64_t peer, std::vector<uint8_t> p) {
+            assert(peer == 0 && p.size() >= 40);
+            const size_t ihl = static_cast<size_t>(p[0] & 0x0Fu) * 4;
+            const uint8_t* tcp = p.data() + ihl;
+            const size_t tcp_hdr_len = static_cast<size_t>((tcp[12] >> 4) & 0x0Fu) * 4;
+            const uint16_t sport = static_cast<uint16_t>((uint16_t(tcp[0]) << 8) | tcp[1]);
+            const uint32_t seq = (uint32_t(tcp[4]) << 24) | (uint32_t(tcp[5]) << 16) |
+                                 (uint32_t(tcp[6]) << 8) | tcp[7];
+            const uint8_t flags = tcp[13];
+            const size_t pay_len = p.size() - ihl - tcp_hdr_len;
+
+            if ((flags & 0x02u) && !(flags & 0x10u)) {
+                {
+                    std::lock_guard lock(mu);
+                    client_port = sport;
+                    base_seq = seq + 1;
+                }
+                const std::vector<uint8_t> synack_opts = {
+                    2, 4, 0x03, 0xE8,  // MSS = 1000
+                    4, 2,              // SACK-Permitted
+                    1, 3, 3, 7,        // WS = 7
+                };
+                auto synack = build_tcp_ip_packet(
+                    remote_ip, kRemotePort, local_ip, sport,
+                    /*seq=*/9000, /*ack=*/seq + 1, /*flags=*/0x12,
+                    /*window=*/65535, synack_opts, nullptr, 0);
+                std::thread([stack_ptr, pkt = std::move(synack)]() {
+                    stack_ptr->receive_ip_packet(0, pkt.data(), pkt.size());
+                }).detach();
+                return;
+            }
+
+            if (pay_len > 0) {
+                std::lock_guard lock(mu);
+                observed_data_seqs.push_back(seq);
+                cv.notify_all();
+            }
+        },
+        nullptr);
+    stack_ptr = &stack;
+
+    auto conn = stack.dial_tcp(local_ip, remote_ip, kRemotePort, 3000);
+    assert(conn != nullptr);
+
+    // Send 6 segments (`[0..6000)`): pretend segment #1 (`[1000..2000)`) was dropped on the wire
+    // while #0 and #2, #3, #4 arrived at the receiver.
+    std::vector<uint8_t> payload(6 * kSegSize, 0x5A);
+    assert(conn->write(payload.data(), payload.size()) == payload.size());
+    {
+        std::unique_lock lock(mu);
+        assert(cv.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return observed_data_seqs.size() == 6; }));
+        observed_data_seqs.clear();
+    }
+
+    auto make_sack_opt = [](uint32_t left, uint32_t right) {
+        return std::vector<uint8_t>{
+            1, 1, 5, 10,
+            uint8_t(left >> 24), uint8_t(left >> 16), uint8_t(left >> 8), uint8_t(left),
+            uint8_t(right >> 24), uint8_t(right >> 16), uint8_t(right >> 8), uint8_t(right),
+        };
+    };
+
+    // Cumulative ACK for segment #0 (`base_seq + 1000`).
+    const uint32_t hole_seq = base_seq + 1000;
+    auto ack0 = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                    9001, hole_seq, 0x10, 16384, {}, nullptr, 0);
+    stack.receive_ip_packet(0, ack0.data(), ack0.size());
+
+    // Duplicate ACKs for `hole_seq` carrying SACK blocks `[2000, 3000)`, `[2000, 4000)`, `[2000, 5000)`.
+    // Notice we NEVER call `stack.tick()` — retransmission must come purely from SACK / 3x DupACK!
+    for (uint32_t right_off : {3000u, 4000u, 5000u}) {
+        auto dup = build_tcp_ip_packet(
+            remote_ip, kRemotePort, local_ip, client_port,
+            9001, hole_seq, 0x10, 16384,
+            make_sack_opt(base_seq + 2000, base_seq + right_off),
+            nullptr, 0);
+        stack.receive_ip_packet(0, dup.data(), dup.size());
+    }
+
+    {
+        std::lock_guard lock(mu);
+        // Exactly the missing hole segment `base_seq + 1000` must be fast-retransmitted,
+        // and SACKed segments `base_seq + 2000..4000` must NOT be retransmitted!
+        assert(observed_data_seqs.size() == 1);
+        assert(observed_data_seqs[0] == hole_seq);
+    }
+
+    conn->abort();
+    stack.close_all();
+}
+
 int main() {
     check_close_from_reply();
+    check_window_scaling_high_bdp();
+    check_sack_fast_retransmit();
     for (bool remove : {false, true}) {
         check_adopted(true, remove);
         check_adopted(false, remove);

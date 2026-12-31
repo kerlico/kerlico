@@ -68,6 +68,7 @@ target_link_libraries(kerlico-bgp PUBLIC kerlico-module kerlico-ipstack PRIVATE 
 
 add_library(kerlico-server STATIC
   ${K}/server/config.cpp
+  ${K}/server/port_forward.cpp
   ${K}/server/api.cpp
   ${K}/server/server.cpp
   ${K}/server/server_default.cpp)

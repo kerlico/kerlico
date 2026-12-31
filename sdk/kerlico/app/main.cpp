@@ -119,13 +119,21 @@ int main(int argc, char** argv) {
     }
 
     std::string error;
+    auto checked = kerlico::Server::check_config(*text, kerlico::builtin_modules(), error);
     if (check_only) {
-        if (!kerlico::Server::check_config(*text, kerlico::builtin_modules(), error)) {
+        if (!checked) {
             std::fprintf(stderr, "config invalid: %s\n", error.c_str());
             return 1;
         }
         std::printf("config ok\n");
         return 0;
+    }
+    if (!checked) {
+        std::fprintf(stderr, "server start failed: %s\n", error.c_str());
+        return 1;
+    }
+    if (checked->process_name.has_value()) {
+        kerlico::apply_process_name(*checked->process_name, argc, argv);
     }
 
     kerlico::Server server;

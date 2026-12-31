@@ -404,7 +404,8 @@ private:
 // --------------------------------------------------------- OverlayRouter ---
 
 /// Top-level MP-BGP + L3 user-space router coordinator owning `BgpEngine`, `FibRouter`,
-/// optional `TunDevice` (`MemoryTunDevice` or OS TUN), and optional `KernelRouteSync`.
+/// optional `TunDevice` (`MemoryTunDevice`, OS TUN, and optional TUN-bypassing client stack
+/// for built-in port forwarding), and optional `KernelRouteSync`.
 class OverlayRouter {
 public:
     struct Options {
@@ -431,6 +432,32 @@ public:
 
     bool set_protected_endpoints(const std::vector<ip_stack::IpAddr>& endpoints);
 
+    bool has_forward_client_stack() const noexcept { return forward_tun_ != nullptr; }
+    std::optional<ip_stack::IpAddr> local_overlay_ipv4() const noexcept { return local_v4_; }
+    std::optional<ip_stack::IpAddr> local_overlay_ipv6() const noexcept { return local_v6_; }
+
+    /// Originates a user-space TCP connection directly into `FibRouter` (bypassing host OS TUN)
+    /// from this router's local BGP address of matching family.
+    std::shared_ptr<ip_stack::TunnelStream> dial_overlay_tcp(
+        const ip_stack::IpAddr& target_ip,
+        uint16_t target_port,
+        int connect_timeout_ms = 5000);
+
+    /// Opens a user-space UDP flow directly into `FibRouter` (bypassing host OS TUN)
+    /// from this router's local BGP address of matching family.
+    std::shared_ptr<ip_stack::TunnelStream> open_overlay_udp(
+        const ip_stack::IpAddr& target_ip,
+        uint16_t target_port);
+
+    /// Selects the first BGP-routable IPv4 or IPv6 peer address (`FibDisposition::PeerLink`)
+    /// with a matching local BGP source family and opens a TCP or UDP `TunnelStream`.
+    std::shared_ptr<ip_stack::TunnelStream> dial_overlay_candidates(
+        const std::vector<std::string>& v4_ips,
+        const std::vector<std::string>& v6_ips,
+        uint16_t target_port,
+        Transport transport,
+        int connect_timeout_ms = 5000);
+
     FibRouter& fib_router() noexcept { return *fib_router_; }
     const FibRouter& fib_router() const noexcept { return *fib_router_; }
     std::shared_ptr<const FibSnapshot> current_fib() const noexcept {
@@ -452,11 +479,16 @@ public:
     }
 
 private:
+    class OverlayForwardClientTun;
+
     RouterConfig config_;
     Options options_;
     std::shared_ptr<FibRouter> fib_router_;
     std::shared_ptr<TunDevice> tun_;
     std::shared_ptr<MemoryTunDevice> memory_tun_;
+    std::shared_ptr<OverlayForwardClientTun> forward_tun_;
+    std::optional<ip_stack::IpAddr> local_v4_;
+    std::optional<ip_stack::IpAddr> local_v6_;
     std::shared_ptr<RouteBackend> route_backend_;
     std::unique_ptr<KernelRouteSync> route_sync_;
     std::unique_ptr<BgpEngine> engine_;
