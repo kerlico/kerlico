@@ -1,8 +1,7 @@
 #pragma once
 
-/// Domain types shared by every module: settings, destinations, exits and
-/// outbound choices. Protocol inbounds hand off flows; only the outbound
-/// module dials. See docs/architecture.md.
+/// Shared settings, destinations and exit choices. Inbounds transfer flows to
+/// Outbound, which owns dialing. See docs/architecture.md.
 
 #include <cstdint>
 #include <map>
@@ -31,8 +30,8 @@ inline const char* exit_tag(Exit exit) {
     return "";
 }
 
-/// Parses the textual outbound of a rule or node. `landing:<name>` names a
-/// landing policy or endpoint; those resolve inside the server, not here.
+/// Parse a rule or node exit. The server resolves landing:<name> to a policy
+/// or endpoint after parsing.
 std::optional<OutboundChoice> parse_outbound(const std::string& text);
 
 struct OpenError : std::runtime_error {

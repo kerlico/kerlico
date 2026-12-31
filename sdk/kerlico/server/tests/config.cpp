@@ -76,7 +76,26 @@ int main() {
                      "rules": [{ "domain": ["x"], "outbound": "landing" }] }]
     })"));
 
-    // Unknown names, empty targets, collisions, duplicates: all rejected.
+    // Rules and node defaults must resolve bare landing references at startup.
+    assert(rejected(R"({
+      "inbounds": [{"tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                    "rules": [{"domain": ["example.org"], "outbound": "landing"}]}]
+    })"));
+    assert(ok(R"({
+      "landings": {"a": {"protocol": "mock", "address": "203.0.113.10", "port": 1080}},
+      "landingPolicies": {"pool": {"targets": ["a"]}},
+      "defaultLandingPolicy": "pool",
+      "inbounds": [{"tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                    "landingAccess": ["pool"],
+                    "rules": [{"domain": ["example.org"], "outbound": "landing"}]}]
+    })"));
+    assert(rejected(R"({
+      "landings": {"a": {"protocol": "mock", "address": "203.0.113.10", "port": 1080}},
+      "landingPolicies": {"pool": {"targets": ["a"]}},
+      "inbounds": [{"tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                    "landingPolicy": "pool", "landingAccess": ["a"]}]
+    })"));
+
     // An empty inbounds array is valid: a server can start as landing-only.
     {
         std::string error;

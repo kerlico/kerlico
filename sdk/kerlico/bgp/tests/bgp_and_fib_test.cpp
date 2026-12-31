@@ -1604,10 +1604,46 @@ void test_route_reflection_telemetry_and_external_tcp() {
     }
 }
 
-// ============================================================================
-// Test 6: `KernelRouteSync` Underlay Reservation, Ordering, Conflict Decline,
-//         and Strict Route Ownership (Preserving Unrelated `RTPROT_BGP` Routes)
-// ============================================================================
+void test_route_removal_retry() {
+    auto backend = std::make_shared<MockRouteBackend>();
+    backend->set_default_underlay_v4("eth0", must_ip("192.0.2.1"));
+    KernelRouteSync sync(backend, "utun7");
+    const auto peer = must_ip("203.0.113.20");
+    const auto reservation = must_cidr("203.0.113.20/32");
+    const auto overlay = must_cidr("203.0.113.0/24");
+
+    assert(sync.set_protected_endpoints({peer}));
+    assert(sync.reconcile_peer_prefixes({overlay}));
+    backend->set_fail_delete_for_prefix(overlay);
+    assert(!sync.reconcile_peer_prefixes({}));
+    assert(sync.last_failures().size() == 1);
+    assert(sync.owned_overlay_routes().size() == 1);
+    assert(backend->has_prefix(overlay));
+    backend->set_fail_delete_for_prefix(overlay, false);
+    assert(sync.reconcile_peer_prefixes({}));
+    assert(!backend->has_prefix(overlay));
+
+    backend->set_fail_delete_for_prefix(reservation);
+    assert(!sync.set_protected_endpoints({}));
+    assert(sync.owned_underlay_routes().size() == 1);
+    backend->set_fail_delete_for_prefix(reservation, false);
+    assert(sync.set_protected_endpoints({}));
+    assert(!backend->has_prefix(reservation));
+
+    // A failed shutdown must preserve the more-specific route while the
+    // covering route remains installed, even if the caller retries later.
+    assert(sync.set_protected_endpoints({peer}));
+    assert(sync.reconcile_peer_prefixes({overlay}));
+    backend->set_fail_delete_for_prefix(overlay);
+    sync.stop();
+    assert(backend->has_prefix(reservation));
+    assert(sync.last_failures().size() == 1);
+    backend->set_fail_delete_for_prefix(overlay, false);
+    sync.stop();
+    assert(sync.last_failures().empty());
+    assert(backend->all_routes().empty());
+}
+
 void test_kernel_route_sync_ownership_and_underlay_reservation() {
     auto backend = std::make_shared<MockRouteBackend>();
     backend->set_default_underlay_v4("eth0", must_ip("192.0.2.1"));
@@ -3803,6 +3839,7 @@ int main() {
 
     std::printf("[6/11] KernelRouteSync underlay reservation, conflict decline & route ownership...\n");
     test_kernel_route_sync_ownership_and_underlay_reservation();
+    test_route_removal_retry();
 
     std::printf("[7/11] Multi-threaded lock-free FIB epoch rotation & FD leak parity...\n");
     test_multithreaded_lockfree_fib_and_fd_parity();

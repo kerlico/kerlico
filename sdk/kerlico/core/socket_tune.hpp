@@ -20,16 +20,10 @@
 
 namespace kerlico {
 
-// Uniform low-latency, high-throughput, leak-resistant TCP socket tuning applied
-// to all inbound-accepted and outbound-connected TCP sockets:
-//   - SO_NOSIGPIPE = 1 (macOS/BSD)
-//   - TCP_NODELAY = 1
-//   - SO_KEEPALIVE = 1 (45s idle / 15s interval / 4 probes = ~105s dead-peer reaping)
-//   - TCP_CONGESTION = "bbr" (Linux: enables kernel BBR per socket whenever
-//     tcp_bbr is available, even if sysctl defaults to cubic; silently falls
-//     back to kernel default if unsupported)
-//   - TCP_NOTSENT_LOWAT = 128 KiB (caps kernel unsent queue bufferbloat while
-//     keeping high-BDP / splice() pipelines fed)
+// Best-effort per-socket defaults for accepted and connected TCP sockets.
+// Keepalive requests four probes at 15 s intervals after 45 s idle.
+// Unsupported options leave kernel defaults in place. Requesting BBR on
+// Linux affects only this socket and does not change the host sysctl.
 inline void tune_tcp_socket(int fd) noexcept {
     if (fd < 0) return;
 #ifdef SO_NOSIGPIPE
@@ -84,9 +78,8 @@ inline void set_tcp_socket_timeouts(int fd, int rcv_ms, int snd_ms) noexcept {
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 }
 
-// Default 1 MiB stack for short-lived connection/relay worker threads (instead
-// of Linux glibc's 8 MiB RLIMIT_STACK default), cutting virtual memory and
-// Committed_AS by 8x under high concurrency while leaving >900 KiB headroom.
+// Compact workers request a 1 MiB stack. The pthread path enforces a minimum
+// and rounds to page size. The std::thread fallback uses platform defaults.
 inline constexpr size_t kDefaultWorkerStackBytes = 1024 * 1024;
 
 inline size_t clamp_worker_stack_bytes(size_t requested) noexcept {
@@ -135,11 +128,14 @@ inline void spawn_detached_worker(Fn&& fn,
         if (rc == 0) return;
     }
 
-    // Fallback if pthread_create with custom stack ever fails.
+    // The failed pthread launch leaves ownership of task with this thread.
     std::unique_ptr<Task> fallback_owned(task);
     std::thread(std::move(*fallback_owned)).detach();
 }
 
+// Destroying or overwriting a joinable handle terminates the process.
+// A child can check is_current_thread() without accessing the platform
+// handle while the parent publishes the thread state.
 class CompactThread {
 public:
     CompactThread() noexcept = default;
@@ -267,8 +263,8 @@ public:
 
 private:
     struct State {
-        // Initial refcount = 2: one owned by the CompactThread handle and one
-        // owned by the running child thread until it exits.
+        // The handle and the running thread each own one reference.
+        // Detaching releases the handle without invalidating the child state.
         std::atomic<uint32_t> refs{2};
         // 0 = launching, 1 = pthread_t ready, 2 = std::thread fallback ready.
         std::atomic<uint8_t> launch_state{0};

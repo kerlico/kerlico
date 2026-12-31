@@ -68,8 +68,6 @@ bool load_p2p_secret_file(const std::string& path,
                           std::array<uint8_t, 32>& secret_out,
                           std::string& error);
 
-// ------------------------------------------------------- P2pAssistServer ---
-
 struct P2pAssistConfig {
     bool enabled{false};
     std::string listen{"0.0.0.0"};
@@ -118,8 +116,6 @@ private:
     std::atomic<uint16_t> bound_port_{0};
     std::unique_ptr<Impl> impl_;
 };
-
-// --------------------------------------------------- P2pPunchCoordinator ---
 
 enum class P2pPunchRole : uint8_t {
     Dial = 0,

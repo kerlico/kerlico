@@ -1,12 +1,8 @@
 #pragma once
 
-/// Unified user-space IPv4/IPv6 L3/L4 (TCP, UDP, ICMP Echo) packet <-> InboundStream
-/// stack shared by tunnel modules:
-///   1. Server Inbound mode: terminates inner client TCP/UDP flows without root or
-///      kernel TUN devices, completing the TCP 3-way handshake before dispatching
-///      `Handoff` to `Outbound`, with per-peer connection caps.
-///   2. Client Landing mode: originates inner TCP 3-way handshakes and UDP
-///      associations over a tunnel.
+// User-space IPv4/IPv6 stack for tunnel inbounds and landings. Inbounds
+// dispatch TCP only after the handshake, enforce peer limits and require no
+// kernel TUN device. Landings originate TCP and UDP flows on peer zero.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/outbound/outbound.hpp"
@@ -131,8 +127,8 @@ public:
     void abort() override = 0;
 };
 
-// Tracks spawned flow/session worker threads in a joinable list with non-blocking
-// reaping of completed workers and full `join_all()` on shutdown (no `.detach()` UAF).
+// Completed workers can be reaped during service. Shutdown closes admission
+// before joining the remaining workers without holding the worker list lock.
 class WorkerReaper {
 public:
     WorkerReaper() = default;
@@ -181,11 +177,12 @@ public:
     void set_mtu(uint16_t mtu);
     uint16_t mtu() const;
 
-    // Feeds a decrypted IPv4 or IPv6 packet from `peer_id`.
+    // Borrows the decrypted packet for this call. Packet and new-flow
+    // callbacks may run synchronously and may close the stack.
     void receive_ip_packet(uint64_t peer_id, const uint8_t* data, size_t len);
 
-    // Consumes `data[0..len)` only when it matches an existing tracked TCP or UDP flow
-    // tuple on `peer_id`, returning false for untracked packets.
+    // Returns false for untracked packets. Once a tuple matches a live flow,
+    // a malformed segment is consumed and dropped without a second lookup.
     bool consume_if_tracked(uint64_t peer_id, const uint8_t* data, size_t len);
 
     // Periodic timer tick (~25-50ms): handles TCP SYN/DATA/FIN retransmissions,
@@ -202,7 +199,7 @@ public:
     size_t active_tcp_count() const;
     size_t active_udp_count() const;
 
-    // --- Client Landing Mode APIs (`peer_id` = 0) ---
+    // Landing flows use peer zero and a locally assigned ephemeral port.
     std::shared_ptr<TunnelStream> dial_tcp(const IpAddr& local_ip,
                                            const IpAddr& target_ip,
                                            uint16_t target_port,

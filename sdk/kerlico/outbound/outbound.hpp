@@ -1,9 +1,7 @@
 #pragma once
 
-/// The single dialing module. Inbounds hand off flows; only this module picks
-/// an exit, resolves domains via the standalone DNS module (`libkerlico-dns`),
-/// and dials. Supports the five exits, node rules, sniffing/FakeDNS restore,
-/// and the multi-landing failover model from docs/architecture.md §3.
+/// Inbounds hand off authenticated flows here. Outbound owns route selection,
+/// DNS, native sockets and ordered landing failover (docs/architecture.md §3).
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/dns/dns.hpp"
@@ -27,13 +25,19 @@ namespace kerlico {
 struct TrafficCounters {
     std::shared_ptr<std::atomic<uint64_t>> uplink[3];
     std::shared_ptr<std::atomic<uint64_t>> downlink[3];
-    // Optional 4th counter for `outbound>>>landing>>>endpoint>>><name>>>>...`
+    // A successful landing also binds the selected endpoint to this flow.
     std::shared_ptr<std::atomic<uint64_t>> endpoint_uplink;
     std::shared_ptr<std::atomic<uint64_t>> endpoint_downlink;
 };
 
+// Bound counters retain their storage even after the originating Stats is destroyed.
 class Stats {
 public:
+    Stats();
+    ~Stats();
+    Stats(const Stats&) = delete;
+    Stats& operator=(const Stats&) = delete;
+
     void add(const std::string& name, uint64_t bytes);
     uint64_t get(const std::string& name) const;
     std::map<std::string, uint64_t> snapshot(const std::string& pattern = "") const;
@@ -42,8 +46,11 @@ public:
     std::shared_ptr<std::atomic<uint64_t>> counter_handle(const std::string& name);
 
 private:
-    mutable std::mutex mutex_;
-    std::map<std::string, std::shared_ptr<std::atomic<uint64_t>>> counts_;
+    friend class Outbound;
+    void bind_endpoint(const std::string& name, TrafficCounters& counters);
+
+    struct Table;
+    std::unique_ptr<Table> table_;
 };
 
 /// The byte stream an inbound hands to the outbound. Blocking reads/writes;
@@ -200,29 +207,26 @@ public:
     Outbound();
     ~Outbound();
 
-    // --- standalone DNS module integration (invoked by default for nodes) ---
+    // Routes without an override use the current default resolver.
     void set_dns(std::shared_ptr<DnsResolver> resolver);
     std::shared_ptr<DnsResolver> dns() const;
 
-    // --- post-rule private-IP guard (docs/architecture.md §2.3 & §4.2) ---
-    // When enabled, private/loopback/link-local destinations routed to Landing
-    // or Warp are rejected so remote proxy clients cannot pivot to local host
-    // listeners or leak private targets upstream. Defaults to false on bare
-    // Outbound instances so loopback landing unit tests remain unaffected.
+    // Reject private, loopback and link-local targets after selecting a landing
+    // or WARP exit. Disabled on a bare Outbound and enabled by Server.
     void set_bypass_private_ip(bool enabled);
     bool bypass_private_ip() const;
 
-    // --- UDP session stickiness TTL (docs/architecture.md §3.3 & §4.3, default 300s) ---
+    // Idle UDP route selections expire after 300 seconds by default.
     void set_udp_session_ttl(std::chrono::milliseconds ttl);
 
     // Sweeps expired UDP sticky sessions and expired DNS cache entries.
     size_t prune_expired();
 
-    // --- per-node routing registration ---
+    // per-node routing registration
     void set_node_route(const std::string& node_tag, NodeRoute route);
     std::optional<NodeRoute> get_node_route(const std::string& node_tag) const;
 
-    // --- landing registry ---
+    // landing registry
     void add_landing_endpoint(LandingEndpoint endpoint);
     void add_landing_policy(LandingPolicy policy);
     void set_default_landing_policy(const std::string& name);
@@ -232,7 +236,7 @@ public:
     // Returns the ordered endpoint names resolved by a `via` reference (`"landing"` or `"landing:<name>"`).
     std::vector<std::string> list_landing_endpoints(const std::string& via_ref) const;
 
-    // --- dispatch ---
+    // dispatch
     // Dispatches using the registered NodeRoute for `flow.node` (or defaults).
     bool dispatch_node(Handoff flow, Stats& stats);
 
@@ -241,7 +245,7 @@ public:
     bool dispatch(Handoff flow, const std::vector<Rule>& rules, OutboundChoice node_default,
                   Stats& stats, const std::optional<std::string>& node_landing_policy);
 
-    // --- peer-link stream dialing ---
+    // peer-link stream dialing
     // Dials a direct tuned TCP connection to `(host, port)`, resolving domains via `dns()`.
     // When `low_notsent_lowat` is true, caps `TCP_NOTSENT_LOWAT` at 64 KiB (where supported)
     // to bound kernel `SO_SNDBUF` queueing delay on single-stream links.
@@ -249,20 +253,18 @@ public:
                                             bool low_notsent_lowat, std::string& error) const;
 
     // Dials `destination` through an explicit link `via` (`"landing"` or `"landing:<name>"`).
-    // Skips `private_ip_native_override` on the originating host so a link may target a
-    // remote listener bound to `127.0.0.1` or a private IP on the landing server, while
-    // enforcing `LandingRecursionGuard`, ordered failover, endpoint pinning, and credential
-    // redaction. When `pinned_endpoint` is non-empty, dials only that exact endpoint.
+    // The remote listener may be private or loopback relative to the landing.
+    // A nonempty pin allows only that endpoint. Keep dial errors credential-free.
     DialedLinkStream dial_landing_stream(const std::string& via_ref,
                                          const Destination& destination,
                                          const std::string& pinned_endpoint,
                                          std::string& error) const;
 
 private:
-    bool dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
-                           OutboundChoice node_default, Stats& stats,
-                           const std::optional<std::string>& node_landing_policy,
-                           bool sniff, const std::shared_ptr<DnsResolver>& resolver);
+    struct RoutingState;
+    struct CompiledRoute;
+    bool dispatch_route(Handoff flow, Stats& stats, const CompiledRoute& route,
+                        const DnsResolver& resolver);
 
     void attach_dns_hook(const std::shared_ptr<DnsResolver>& resolver);
     std::optional<std::vector<uint8_t>> exchange_dns_upstream(const DnsUpstream& upstream,
@@ -270,12 +272,6 @@ private:
                                                               const uint8_t* query,
                                                               size_t length) const;
 
-    static std::optional<Exit> default_exit_for(const ResolvedAddresses& resolved);
-    Exit choose_exit(const std::optional<std::string>& rule_host, const std::vector<Rule>& rules,
-                     OutboundChoice node_default, const Destination& destination,
-                     const DnsResolver& resolver,
-                     std::optional<ResolvedAddresses>& resolved_cache,
-                     std::optional<std::string>& landing_name) const;
     bool try_sniff_flow(Handoff& flow, bool& connect_already_reported,
                         std::optional<std::string>& rule_host) const;
     struct DnsHookState;
@@ -304,11 +300,7 @@ private:
     };
 
     std::shared_ptr<DnsHookState> dns_hook_state_;
-    mutable std::mutex dns_mutex_;
-    std::shared_ptr<DnsResolver> dns_;
-
-    mutable std::mutex route_mutex_;
-    std::unordered_map<std::string, NodeRoute> node_routes_;
+    std::unique_ptr<RoutingState> routes_;
 
     mutable std::mutex landing_mutex_;
     std::map<std::string, std::unique_ptr<LandingEndpoint>> endpoints_;

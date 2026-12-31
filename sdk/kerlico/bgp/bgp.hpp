@@ -26,8 +26,6 @@
 
 namespace kerlico::bgp {
 
-// ------------------------------------------------------------ Wire Codec ---
-
 inline constexpr uint8_t kBgpVersion = 4;
 inline constexpr uint16_t kBgpStandardMaxMessage = 4096;
 inline constexpr uint16_t kBgpExtendedMaxMessage = 65535;
@@ -200,8 +198,6 @@ std::vector<uint8_t> encode_bgp_withdraw_paths(
 DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                                    const BgpSessionEncodeParams& params);
 
-// --------------------------------------------------------- Route-Map Eval ---
-
 enum class RouteMapDirection : uint8_t {
     Import = 0,
     Export = 1,
@@ -227,8 +223,6 @@ bool apply_route_map(const std::vector<RouteMapRule>& rules,
                      uint32_t remote_asn,
                      const ip_stack::IpCidr& prefix,
                      RouteMapMutableRoute& route);
-
-// ------------------------------------------------------------- BgpEngine ---
 
 struct NeighborStatusSnapshot {
     std::string id;
@@ -412,8 +406,6 @@ private:
     std::vector<PendingChannelReset> pending_channel_resets_;
     bool routing_dirty_{false};
 };
-
-// --------------------------------------------------------- OverlayRouter ---
 
 /// Top-level MP-BGP + L3 user-space router coordinator owning `BgpEngine`, `FibRouter`,
 /// optional `TunDevice` (`MemoryTunDevice`, OS TUN, and optional TUN-bypassing client stack

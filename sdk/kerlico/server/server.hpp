@@ -1,9 +1,7 @@
 #pragma once
 
-/// The server process: loads a ServerConfig, owns the shared standalone
-/// DnsResolver (+ optional DnsListener), Outbound, Stats, authenticated peer
-/// links, optional MP-BGP OverlayRouter, and optional gRPC management API, and
-/// runs one inbound node per config entry.
+/// Server owns the configured listeners, protocol nodes, peer links, optional
+/// MP-BGP router and management API. It borrows the module registry.
 
 #include "api.hpp"
 #include "config.hpp"
@@ -23,15 +21,15 @@
 
 namespace kerlico {
 
-/// Masks the current OS thread comm name (`prctl(PR_SET_NAME)` / `pthread_setname_np`)
-/// and optionally overwrites `argv[0]` in-place when `argc > 0 && argv != nullptr`.
+/// Set the current thread name on Linux or macOS. With a writable argv[0],
+/// also replace it in place, truncated to the existing length. Empty names do nothing.
 void apply_process_name(std::string_view name, int argc = 0, char** argv = nullptr) noexcept;
 
 class Server {
 public:
     /// Uses every protocol module linked into this binary.
     Server();
-    /// Uses only the given modules (tests, single-protocol binaries).
+    /// The supplied registry must outlive the server.
     explicit Server(const ModuleRegistry& modules);
     ~Server();
 
@@ -39,7 +37,7 @@ public:
     /// unprivileged multi-router integration testing. Must be set before `start()`.
     void set_overlay_options(bgp::OverlayRouter::Options options);
 
-    // Registers dynamic user management hooks for a started node.
+    // Callbacks can borrow a running node. They execute outside user_ops_mutex_.
     void register_user_ops(
         const std::string& node_tag,
         std::function<bool(const std::string& email, const Settings& settings)> add_fn,
@@ -48,14 +46,16 @@ public:
     bool add_user(const std::string& node_tag, const std::string& email, const Settings& settings);
     bool remove_user(const std::string& node_tag, const std::string& email);
 
-    // Installs the landing registry from config.
+    // Install DNS and landing dialers before start() when configuring a server
+    // without run(). Check error before starting listeners.
     void install_landings(const ServerConfig& config, std::string& error);
 
-    // Installs standalone DNS resolver (+ optional listener), per-node routes,
-    // inbound nodes, peer links, MP-BGP overlay router, and gRPC API.
+    // Validate peer links and routing, then start the configured services.
+    // A reported startup failure after validation calls stop() to unwind services.
     bool start(const ServerConfig& config, std::string& error);
 
-    // Deterministically tears down API, BGP router, peer links, inbound nodes, and DNS listener.
+    // Drain management callbacks before releasing nodes. Stop the overlay while
+    // links are available, and retain the router until link workers have stopped.
     void stop();
 
     // Checks shared configuration, link validators, BGP rules, and compiled roles
@@ -64,11 +64,12 @@ public:
                                                      const ModuleRegistry& modules,
                                                      std::string& error);
 
-    // Parses config text, installs DNS & landings, and starts all nodes, links, and BGP.
+    // Check the configuration, apply the optional process name, install landings
+    // and start configured services. On failure, return false with an error.
     bool run(const std::string& config_text, std::string& error);
 
-    // Periodic housekeeping: prunes expired DNS cache / UDP sticky sessions and refreshes
-    // protected underlay endpoint IPs for KernelRouteSync after DNS TTL changes.
+    // Prune expired outbound state and refresh protected underlay addresses
+    // when the overlay depends on resolved hostnames.
     void maintenance_tick();
 
     Stats& stats() { return stats_; }

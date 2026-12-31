@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -231,6 +232,25 @@ bool wait_peer_closed(int fd) {
         }
     }
     return false;
+}
+
+void test_api_callback_failures() {
+    Stats stats;
+    GrpcApiServer api(
+        stats,
+        [](const auto&, const auto&, const auto&) -> bool { throw std::runtime_error("add"); },
+        [](const auto&, const auto&) -> bool { throw std::runtime_error("remove"); });
+    assert(api.start("127.0.0.1", 0));
+    const auto port = api.bound_port();
+    auto user = proto_str(1, "node-a");
+    const auto email = proto_str(2, "test@example.org");
+    user.insert(user.end(), email.begin(), email.end());
+    for (const auto* name : {"/kerlico.Users/Add", "/kerlico.Users/Remove"}) {
+        const auto [status, data] = unary_rpc(port, name, user);
+        assert(status == "13" && data.empty());
+    }
+    const auto [status, data] = unary_rpc(port, "/kerlico.Stats/Get", proto_str(1, "requests"));
+    assert(status == "0" && !data.empty());
 }
 
 void test_grpc_api_hardening() {
@@ -923,6 +943,7 @@ void test_server_start_stop_ordering() {
 }  // namespace
 
 int main() {
+    test_api_callback_failures();
     test_grpc_api_hardening();
     test_port_forward_async_dns_and_shutdown_race();
     test_server_start_stop_ordering();

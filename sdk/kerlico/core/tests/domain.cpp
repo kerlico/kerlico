@@ -21,8 +21,7 @@ using namespace kerlico;
 namespace {
 
 void test_fast_containers() {
-    // 1. ContiguousByteRing::trim_if_empty with non-power-of-2 max_keep_cap
-    //    must preserve the power-of-2 capacity invariant and wrap cleanly.
+    // A non-power-of-two trim request must leave the ring mask valid after wraparound.
     {
         ContiguousByteRing ring;
         std::vector<uint8_t> initial(20000, 0x5A);
@@ -42,7 +41,7 @@ void test_fast_containers() {
         assert(ring.pop(drained1.data(), drained1.size()) == 500);
         assert(std::memcmp(drained1.data(), part1.data(), 500) == 0);
 
-        // Wrap across the end of the 1024B ring (head_ == 500, size_ == 200, append 600).
+        // The append crosses the end of the 1,024-byte ring while 200 bytes remain.
         std::vector<uint8_t> part2(600);
         for (size_t i = 0; i < part2.size(); ++i) part2[i] = static_cast<uint8_t>((i + 77) & 0xFF);
         ring.append(part2.data(), part2.size());
@@ -64,7 +63,7 @@ void test_fast_containers() {
         assert(ring.capacity() == 0);
     }
 
-    // 2. Overflow guards in AlignedRawBuf and SmallVec, plus SmallVec self-aliasing push_back.
+    // Overflow checks and self-references must survive both forms of SmallVec growth.
     {
         AlignedRawBuf buf(128);
         bool threw = false;
@@ -98,7 +97,7 @@ void test_fast_containers() {
         assert(words.back() == std::string(64, 'x'));
     }
 
-    // 3. FlatHashMap noexcept erase compaction.
+    // Erasing enough keys forces tombstone compaction inside noexcept erase().
     {
         FlatHashMap<int, std::string> map;
         for (int i = 0; i < 64; ++i) {
@@ -116,7 +115,7 @@ void test_fast_containers() {
 }
 
 void test_compact_thread_and_pool() {
-    // 1. Non-page-aligned stack size + direct CompactThread::is_current_thread().
+    // The requested stack size must work on both 4 KiB and 16 KiB pages.
     {
         CompactThread unrelated;
         std::atomic<bool> direct_ok{false};
@@ -131,15 +130,13 @@ void test_compact_thread_and_pool() {
         assert(direct_ok.load(std::memory_order_acquire));
     }
 
-    // 2. Move-assignment `member_thread = CompactThread(...)` vs child calling
-    //    `member_thread.is_current_thread()` concurrently without data race.
+    // The child can query its identity while the parent is publishing the moved handle.
     for (int i = 0; i < 128; ++i) {
         CompactThread member_thread;
         std::atomic<bool> assigned{false};
         std::atomic<bool> saw_self{false};
         member_thread = CompactThread(
             [&]() {
-                // Poll concurrently while parent may still be completing move-assignment.
                 (void)member_thread.is_current_thread();
                 while (!assigned.load(std::memory_order_acquire)) {
                     (void)member_thread.is_current_thread();
@@ -154,7 +151,7 @@ void test_compact_thread_and_pool() {
         assert(saw_self.load(std::memory_order_acquire));
     }
 
-    // 3. Self-detach from inside child thread.
+    // The child can detach itself and continue using its launch state.
     {
         std::latch detached_done(1);
         CompactThread self_detacher;
@@ -172,7 +169,7 @@ void test_compact_thread_and_pool() {
         detached_done.wait();
     }
 
-    // 4. CompactWorkerPool rapid concurrent submit() + shutdown() stress test.
+    // Race submissions against shutdown while workers may still be starting.
     for (int round = 0; round < 48; ++round) {
         CompactWorkerPool pool(8);
         std::atomic<int> executed{0};

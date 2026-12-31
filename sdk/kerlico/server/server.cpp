@@ -325,10 +325,9 @@ void Server::set_overlay_options(bgp::OverlayRouter::Options options) {
 }
 
 void Server::stop() {
-    // 1. Drain API callbacks while user_ops_ and nodes_ still exist.
+    // API callbacks can borrow nodes through user_ops_. Drain them first.
     api_server_.reset();
-    // 2. Stop host port forwarders, external DNS listener, and inbound proxy nodes
-    //    before tearing down the BGP overlay router.
+    // Forwarders and listeners can submit overlay work until they stop.
     if (port_forwards_) {
         port_forwards_->stop();
         port_forwards_.reset();
@@ -342,12 +341,11 @@ void Server::stop() {
         std::lock_guard<std::mutex> lock(user_ops_mutex_);
         user_ops_.clear();
     }
-    // 3. Withdraw BGP exports, fence routing callbacks, abort forward client streams,
-    //    remove owned routes, and release TUN before stopping peer link workers.
+    // Withdraw routes and fence router callbacks while peer links still exist.
     if (overlay_router_) {
         overlay_router_->stop();
     }
-    // 4. Signal any P2P hole-punch coordinators, then stop and join peer link streams and workers.
+    // Cancel pending coordinator I/O before waiting for link workers.
     for (auto& [name, coord] : p2p_coordinators_) {
         if (coord) coord->stop();
     }
@@ -360,7 +358,7 @@ void Server::stop() {
         p2p_assist_server_->stop();
         p2p_assist_server_.reset();
     }
-    // 5. Destroy BGP router after all links and listeners have stopped.
+    // Link callbacks can still reference the stopped router until link shutdown completes.
     overlay_router_.reset();
 }
 
@@ -493,19 +491,17 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         return false;
     };
 
-    // 1. Ensure standalone DNS resolver is installed (reusing the instance created
-    //    during install_landings if already configured).
+    // Reuse the resolver captured by the landing dialers.
     auto resolver = outbound_.dns();
     if (!resolver) {
         resolver = std::make_shared<DnsResolver>(config.dns);
         outbound_.set_dns(resolver);
     }
 
-    // 1b. Enforce built-in post-rule private/loopback IP bypass in production Server
-    //     (docs/architecture.md §2.3 & §4.2: private/loopback IP literals never leak to landings).
+    // Apply the private-address guard after node rules select an exit.
     outbound_.set_bypass_private_ip(true);
 
-    // 2. Register per-node routing & default DNS invocation before starting overlay or nodes.
+    // Install node routes before starting any producers of outbound traffic.
     for (const auto& node : config.nodes) {
         NodeRoute route;
         route.rules = node.rules;
@@ -520,7 +516,6 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         outbound_.set_node_route(node.tag, std::move(route));
     }
 
-    // 3. Start optional opt-in upstream P2P rendezvous broker (`p2pAssist`) before peer links.
     if (config.p2p_assist.has_value() && config.p2p_assist->enabled) {
         auto assist = std::make_unique<P2pAssistServer>(*config.p2p_assist);
         std::string why;
@@ -541,7 +536,6 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         }
     }
 
-    // 4. Start authenticated peer links (after landings and DNS resolver are installed).
     for (const auto& link : config.links) {
         const auto* module = find_link(modules_, link.protocol, error);
         if (!module) return fail();
@@ -608,8 +602,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         links_[link.name] = std::shared_ptr<PeerLink>(std::move(started));
     }
 
-    // 5. Start optional MP-BGP OverlayRouter and attach configured neighbor links
-    //    before opening proxy nodes, external DNS listeners, or port forwarders.
+    // Attach neighbors before accepting traffic that depends on overlay routes.
     if (bgp_cfg.has_value()) {
         underlay_endpoint_hosts_.clear();
         for (const auto& link : config.links) {
@@ -669,7 +662,6 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         overlay_router_ = std::move(router);
     }
 
-    // 6. Start inbound proxy nodes, external DNS listener, and BGP port forwarders.
     for (const auto& node : config.nodes) {
         const auto* module = find_inbound(modules_, node.protocol, error);
         if (!module) return fail();
@@ -719,7 +711,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         port_forwards_ = std::move(pf);
     }
 
-    // 7. Start optional gRPC management API over HTTP/2.
+    // Expose management operations only after the configured nodes are ready.
     if (config.api.has_value()) {
         auto api = std::make_unique<GrpcApiServer>(
             stats_,

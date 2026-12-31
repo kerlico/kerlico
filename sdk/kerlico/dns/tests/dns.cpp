@@ -162,9 +162,57 @@ struct MockUpstream {
     }
 };
 
+void test_listener_cache_ttl() {
+    DnsConfig config;
+    config.servers.push_back({"127.0.0.1"});
+    DnsResolver resolver(config);
+    int exchanges = 0;
+    resolver.set_exchange_fn([&](const DnsUpstream&, Transport, const uint8_t* packet,
+                                 size_t length) {
+        ++exchanges;
+        auto reply = MockUpstream::build_mock_reply(packet, length, false);
+        // The last A record has a four-byte address and a two-byte RDLENGTH.
+        reply[reply.size() - 7] = 17;
+        return reply;
+    });
+    const auto first = resolver.resolve_for_listener("ttl.mock.test", dns_wire::kTypeA);
+    assert(first.ttl == 17 && first.addresses.size() == 1);
+    const auto cached = resolver.resolve_for_listener("ttl.mock.test", dns_wire::kTypeA);
+    assert(exchanges == 1 && cached.addresses == first.addresses);
+    assert(cached.ttl <= first.ttl);
+}
+
+void test_udp_hook_failure() {
+    DnsConfig config;
+    config.servers.push_back({"127.0.0.1"});
+    auto resolver = std::make_shared<DnsResolver>(config);
+    std::atomic<int> calls{0};
+    resolver->set_exchange_fn([&](const DnsUpstream&, Transport, const uint8_t* packet,
+                                  size_t length) {
+        if (calls.fetch_add(1) == 0) throw std::runtime_error("unavailable upstream");
+        return MockUpstream::build_mock_reply(packet, length, false);
+    });
+    DnsListener listener(resolver);
+    assert(listener.start("127.0.0.1", 0));
+    const auto query = dns_wire::build_query(123, "retry.mock.test", dns_wire::kTypeA);
+    assert(query);
+    for (int expected : {2, 0}) {
+        auto raw = dns_wire::native_exchange("127.0.0.1", listener.bound_udp_port(),
+                                             Transport::Udp, query->data(), query->size());
+        assert(raw);
+        auto answer = dns_wire::parse_response(raw->data(), raw->size(), 123,
+                                               "retry.mock.test", dns_wire::kTypeA);
+        assert(answer && answer->rcode == expected);
+    }
+    listener.stop();
+    assert(calls.load() == 2);
+}
+
 }  // namespace
 
 int main() {
+    test_listener_cache_ttl();
+    test_udp_hook_failure();
     std::string error;
 
     // 1. Baseline hosts + config validation.
