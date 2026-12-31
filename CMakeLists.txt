@@ -30,6 +30,19 @@ endforeach()
 kerlico_add_module_registry()
 kerlico_add_server_executable(kerlico-server-bin OUTPUT_NAME kerlico-server)
 
+option(KERLICO_BUILD_MODULE_SERVERS "Also link an executable per enabled protocol" OFF)
+if(KERLICO_BUILD_MODULE_SERVERS)
+  kerlico_add_module_servers()
+  if(KERLICO_BUILD_TESTS)
+    foreach(p IN LISTS KERLICO_PROTOCOLS)
+      if(TARGET kerlico-${p}-server)
+        add_test(NAME ${p}_example COMMAND kerlico-${p}-server
+          -t -c "${CMAKE_CURRENT_SOURCE_DIR}/protocols/${p}/examples/config.json")
+      endif()
+    endforeach()
+  endif()
+endif()
+
 # Integration tests over the assembled server.
 if(KERLICO_BUILD_TESTS)
   if(KERLICO_WITH_SOCKS AND KERLICO_WITH_SHADOWSOCKS)
