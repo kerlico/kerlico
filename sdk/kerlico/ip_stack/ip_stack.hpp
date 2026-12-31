@@ -178,8 +178,8 @@ public:
     UserSpaceStack(uint16_t mtu, SendPacketFn send_fn, NewFlowFn new_flow_fn = nullptr);
     ~UserSpaceStack();
 
-    void set_mtu(uint16_t mtu) { mtu_.store(mtu, std::memory_order_relaxed); }
-    uint16_t mtu() const { return mtu_.load(std::memory_order_relaxed); }
+    void set_mtu(uint16_t mtu);
+    uint16_t mtu() const;
 
     // Feeds a decrypted IPv4 or IPv6 packet from `peer_id`.
     void receive_ip_packet(uint64_t peer_id, const uint8_t* data, size_t len);
@@ -213,41 +213,13 @@ public:
                                            uint16_t target_port);
 
 private:
-    // Acquired on the first native handoff while holding mutex_.
-    bool ensure_reactor();
-    std::shared_ptr<IpStackRelayReactor> reactor_;
+    struct StackCore;
     class TcpConn;
     class TcpFlowStream;
     class UdpFlow;
     class UdpFlowStream;
 
-    void handle_icmp(uint64_t peer_id, const IpAddr& src_ip, const IpAddr& dst_ip,
-                     uint8_t proto, const uint8_t* l4, size_t l4_len);
-    void handle_udp(uint64_t peer_id, const IpAddr& src_ip, const IpAddr& dst_ip,
-                    const uint8_t* l4, size_t l4_len);
-    void handle_tcp(uint64_t peer_id, const IpAddr& src_ip, const IpAddr& dst_ip,
-                    const uint8_t* l4, size_t l4_len);
-
-    void erase_tcp_locked(std::map<FlowTuple, std::shared_ptr<TcpConn>>::iterator it);
-    void erase_udp_locked(std::map<FlowTuple, std::shared_ptr<UdpFlow>>::iterator it);
-
-    uint16_t allocate_ephemeral_port_locked(const IpAddr& local_ip,
-                                            const IpAddr& target_ip,
-                                            uint16_t target_port,
-                                            bool is_tcp);
-
-    std::atomic<uint16_t> mtu_{1420};
-    std::atomic<uint16_t> next_ip_id_{1};
-    std::atomic<bool> closed_{false};
-    SendPacketFn send_fn_;
-    NewFlowFn new_flow_fn_;
-
-    mutable std::mutex mutex_;
-    uint16_t next_ephemeral_{32768};
-    std::map<FlowTuple, std::shared_ptr<TcpConn>> tcp_conns_;
-    std::map<FlowTuple, std::shared_ptr<UdpFlow>> udp_flows_;
-    std::unordered_map<uint64_t, size_t> tcp_count_by_peer_;
-    std::unordered_map<uint64_t, size_t> udp_count_by_peer_;
+    std::shared_ptr<StackCore> core_;
 };
 
 }  // namespace kerlico::ip_stack
