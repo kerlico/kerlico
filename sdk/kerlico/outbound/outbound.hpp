@@ -114,6 +114,42 @@ public:
     }
 };
 
+enum class CarrierSharing : uint8_t {
+    Dedicated = 0,
+    Shared = 1,
+    Unknown = 2,
+};
+
+/// Direct connected TCP socket implementing `InboundStream` while allowing
+/// event-driven link reactors (`kqueue` / `epoll`) to inspect or adopt the
+/// native file descriptor directly.
+class RawTcpStream final : public InboundStream {
+public:
+    explicit RawTcpStream(int fd) noexcept;
+    ~RawTcpStream() override;
+    RawTcpStream(const RawTcpStream&) = delete;
+    RawTcpStream& operator=(const RawTcpStream&) = delete;
+
+    size_t read(uint8_t* buffer, size_t capacity) override;
+    size_t write(const uint8_t* data, size_t length) override;
+    void close_write() override;
+    void abort() override;
+    int splice_read_fd() const override;
+    int splice_write_fd() const override;
+
+    int raw_fd() const noexcept;
+    int release_fd() noexcept;
+
+private:
+    std::atomic<int> fd_{-1};
+};
+
+struct DialedLinkStream {
+    std::shared_ptr<InboundStream> stream;
+    std::string endpoint_name;
+    CarrierSharing sharing{CarrierSharing::Unknown};
+};
+
 /// One flow handed from an inbound node to the outbound module.
 struct Handoff {
     std::string node;
@@ -200,6 +236,23 @@ public:
     // until the flow ends. Returns false when the dial failed.
     bool dispatch(Handoff flow, const std::vector<Rule>& rules, OutboundChoice node_default,
                   Stats& stats, const std::optional<std::string>& node_landing_policy);
+
+    // --- peer-link stream dialing ---
+    // Dials a direct tuned TCP connection to `(host, port)`, resolving domains via `dns()`.
+    // When `low_notsent_lowat` is true, caps `TCP_NOTSENT_LOWAT` at 64 KiB (where supported)
+    // to bound kernel `SO_SNDBUF` queueing delay on single-stream links.
+    DialedLinkStream dial_direct_tcp_stream(const std::string& host, uint16_t port,
+                                            bool low_notsent_lowat, std::string& error) const;
+
+    // Dials `destination` through an explicit link `via` (`"landing"` or `"landing:<name>"`).
+    // Skips `private_ip_native_override` on the originating host so a link may target a
+    // remote listener bound to `127.0.0.1` or a private IP on the landing server, while
+    // enforcing `LandingRecursionGuard`, ordered failover, endpoint pinning, and credential
+    // redaction. When `pinned_endpoint` is non-empty, dials only that exact endpoint.
+    DialedLinkStream dial_landing_stream(const std::string& via_ref,
+                                         const Destination& destination,
+                                         const std::string& pinned_endpoint,
+                                         std::string& error) const;
 
 private:
     bool dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,

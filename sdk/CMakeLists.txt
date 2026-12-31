@@ -9,6 +9,7 @@
 #   kerlico-lshpack   HPACK for HTTP/2
 #   kerlico-blake3    BLAKE3 hash / KDF (shared by shadowsocks, vless)
 #   kerlico-module    ProtocolModule contract + JSON helpers
+#   kerlico-bgp       protocol-agnostic MP-BGP speaker, LPM FIB, TUN, route sync
 #   kerlico-server    config, gRPC API, Server (protocol-agnostic)
 cmake_minimum_required(VERSION 3.21)
 
@@ -56,12 +57,19 @@ target_compile_options(kerlico-lshpack PRIVATE -w)
 add_library(kerlico-module STATIC ${K}/module/module.cpp)
 target_link_libraries(kerlico-module PUBLIC kerlico-outbound kerlico-json)
 
+add_library(kerlico-bgp STATIC
+  ${K}/bgp/fib.cpp
+  ${K}/bgp/tun.cpp
+  ${K}/bgp/route_sync.cpp
+  ${K}/bgp/bgp.cpp)
+target_link_libraries(kerlico-bgp PUBLIC kerlico-module kerlico-ipstack PRIVATE kerlico-crypto)
+
 add_library(kerlico-server STATIC
   ${K}/server/config.cpp
   ${K}/server/api.cpp
   ${K}/server/server.cpp
   ${K}/server/server_default.cpp)
-target_link_libraries(kerlico-server PUBLIC kerlico-module PRIVATE kerlico-lshpack)
+target_link_libraries(kerlico-server PUBLIC kerlico-module kerlico-bgp PRIVATE kerlico-lshpack)
 
 if(KERLICO_SDK_TESTS)
   kerlico_add_test(core SOURCES ${K}/core/tests/domain.cpp LIBS kerlico-core)
@@ -69,11 +77,15 @@ if(KERLICO_SDK_TESTS)
   set_tests_properties(listener PROPERTIES TIMEOUT 15)
   kerlico_add_test(dns SOURCES ${K}/dns/tests/dns.cpp LIBS kerlico-dns)
   kerlico_add_test(ip_stack SOURCES ${K}/ip_stack/tests/packet.cpp LIBS kerlico-ipstack)
-  foreach(t stats landing_failover default_exit udp_receive)
+  foreach(t stats landing_failover default_exit udp_receive link_dial)
     kerlico_add_test(outbound_${t} SOURCES ${K}/outbound/tests/${t}.cpp LIBS kerlico-outbound)
   endforeach()
   set_tests_properties(outbound_udp_receive PROPERTIES TIMEOUT 15)
+  kerlico_add_test(bgp_and_fib SOURCES ${K}/bgp/tests/bgp_and_fib_test.cpp LIBS kerlico-bgp)
+  set_tests_properties(outbound_link_dial bgp_and_fib PROPERTIES TIMEOUT 60)
   kerlico_add_test(lshpack_hash SOURCES ${K}/server/tests/lshpack_hash.cpp LIBS kerlico-lshpack)
   kerlico_add_test(module_check SOURCES ${K}/server/tests/module_check.cpp LIBS kerlico-server)
   kerlico_add_test(config SOURCES ${K}/server/tests/config.cpp LIBS kerlico-server)
+  kerlico_add_test(link_config SOURCES ${K}/server/tests/link_config.cpp LIBS kerlico-server)
+  set_tests_properties(link_config PROPERTIES TIMEOUT 30)
 endif()

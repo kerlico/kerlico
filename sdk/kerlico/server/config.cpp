@@ -3,12 +3,328 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <cctype>
+#include <limits>
 #include <map>
+#include <netinet/in.h>
 #include <set>
+#include <string_view>
+#include <utility>
 
 namespace kerlico {
 
 using json = nlohmann::json;
+
+namespace {
+
+bool read_u64_strict(const json& val, uint64_t& out) {
+    if (val.is_number_unsigned()) {
+        out = val.get<uint64_t>();
+        return true;
+    }
+    if (val.is_number_integer()) {
+        int64_t s = val.get<int64_t>();
+        if (s < 0) return false;
+        out = static_cast<uint64_t>(s);
+        return true;
+    }
+    return false;
+}
+
+struct CanonicalIpBind {
+    int family{0};
+    std::string canonical;
+    bool wildcard{false};
+    uint16_t port{0};
+};
+
+std::optional<CanonicalIpBind> make_canonical_bind(const std::string& ip, uint16_t port) {
+    int fam = dns_wire::ip_literal_family(ip);
+    if (fam == 4) {
+        in_addr a4{};
+        if (::inet_pton(AF_INET, ip.c_str(), &a4) != 1) return std::nullopt;
+        char buf[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &a4, buf, sizeof(buf)) == nullptr) return std::nullopt;
+        return CanonicalIpBind{4, std::string(buf), ntohl(a4.s_addr) == 0, port};
+    }
+    if (fam == 6) {
+        in6_addr a6{};
+        if (::inet_pton(AF_INET6, ip.c_str(), &a6) != 1) return std::nullopt;
+        char buf[INET6_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET6, &a6, buf, sizeof(buf)) == nullptr) return std::nullopt;
+        bool all_zero = true;
+        for (int i = 0; i < 16; ++i) {
+            if (a6.s6_addr[i] != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        return CanonicalIpBind{6, std::string(buf), all_zero, port};
+    }
+    return std::nullopt;
+}
+
+bool tcp_binds_collide(const CanonicalIpBind& a, const CanonicalIpBind& b) {
+    if (a.port != b.port || a.family != b.family) return false;
+    return a.wildcard || b.wildcard || a.canonical == b.canonical;
+}
+
+bool parse_cidr(const std::string& text, bool allow_zero_prefix, uint8_t& prefix_len_out,
+                uint8_t& family_bits_out) {
+    auto slash = text.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= text.size()) {
+        return false;
+    }
+    if (text.find('/', slash + 1) != std::string::npos) {
+        return false;
+    }
+
+    std::string ip_part = text.substr(0, slash);
+    std::string_view len_part(text.data() + slash + 1, text.size() - slash - 1);
+    if (len_part.size() > 3) return false;
+    if (len_part.size() > 1 && len_part.front() == '0') return false;
+
+    uint32_t plen = 0;
+    for (char c : len_part) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        plen = plen * 10u + static_cast<uint32_t>(c - '0');
+    }
+
+    int fam = dns_wire::ip_literal_family(ip_part);
+    if (fam == 4) {
+        in_addr a4{};
+        if (::inet_pton(AF_INET, ip_part.c_str(), &a4) != 1) return false;
+        family_bits_out = 32;
+    } else if (fam == 6) {
+        in6_addr a6{};
+        if (::inet_pton(AF_INET6, ip_part.c_str(), &a6) != 1) return false;
+        family_bits_out = 128;
+    } else {
+        return false;
+    }
+
+    if (!allow_zero_prefix && plen == 0) return false;
+    if (plen > family_bits_out) return false;
+    prefix_len_out = static_cast<uint8_t>(plen);
+    return true;
+}
+
+bool is_nonzero_ipv4_literal(const std::string& ip) {
+    if (dns_wire::ip_literal_family(ip) != 4) return false;
+    in_addr a4{};
+    return ::inet_pton(AF_INET, ip.c_str(), &a4) == 1 && ntohl(a4.s_addr) != 0;
+}
+
+bool is_nonzero_ipv6_literal(const std::string& ip) {
+    if (dns_wire::ip_literal_family(ip) != 6) return false;
+    in6_addr a6{};
+    if (::inet_pton(AF_INET6, ip.c_str(), &a6) != 1) return false;
+    for (int i = 0; i < 16; ++i) {
+        if (a6.s6_addr[i] != 0) return true;
+    }
+    return false;
+}
+
+bool parse_bgp_prefix_list(const json& arr, std::vector<BgpPrefixRuleConfig>& out,
+                           const std::string& ctx, std::string& error) {
+    if (!arr.is_array()) {
+        error = ctx + " must be an array";
+        return false;
+    }
+    out.clear();
+    out.reserve(arr.size());
+    for (const auto& entry : arr) {
+        if (entry.is_string()) {
+            const std::string cidr = entry.get<std::string>();
+            uint8_t plen = 0;
+            uint8_t fbits = 0;
+            if (!parse_cidr(cidr, /*allow_zero_prefix=*/true, plen, fbits)) {
+                error = "bad prefix " + cidr + " in " + ctx;
+                return false;
+            }
+            out.push_back(BgpPrefixRuleConfig{cidr, plen});
+        } else if (entry.is_object()) {
+            if (!entry.contains("prefix") || !entry["prefix"].is_string() ||
+                !entry.contains("maxLength")) {
+                error = "bad prefix rule object in " + ctx;
+                return false;
+            }
+            const std::string cidr = entry["prefix"].get<std::string>();
+            uint8_t plen = 0;
+            uint8_t fbits = 0;
+            if (!parse_cidr(cidr, /*allow_zero_prefix=*/true, plen, fbits)) {
+                error = "bad prefix " + cidr + " in " + ctx;
+                return false;
+            }
+            uint64_t max_len = 0;
+            if (!read_u64_strict(entry["maxLength"], max_len) || max_len < plen ||
+                max_len > fbits) {
+                error = "bad maxLength on prefix " + cidr + " in " + ctx;
+                return false;
+            }
+            out.push_back(BgpPrefixRuleConfig{cidr, static_cast<uint8_t>(max_len)});
+        } else {
+            error = "bad prefix entry in " + ctx;
+            return false;
+        }
+    }
+    return true;
+}
+
+struct CommonNeighborFields {
+    uint32_t remote_asn{};
+    std::vector<BgpPrefixRuleConfig> allow_in_prefixes;
+    std::vector<BgpPrefixRuleConfig> allow_out_prefixes;
+    uint16_t keepalive_sec{0};
+    uint16_t hold_time_sec{0};
+    uint32_t max_prefixes{2000};
+    uint32_t local_pref{100};
+    bool route_reflector_client{false};
+    bool aigp{false};
+    bool telemetry_routing{false};
+    bool strict_rpf{false};
+    uint32_t link_cost_us{1000};
+    std::optional<std::string> next_hop_v4;
+    std::optional<std::string> next_hop_v6;
+};
+
+bool parse_common_bgp_neighbor(const json& obj, uint16_t default_keepalive,
+                               uint16_t default_hold, const std::string& label,
+                               CommonNeighborFields& out, std::string& error) {
+    if (!obj.contains("remoteAsn")) {
+        error = label + " missing remoteAsn";
+        return false;
+    }
+    uint64_t rasn = 0;
+    if (!read_u64_strict(obj["remoteAsn"], rasn) || rasn == 0 ||
+        rasn > std::numeric_limits<uint32_t>::max()) {
+        error = label + " has bad remoteAsn";
+        return false;
+    }
+    out.remote_asn = static_cast<uint32_t>(rasn);
+
+    if (!obj.contains("allowInPrefixes") ||
+        !parse_bgp_prefix_list(obj["allowInPrefixes"], out.allow_in_prefixes,
+                               label + " allowInPrefixes", error)) {
+        if (error.empty()) error = label + " missing allowInPrefixes";
+        return false;
+    }
+    if (!obj.contains("allowOutPrefixes") ||
+        !parse_bgp_prefix_list(obj["allowOutPrefixes"], out.allow_out_prefixes,
+                               label + " allowOutPrefixes", error)) {
+        if (error.empty()) error = label + " missing allowOutPrefixes";
+        return false;
+    }
+
+    const bool has_ka = obj.contains("keepaliveSec");
+    const bool has_ht = obj.contains("holdTimeSec");
+    if (!has_ka && !has_ht) {
+        out.keepalive_sec = default_keepalive;
+        out.hold_time_sec = default_hold;
+    } else {
+        uint64_t ka = 0;
+        uint64_t ht = 0;
+        if (has_ka) {
+            if (!read_u64_strict(obj["keepaliveSec"], ka) || ka == 0 || ka > 65535) {
+                error = label + " has bad keepaliveSec";
+                return false;
+            }
+        }
+        if (has_ht) {
+            if (!read_u64_strict(obj["holdTimeSec"], ht) || ht < 3 || ht > 65535) {
+                error = label + " has bad holdTimeSec";
+                return false;
+            }
+        }
+        if (has_ka && !has_ht) {
+            ht = 3 * ka;
+            if (ht > 65535) {
+                error = label + " keepaliveSec overflows holdTimeSec";
+                return false;
+            }
+        } else if (!has_ka && has_ht) {
+            ka = ht / 3;
+        }
+        if (ka == 0 || ht < 3 || ht <= ka) {
+            error = label + " requires holdTimeSec > keepaliveSec >= 1 and holdTimeSec >= 3";
+            return false;
+        }
+        out.keepalive_sec = static_cast<uint16_t>(ka);
+        out.hold_time_sec = static_cast<uint16_t>(ht);
+    }
+
+    if (obj.contains("maxPrefixes")) {
+        uint64_t mp = 0;
+        if (!read_u64_strict(obj["maxPrefixes"], mp) || mp == 0 ||
+            mp > std::numeric_limits<uint32_t>::max()) {
+            error = label + " has bad maxPrefixes";
+            return false;
+        }
+        out.max_prefixes = static_cast<uint32_t>(mp);
+    }
+
+    if (obj.contains("localPref")) {
+        uint64_t lp = 0;
+        if (!read_u64_strict(obj["localPref"], lp) ||
+            lp > std::numeric_limits<uint32_t>::max()) {
+            error = label + " has bad localPref";
+            return false;
+        }
+        out.local_pref = static_cast<uint32_t>(lp);
+    }
+
+    auto read_bool_opt = [&](const char* key, bool& dst) -> bool {
+        if (!obj.contains(key)) return true;
+        if (!obj[key].is_boolean()) {
+            error = label + " has non-boolean " + key;
+            return false;
+        }
+        dst = obj[key].get<bool>();
+        return true;
+    };
+    if (!read_bool_opt("routeReflectorClient", out.route_reflector_client)) return false;
+    if (!read_bool_opt("aigp", out.aigp)) return false;
+    if (!read_bool_opt("telemetryRouting", out.telemetry_routing)) return false;
+    if (!read_bool_opt("strictRpf", out.strict_rpf)) return false;
+
+    if (out.telemetry_routing && !out.aigp) {
+        error = label + " telemetryRouting requires aigp";
+        return false;
+    }
+
+    if (obj.contains("linkCostUs")) {
+        uint64_t lc = 0;
+        if (!read_u64_strict(obj["linkCostUs"], lc) ||
+            lc > std::numeric_limits<uint32_t>::max()) {
+            error = label + " has bad linkCostUs";
+            return false;
+        }
+        out.link_cost_us = static_cast<uint32_t>(lc);
+    }
+
+    if (obj.contains("nextHopV4")) {
+        if (!obj["nextHopV4"].is_string() ||
+            !is_nonzero_ipv4_literal(obj["nextHopV4"].get<std::string>())) {
+            error = label + " has bad nextHopV4";
+            return false;
+        }
+        out.next_hop_v4 = obj["nextHopV4"].get<std::string>();
+    }
+
+    if (obj.contains("nextHopV6")) {
+        if (!obj["nextHopV6"].is_string() ||
+            !is_nonzero_ipv6_literal(obj["nextHopV6"].get<std::string>())) {
+            error = label + " has bad nextHopV6";
+            return false;
+        }
+        out.next_hop_v6 = obj["nextHopV6"].get<std::string>();
+    }
+
+    return true;
+}
+
+}  // namespace
 
 std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                                                 std::string& error) {
@@ -23,10 +339,18 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
     // Named landing endpoints. Names are unique and never collide with a
     // policy name (docs/architecture.md §3.2).
     std::set<std::string> endpoint_names;
-    if (root.contains("landings") && root["landings"].is_object()) {
+    if (root.contains("landings")) {
+        if (!root["landings"].is_object()) {
+            error = "landings is not a JSON object";
+            return std::nullopt;
+        }
         for (auto it = root["landings"].begin(); it != root["landings"].end(); ++it) {
             const json& item = it.value();
-            if (!it.key().empty() && endpoint_names.insert(it.key()).second == false) {
+            if (it.key().empty()) {
+                error = "empty landing name";
+                return std::nullopt;
+            }
+            if (endpoint_names.insert(it.key()).second == false) {
                 error = "duplicate landing name " + it.key();
                 return std::nullopt;
             }
@@ -38,8 +362,14 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             endpoint.name = it.key();
             endpoint.protocol = item.value("protocol", std::string());
             endpoint.address = item.value("address", std::string());
-            endpoint.port = item.value("port", uint16_t(0));
-            if (endpoint.protocol.empty() || endpoint.address.empty() || endpoint.port == 0) {
+            uint64_t lport = 0;
+            if (!item.contains("port") || !read_u64_strict(item["port"], lport) ||
+                lport == 0 || lport > 65535) {
+                error = "bad landing " + endpoint.name;
+                return std::nullopt;
+            }
+            endpoint.port = static_cast<uint16_t>(lport);
+            if (endpoint.protocol.empty() || endpoint.address.empty()) {
                 error = "bad landing " + endpoint.name;
                 return std::nullopt;
             }
@@ -54,8 +384,16 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
 
     // Policies: ordered, non-empty, every target exists.
     std::set<std::string> policy_names;
-    if (root.contains("landingPolicies") && root["landingPolicies"].is_object()) {
+    if (root.contains("landingPolicies")) {
+        if (!root["landingPolicies"].is_object()) {
+            error = "landingPolicies is not a JSON object";
+            return std::nullopt;
+        }
         for (auto it = root["landingPolicies"].begin(); it != root["landingPolicies"].end(); ++it) {
+            if (it.key().empty()) {
+                error = "empty policy name";
+                return std::nullopt;
+            }
             if (!policy_names.insert(it.key()).second) {
                 error = "duplicate policy name " + it.key();
                 return std::nullopt;
@@ -130,17 +468,18 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
         }
         const auto& api_obj = root["api"];
         ApiConfig api;
+        if (api_obj.contains("listen") && !api_obj["listen"].is_string()) {
+            error = "bad api listen address";
+            return std::nullopt;
+        }
         api.listen = api_obj.value("listen", std::string("127.0.0.1"));
         if (dns_wire::ip_literal_family(api.listen) == 0) {
             error = "bad api listen address";
             return std::nullopt;
         }
-        if (!api_obj.contains("port") || !api_obj["port"].is_number_unsigned()) {
-            error = "bad api port";
-            return std::nullopt;
-        }
-        uint64_t p = api_obj["port"].get<uint64_t>();
-        if (p == 0 || p > 65535) {
+        uint64_t p = 0;
+        if (!api_obj.contains("port") || !read_u64_strict(api_obj["port"], p) ||
+            p == 0 || p > 65535) {
             error = "bad api port";
             return std::nullopt;
         }
@@ -148,7 +487,7 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
         config.api = std::move(api);
     }
 
-    // Nodes.
+    // Nodes (`"inbounds": []` is valid for landing-only or link-only servers).
     if (!root.contains("inbounds") || !root["inbounds"].is_array()) {
         error = "config needs an inbounds array";
         return std::nullopt;
@@ -160,10 +499,21 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             return std::nullopt;
         }
         NodeConfig node;
+        if ((item.contains("tag") && !item["tag"].is_string()) ||
+            (item.contains("protocol") && !item["protocol"].is_string()) ||
+            (item.contains("listen") && !item["listen"].is_string()) ||
+            (item.contains("outbound") && !item["outbound"].is_string())) {
+            error = "bad inbound entry";
+            return std::nullopt;
+        }
         node.tag = item.value("tag", std::string());
         node.protocol = item.value("protocol", std::string());
         node.listen = item.value("listen", std::string());
-        node.port = item.value("port", uint16_t(0));
+        uint64_t nport = 0;
+        if (item.contains("port") && read_u64_strict(item["port"], nport) &&
+            nport >= 1 && nport <= 65535) {
+            node.port = static_cast<uint16_t>(nport);
+        }
         node.outbound = item.value("outbound", std::string("default"));
         if (node_tags.insert(node.tag).second == false) {
             error = "duplicate node tag " + node.tag;
@@ -333,6 +683,505 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             node.accounts_json = item["users"].dump();
         }
         config.nodes.push_back(std::move(node));
+    }
+
+    // Collect existing TCP listener binds (`api`, `dns.listen`, and `inbounds`)
+    // so listening peer links and passive BGP TCP listeners never collide.
+    std::vector<CanonicalIpBind> existing_binds;
+    if (config.api.has_value()) {
+        if (auto b = make_canonical_bind(config.api->listen, config.api->port)) {
+            existing_binds.push_back(std::move(*b));
+        }
+    }
+    if (config.dns.listen.has_value()) {
+        uint16_t dport = config.dns.listen_port.value_or(53);
+        if (auto b = make_canonical_bind(*config.dns.listen, dport)) {
+            existing_binds.push_back(std::move(*b));
+        }
+    }
+    for (const auto& node : config.nodes) {
+        if (auto b = make_canonical_bind(node.listen, node.port)) {
+            existing_binds.push_back(std::move(*b));
+        }
+    }
+
+    // Optional peer-link definitions (`links.<name>`).
+    std::set<std::string> link_names;
+    std::vector<CanonicalIpBind> link_binds;
+    if (root.contains("links")) {
+        if (!root["links"].is_object()) {
+            error = "links is not a JSON object";
+            return std::nullopt;
+        }
+        for (auto it = root["links"].begin(); it != root["links"].end(); ++it) {
+            const std::string& name = it.key();
+            const json& item = it.value();
+            if (name.empty()) {
+                error = "empty link name";
+                return std::nullopt;
+            }
+            if (!link_names.insert(name).second) {
+                error = "duplicate link name " + name;
+                return std::nullopt;
+            }
+            if (!item.is_object()) {
+                error = "link " + name + " is not a JSON object";
+                return std::nullopt;
+            }
+
+            LinkConfig link;
+            link.name = name;
+
+            if (!item.contains("protocol") || !item["protocol"].is_string() ||
+                item["protocol"].get<std::string>().empty()) {
+                error = "link " + name + " needs a protocol";
+                return std::nullopt;
+            }
+            link.protocol = item["protocol"].get<std::string>();
+
+            if (!item.contains("mode") || !item["mode"].is_string()) {
+                error = "link " + name + " needs a mode";
+                return std::nullopt;
+            }
+            const std::string mode_str = item["mode"].get<std::string>();
+            if (mode_str == "dial") {
+                link.mode = LinkMode::Dial;
+            } else if (mode_str == "listen") {
+                link.mode = LinkMode::Listen;
+            } else {
+                error = "link " + name + " has bad mode " + mode_str;
+                return std::nullopt;
+            }
+
+            uint64_t lport = 0;
+            if (!item.contains("port") || !read_u64_strict(item["port"], lport) ||
+                lport == 0 || lport > 65535) {
+                error = "link " + name + " has bad port";
+                return std::nullopt;
+            }
+            link.port = static_cast<uint16_t>(lport);
+
+            if (link.mode == LinkMode::Dial) {
+                if (item.contains("listen")) {
+                    error = "dial link " + name + " cannot set listen";
+                    return std::nullopt;
+                }
+                if (!item.contains("address") || !item["address"].is_string() ||
+                    item["address"].get<std::string>().empty()) {
+                    error = "dial link " + name + " needs address";
+                    return std::nullopt;
+                }
+                link.address = item["address"].get<std::string>();
+
+                if (item.contains("via")) {
+                    if (!item["via"].is_string()) {
+                        error = "link " + name + " has non-string via";
+                        return std::nullopt;
+                    }
+                    const std::string via = item["via"].get<std::string>();
+                    if (via == "landing") {
+                        if (!config.default_landing_policy.has_value()) {
+                            error =
+                                "link " + name + " uses bare landing without defaultLandingPolicy";
+                            return std::nullopt;
+                        }
+                    } else if (via.rfind("landing:", 0) == 0) {
+                        const std::string target = via.substr(8);
+                        if (target.empty() ||
+                            (endpoint_names.count(target) == 0 &&
+                             policy_names.count(target) == 0)) {
+                            error = "link " + name + " names unknown landing " + target;
+                            return std::nullopt;
+                        }
+                    } else {
+                        error = "link " + name + " has bad via " + via;
+                        return std::nullopt;
+                    }
+                    link.via = via;
+                }
+            } else {
+                if (item.contains("address")) {
+                    error = "listen link " + name + " cannot set address";
+                    return std::nullopt;
+                }
+                if (item.contains("via")) {
+                    error = "listen link " + name + " cannot set via";
+                    return std::nullopt;
+                }
+                if (!item.contains("listen") || !item["listen"].is_string()) {
+                    error = "listen link " + name + " needs listen";
+                    return std::nullopt;
+                }
+                link.listen = item["listen"].get<std::string>();
+                auto bind = make_canonical_bind(link.listen, link.port);
+                if (!bind.has_value()) {
+                    error = "listen link " + name + " has bad listen address " + link.listen;
+                    return std::nullopt;
+                }
+                for (const auto& prev : link_binds) {
+                    if (tcp_binds_collide(*bind, prev)) {
+                        error = "listen link " + name + " collides on " + link.listen + ":" +
+                                std::to_string(link.port);
+                        return std::nullopt;
+                    }
+                }
+                for (const auto& prev : existing_binds) {
+                    if (tcp_binds_collide(*bind, prev)) {
+                        error = "listen link " + name + " collides with listener on " +
+                                link.listen + ":" + std::to_string(link.port);
+                        return std::nullopt;
+                    }
+                }
+                link_binds.push_back(std::move(*bind));
+            }
+
+            if (item.contains("streams")) {
+                uint64_t streams = 0;
+                if (!read_u64_strict(item["streams"], streams) || streams > 16) {
+                    error = "link " + name + " has bad streams";
+                    return std::nullopt;
+                }
+                link.streams = static_cast<uint8_t>(streams);
+                link.streams_explicit = true;
+            }
+
+            if (item.contains("mtu")) {
+                uint64_t mtu = 0;
+                if (!read_u64_strict(item["mtu"], mtu) || mtu < 1280 || mtu > 9000) {
+                    error = "link " + name + " has bad mtu";
+                    return std::nullopt;
+                }
+                link.mtu = static_cast<uint16_t>(mtu);
+            }
+
+            const bool has_probe_interval = item.contains("probeIntervalMs");
+            const bool has_probe_timeout = item.contains("probeTimeoutMs");
+            if (has_probe_interval || has_probe_timeout) {
+                uint64_t interval_ms = 0;
+                if (!has_probe_interval ||
+                    !read_u64_strict(item["probeIntervalMs"], interval_ms) ||
+                    interval_ms == 0 ||
+                    interval_ms > std::numeric_limits<uint32_t>::max()) {
+                    error = "link " + name + " has bad probeIntervalMs";
+                    return std::nullopt;
+                }
+                link.probe_interval_ms = static_cast<uint32_t>(interval_ms);
+
+                if (has_probe_timeout) {
+                    uint64_t timeout_ms = 0;
+                    if (!read_u64_strict(item["probeTimeoutMs"], timeout_ms) ||
+                        timeout_ms <= interval_ms ||
+                        timeout_ms > std::numeric_limits<uint32_t>::max()) {
+                        error = "link " + name + " requires probeTimeoutMs > probeIntervalMs";
+                        return std::nullopt;
+                    }
+                    link.probe_timeout_ms = static_cast<uint32_t>(timeout_ms);
+                }
+            }
+
+            if (item.contains("fastFailoverMs")) {
+                uint64_t ff = 0;
+                if (!read_u64_strict(item["fastFailoverMs"], ff) ||
+                    ff > std::numeric_limits<uint32_t>::max()) {
+                    error = "link " + name + " has bad fastFailoverMs";
+                    return std::nullopt;
+                }
+                link.fast_failover_ms = static_cast<uint32_t>(ff);
+                link.fast_failover_explicit = true;
+            }
+
+            if (item.contains("settings")) {
+                if (!item["settings"].is_object()) {
+                    error = "link " + name + " has non-object settings";
+                    return std::nullopt;
+                }
+                link.settings_json = item["settings"].dump();
+            }
+
+            config.links.push_back(std::move(link));
+        }
+    }
+
+    // Optional MP-BGP router configuration (`bgp`).
+    if (root.contains("bgp")) {
+        if (!root["bgp"].is_object()) {
+            error = "bgp is not a JSON object";
+            return std::nullopt;
+        }
+        const json& bgp_obj = root["bgp"];
+        BgpServerConfig bgp;
+
+        uint64_t asn = 0;
+        if (!bgp_obj.contains("asn") || !read_u64_strict(bgp_obj["asn"], asn) || asn == 0 ||
+            asn > std::numeric_limits<uint32_t>::max()) {
+            error = "bad bgp asn";
+            return std::nullopt;
+        }
+        bgp.asn = static_cast<uint32_t>(asn);
+
+        if (!bgp_obj.contains("routerId") || !bgp_obj["routerId"].is_string() ||
+            !is_nonzero_ipv4_literal(bgp_obj["routerId"].get<std::string>())) {
+            error = "bad bgp routerId";
+            return std::nullopt;
+        }
+        bgp.router_id = bgp_obj["routerId"].get<std::string>();
+
+        if (bgp_obj.contains("tun")) {
+            if (!bgp_obj["tun"].is_object()) {
+                error = "bgp tun is not a JSON object";
+                return std::nullopt;
+            }
+            const json& tun_obj = bgp_obj["tun"];
+            if (tun_obj.contains("enabled")) {
+                if (!tun_obj["enabled"].is_boolean()) {
+                    error = "bgp tun enabled must be boolean";
+                    return std::nullopt;
+                }
+                bgp.tun.enabled = tun_obj["enabled"].get<bool>();
+            }
+            if (tun_obj.contains("name")) {
+                if (!tun_obj["name"].is_string()) {
+                    error = "bgp tun name must be string";
+                    return std::nullopt;
+                }
+                bgp.tun.name = tun_obj["name"].get<std::string>();
+            }
+            if (tun_obj.contains("addresses")) {
+                if (!tun_obj["addresses"].is_array()) {
+                    error = "bgp tun addresses must be an array";
+                    return std::nullopt;
+                }
+                for (const auto& addr_item : tun_obj["addresses"]) {
+                    if (!addr_item.is_string()) {
+                        error = "bgp tun address must be string";
+                        return std::nullopt;
+                    }
+                    const std::string cidr = addr_item.get<std::string>();
+                    uint8_t plen = 0;
+                    uint8_t fbits = 0;
+                    if (!parse_cidr(cidr, /*allow_zero_prefix=*/false, plen, fbits)) {
+                        error = "bad bgp tun address " + cidr;
+                        return std::nullopt;
+                    }
+                    bgp.tun.addresses.push_back(cidr);
+                }
+            }
+            if (tun_obj.contains("mtu")) {
+                uint64_t tmtu = 0;
+                if (!read_u64_strict(tun_obj["mtu"], tmtu) || tmtu < 1280 || tmtu > 9000) {
+                    error = "bad bgp tun mtu";
+                    return std::nullopt;
+                }
+                bgp.tun.mtu = static_cast<uint16_t>(tmtu);
+            }
+        }
+
+        if (bgp.tun.enabled) {
+            for (const auto& link : config.links) {
+                if (link.mtu > bgp.tun.mtu) {
+                    error = "link " + link.name + " mtu exceeds bgp tun mtu";
+                    return std::nullopt;
+                }
+            }
+        }
+
+        if (bgp_obj.contains("networks")) {
+            if (!bgp_obj["networks"].is_array()) {
+                error = "bgp networks must be an array";
+                return std::nullopt;
+            }
+            for (const auto& net_item : bgp_obj["networks"]) {
+                if (!net_item.is_string()) {
+                    error = "bgp network must be string";
+                    return std::nullopt;
+                }
+                const std::string cidr = net_item.get<std::string>();
+                uint8_t plen = 0;
+                uint8_t fbits = 0;
+                if (!parse_cidr(cidr, /*allow_zero_prefix=*/true, plen, fbits)) {
+                    error = "bad bgp network " + cidr;
+                    return std::nullopt;
+                }
+                bgp.networks.push_back(cidr);
+            }
+        }
+
+        if (!bgp.tun.enabled && !bgp.networks.empty()) {
+            error = "bgp transit-only node cannot originate networks when tun is disabled";
+            return std::nullopt;
+        }
+
+        if (bgp_obj.contains("neighbors")) {
+            if (!bgp_obj["neighbors"].is_array()) {
+                error = "bgp neighbors must be an array";
+                return std::nullopt;
+            }
+            std::set<std::string> neighbor_links;
+            for (const auto& nbr_item : bgp_obj["neighbors"]) {
+                if (!nbr_item.is_object()) {
+                    error = "bgp neighbor is not a JSON object";
+                    return std::nullopt;
+                }
+                if (!nbr_item.contains("link") || !nbr_item["link"].is_string() ||
+                    nbr_item["link"].get<std::string>().empty()) {
+                    error = "bgp neighbor needs link";
+                    return std::nullopt;
+                }
+                const std::string link_ref = nbr_item["link"].get<std::string>();
+                if (link_names.count(link_ref) == 0) {
+                    error = "bgp neighbor names unknown link " + link_ref;
+                    return std::nullopt;
+                }
+                if (!neighbor_links.insert(link_ref).second) {
+                    error = "duplicate bgp neighbor for link " + link_ref;
+                    return std::nullopt;
+                }
+
+                CommonNeighborFields common;
+                if (!parse_common_bgp_neighbor(nbr_item, /*default_keepalive=*/0,
+                                               /*default_hold=*/0,
+                                               "bgp neighbor " + link_ref, common, error)) {
+                    return std::nullopt;
+                }
+
+                BgpNeighborServerConfig nbr;
+                nbr.link = link_ref;
+                nbr.remote_asn = common.remote_asn;
+                nbr.allow_in_prefixes = std::move(common.allow_in_prefixes);
+                nbr.allow_out_prefixes = std::move(common.allow_out_prefixes);
+                nbr.keepalive_sec = common.keepalive_sec;
+                nbr.hold_time_sec = common.hold_time_sec;
+                nbr.max_prefixes = common.max_prefixes;
+                nbr.local_pref = common.local_pref;
+                nbr.route_reflector_client = common.route_reflector_client;
+                nbr.aigp = common.aigp;
+                nbr.telemetry_routing = common.telemetry_routing;
+                nbr.strict_rpf = common.strict_rpf;
+                nbr.link_cost_us = common.link_cost_us;
+                nbr.next_hop_v4 = std::move(common.next_hop_v4);
+                nbr.next_hop_v6 = std::move(common.next_hop_v6);
+                bgp.neighbors.push_back(std::move(nbr));
+            }
+        }
+
+        if (bgp_obj.contains("listen")) {
+            if (!bgp_obj["listen"].is_string()) {
+                error = "bad bgp listen";
+                return std::nullopt;
+            }
+            const std::string blisten = bgp_obj["listen"].get<std::string>();
+            if (bgp_obj.contains("listenPort") || bgp_obj.contains("port")) {
+                const json& pval =
+                    bgp_obj.contains("listenPort") ? bgp_obj["listenPort"] : bgp_obj["port"];
+                uint64_t bp = 0;
+                if (!read_u64_strict(pval, bp) || bp == 0 || bp > 65535) {
+                    error = "bad bgp listenPort";
+                    return std::nullopt;
+                }
+                bgp.listen_port = static_cast<uint16_t>(bp);
+            }
+            auto bbind = make_canonical_bind(blisten, bgp.listen_port);
+            if (!bbind.has_value()) {
+                error = "bad bgp listen address " + blisten;
+                return std::nullopt;
+            }
+            for (const auto& prev : link_binds) {
+                if (tcp_binds_collide(*bbind, prev)) {
+                    error = "bgp listen collides with link listener";
+                    return std::nullopt;
+                }
+            }
+            for (const auto& prev : existing_binds) {
+                if (tcp_binds_collide(*bbind, prev)) {
+                    error = "bgp listen collides with existing listener";
+                    return std::nullopt;
+                }
+            }
+            bgp.listen = blisten;
+        } else if (bgp_obj.contains("listenPort") || bgp_obj.contains("port")) {
+            error = "bgp listenPort requires listen";
+            return std::nullopt;
+        }
+
+        if (bgp_obj.contains("externalNeighbors")) {
+            if (!bgp_obj["externalNeighbors"].is_array()) {
+                error = "bgp externalNeighbors must be an array";
+                return std::nullopt;
+            }
+            std::set<std::pair<std::string, uint16_t>> seen_ext;
+            for (const auto& ext_item : bgp_obj["externalNeighbors"]) {
+                if (!ext_item.is_object()) {
+                    error = "bgp externalNeighbor is not a JSON object";
+                    return std::nullopt;
+                }
+                if (!ext_item.contains("address") || !ext_item["address"].is_string()) {
+                    error = "bgp externalNeighbor needs address";
+                    return std::nullopt;
+                }
+                const std::string addr = ext_item["address"].get<std::string>();
+                uint16_t eport = 179;
+                if (ext_item.contains("port")) {
+                    uint64_t ep = 0;
+                    if (!read_u64_strict(ext_item["port"], ep) || ep == 0 || ep > 65535) {
+                        error = "bgp externalNeighbor has bad port";
+                        return std::nullopt;
+                    }
+                    eport = static_cast<uint16_t>(ep);
+                }
+                auto ebind = make_canonical_bind(addr, eport);
+                if (!ebind.has_value() || ebind->wildcard) {
+                    error = "bgp externalNeighbor has bad address " + addr;
+                    return std::nullopt;
+                }
+                if (!seen_ext.insert({ebind->canonical, eport}).second) {
+                    error = "duplicate bgp externalNeighbor " + addr + ":" +
+                            std::to_string(eport);
+                    return std::nullopt;
+                }
+
+                bool passive = false;
+                if (ext_item.contains("passive")) {
+                    if (!ext_item["passive"].is_boolean()) {
+                        error = "bgp externalNeighbor has non-boolean passive";
+                        return std::nullopt;
+                    }
+                    passive = ext_item["passive"].get<bool>();
+                }
+                if (passive && !bgp.listen.has_value()) {
+                    error = "passive bgp externalNeighbor requires bgp listen";
+                    return std::nullopt;
+                }
+
+                CommonNeighborFields common;
+                if (!parse_common_bgp_neighbor(ext_item, /*default_keepalive=*/60,
+                                               /*default_hold=*/180,
+                                               "bgp externalNeighbor " + addr, common, error)) {
+                    return std::nullopt;
+                }
+
+                BgpExternalNeighborServerConfig ext;
+                ext.address = addr;
+                ext.port = eport;
+                ext.passive = passive;
+                ext.remote_asn = common.remote_asn;
+                ext.allow_in_prefixes = std::move(common.allow_in_prefixes);
+                ext.allow_out_prefixes = std::move(common.allow_out_prefixes);
+                ext.keepalive_sec = common.keepalive_sec;
+                ext.hold_time_sec = common.hold_time_sec;
+                ext.max_prefixes = common.max_prefixes;
+                ext.local_pref = common.local_pref;
+                ext.route_reflector_client = common.route_reflector_client;
+                ext.aigp = common.aigp;
+                ext.telemetry_routing = common.telemetry_routing;
+                ext.strict_rpf = common.strict_rpf;
+                ext.link_cost_us = common.link_cost_us;
+                ext.next_hop_v4 = std::move(common.next_hop_v4);
+                ext.next_hop_v6 = std::move(common.next_hop_v6);
+                bgp.external_neighbors.push_back(std::move(ext));
+            }
+        }
+
+        config.bgp = std::move(bgp);
     }
 
     return config;

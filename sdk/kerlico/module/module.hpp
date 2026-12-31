@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -68,17 +69,137 @@ struct LandingSpec {
     std::shared_ptr<DnsResolver> dns;
 };
 
+enum class LinkMode : uint8_t {
+    Dial = 0,
+    Listen = 1,
+};
+
+enum class LinkHealthState : uint8_t {
+    Down = 0,
+    Binding = 1,
+    Ready = 2,
+    NoData = 3,
+    Recovering = 4,
+};
+
+struct LinkMetrics {
+    LinkHealthState state{LinkHealthState::Down};
+    bool control_up{false};
+    bool data_ready{false};
+    CarrierSharing carrier_sharing{CarrierSharing::Unknown};
+    uint16_t active_data_slots{0};
+    uint32_t data_rtt_us{0};
+    uint32_t control_rtt_us{0};
+    uint64_t tx_packets{0};
+    uint64_t rx_packets{0};
+    uint64_t tx_queue_drops{0};
+    uint64_t slot_stalls{0};
+    uint64_t slot_rebinds{0};
+};
+
+struct LinkDefaults {
+    uint8_t streams{4};
+    uint32_t probe_interval_ms{1000};
+    uint32_t probe_timeout_ms{3000};
+    uint32_t fast_failover_ms{1500};
+    uint16_t bgp_keepalive_sec{60};
+    uint16_t bgp_hold_time_sec{180};
+};
+
+using LinkDialFn = std::function<DialedLinkStream(const std::string& pinned_endpoint,
+                                                  std::string& error)>;
+
+/// Duplex reliable in-band BGP byte stream carried over a PeerLink's control slot.
+class BgpByteChannel {
+public:
+    virtual ~BgpByteChannel() = default;
+    /// Non-blocking enqueue into the link's bounded control ring. Returns bytes accepted.
+    virtual size_t try_write(std::span<const uint8_t> bytes) = 0;
+    /// Non-blocking drain of contiguous received BGP bytes. Returns bytes read.
+    virtual size_t try_read(std::span<uint8_t> out) = 0;
+    /// True while a peer session is active or within its control recovery grace window.
+    virtual bool session_open() const = 0;
+    /// Monotonic epoch incremented only when a fresh session opens (not on hitless rebind).
+    virtual uint64_t session_epoch() const = 0;
+    /// Resets control continuity (e.g. after BGP NOTIFICATION or HoldTimer expiry).
+    virtual void reset_session() = 0;
+    /// Asynchronous wakeup callback invoked on readable bytes, freed write space, or epoch change.
+    virtual void set_event_callback(std::function<void()> on_event) = 0;
+};
+
+/// An authenticated point-to-point router link carrying IPv4/IPv6 packets and a BGP channel.
+class PeerLink {
+public:
+    using PacketSinkFn = std::function<void(std::span<const uint8_t> ip_packet)>;
+    using StateCallbackFn = std::function<void(const LinkMetrics& snapshot)>;
+
+    virtual ~PeerLink() = default;
+    virtual bool send_ip_packet(std::span<const uint8_t> ip_packet,
+                                uint32_t flow_hash = 0) = 0;
+    virtual uint16_t effective_mtu() const = 0;
+    virtual void set_packet_sink(PacketSinkFn sink) = 0;
+    virtual void set_state_callback(StateCallbackFn on_state) = 0;
+    virtual BgpByteChannel& bgp_channel() = 0;
+    virtual LinkMetrics metrics() const = 0;
+    virtual void set_telemetry_enabled(bool enabled) { (void)enabled; }
+    virtual void stop() = 0;
+};
+
+struct LinkSpec {
+    std::string name;
+    std::string protocol;
+    LinkMode mode{LinkMode::Dial};
+    std::string address;
+    std::string listen;
+    uint16_t port{};
+    std::optional<std::string> via;
+    uint8_t streams{0};
+    bool streams_explicit{false};
+    uint16_t mtu{1360};
+    uint32_t probe_interval_ms{0};
+    uint32_t probe_timeout_ms{0};
+    uint32_t fast_failover_ms{0};
+    bool fast_failover_explicit{false};
+    json settings;
+    LinkDialFn dial;
+};
+
 struct ProtocolModule {
+    using InboundFactory =
+        std::function<std::unique_ptr<InboundNode>(const InboundSpec&, Outbound&, Stats&,
+                                                   std::string& error)>;
+    using LandingFactory = std::function<LandFn(const LandingSpec&, std::string& error)>;
+    using LinkValidator =
+        std::function<bool(const LinkSpec&, LinkDefaults* defaults_out, std::string& error)>;
+    using LinkFactory =
+        std::function<std::unique_ptr<PeerLink>(const LinkSpec&, Stats&, std::string& error)>;
+
     /// Canonical module name matching the protocol repository name.
-    const char* name;
+    const char* name{nullptr};
     /// Config `protocol` values this module answers to.
     std::vector<std::string> aliases;
     /// Starts one node. Returns nullptr and fills `error` on failure.
-    std::function<std::unique_ptr<InboundNode>(const InboundSpec&, Outbound&, Stats&,
-                                               std::string& error)>
-        make_inbound;
+    InboundFactory make_inbound;
     /// Builds a landing dialer. Empty when the protocol has no landing role.
-    std::function<LandFn(const LandingSpec&, std::string& error)> make_landing;
+    LandingFactory make_landing;
+    /// Pure validator for a `links.<name>` entry. Populates `defaults_out` when non-null.
+    LinkValidator validate_link;
+    /// Starts one authenticated peer link. Empty when the protocol has no link role.
+    LinkFactory make_link;
+
+    ProtocolModule() = default;
+    ProtocolModule(const char* module_name,
+                   std::vector<std::string> module_aliases,
+                   InboundFactory inbound_fn,
+                   LandingFactory landing_fn,
+                   LinkValidator link_validator_fn = {},
+                   LinkFactory link_fn = {})
+        : name(module_name),
+          aliases(std::move(module_aliases)),
+          make_inbound(std::move(inbound_fn)),
+          make_landing(std::move(landing_fn)),
+          validate_link(std::move(link_validator_fn)),
+          make_link(std::move(link_fn)) {}
 };
 
 /// Holds an owned inbound object and exposes it as an InboundNode.

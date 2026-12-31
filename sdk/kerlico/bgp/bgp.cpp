@@ -1,0 +1,3731 @@
+#include "kerlico/bgp/bgp.hpp"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <set>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace kerlico::bgp {
+
+namespace {
+
+constexpr uint8_t kAttrFlagOptional = 0x80;
+constexpr uint8_t kAttrFlagTransitive = 0x40;
+constexpr uint8_t kAttrFlagExtendedLen = 0x10;
+
+constexpr uint8_t kAttrOrigin = 1;
+constexpr uint8_t kAttrAsPath = 2;
+constexpr uint8_t kAttrNextHop = 3;
+constexpr uint8_t kAttrMed = 4;
+constexpr uint8_t kAttrLocalPref = 5;
+constexpr uint8_t kAttrAtomicAggregate = 6;
+constexpr uint8_t kAttrAggregator = 7;
+constexpr uint8_t kAttrCommunities = 8;
+constexpr uint8_t kAttrOriginatorId = 9;
+constexpr uint8_t kAttrClusterList = 10;
+constexpr uint8_t kAttrMpReachNlri = 14;
+constexpr uint8_t kAttrMpUnreachNlri = 15;
+constexpr uint8_t kAttrAs4Path = 17;
+constexpr uint8_t kAttrAs4Aggregator = 18;
+constexpr uint8_t kAttrAigp = 26;
+
+constexpr uint8_t kCapMpBgp = 1;
+constexpr uint8_t kCapExtendedNextHop = 5;
+constexpr uint8_t kCapExtendedMessage = 6;
+constexpr uint8_t kCapFourOctetAsn = 65;
+constexpr uint8_t kCapLinkLocalNextHop = 71;
+
+uint16_t read_u16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t read_u32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+uint64_t read_u64(const uint8_t* p) noexcept {
+    return (static_cast<uint64_t>(read_u32(p)) << 32) | static_cast<uint64_t>(read_u32(p + 4));
+}
+
+void push_u16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void push_u32(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void push_u64(std::vector<uint8_t>& buf, uint64_t v) {
+    push_u32(buf, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFULL));
+    push_u32(buf, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+}
+
+uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
+void append_bgp_header(std::vector<uint8_t>& out, BgpMessageType type, size_t body_len) {
+    out.insert(out.end(), 16, 0xFFu);
+    push_u16(out, static_cast<uint16_t>(kBgpHeaderSize + body_len));
+    out.push_back(static_cast<uint8_t>(type));
+}
+
+void append_attr(std::vector<uint8_t>& attrs,
+                 uint8_t flags,
+                 uint8_t code,
+                 std::span<const uint8_t> val) {
+    if (val.size() > 255) {
+        attrs.push_back(static_cast<uint8_t>(flags | kAttrFlagExtendedLen));
+        attrs.push_back(code);
+        push_u16(attrs, static_cast<uint16_t>(val.size()));
+    } else {
+        attrs.push_back(static_cast<uint8_t>(flags & ~kAttrFlagExtendedLen));
+        attrs.push_back(code);
+        attrs.push_back(static_cast<uint8_t>(val.size()));
+    }
+    attrs.insert(attrs.end(), val.begin(), val.end());
+}
+
+void encode_nlri_prefix(std::vector<uint8_t>& out, const ip_stack::IpCidr& raw) {
+    const ip_stack::IpCidr cidr = canonicalize_cidr(raw);
+    const int max_bits = cidr.network.is_v4() ? 32 : 128;
+    const uint8_t plen = static_cast<uint8_t>(std::clamp(cidr.prefix, 0, max_bits));
+    const size_t octets = (static_cast<size_t>(plen) + 7u) / 8u;
+    out.push_back(plen);
+    if (octets > 0) {
+        out.insert(out.end(), cidr.network.bytes.begin(),
+                   cidr.network.bytes.begin() + static_cast<std::ptrdiff_t>(octets));
+    }
+}
+
+bool decode_nlri_list(const uint8_t* data,
+                      size_t len,
+                      uint8_t family,
+                      std::vector<ip_stack::IpCidr>& out) {
+    const uint8_t max_bits = (family == 4) ? 32 : 128;
+    size_t pos = 0;
+    while (pos < len) {
+        const uint8_t bit_len = data[pos++];
+        if (bit_len > max_bits) return false;
+        const size_t octets = (static_cast<size_t>(bit_len) + 7u) / 8u;
+        if (pos + octets > len) return false;
+
+        ip_stack::IpCidr cidr;
+        cidr.network.family = family;
+        cidr.network.bytes.fill(0);
+        if (octets > 0) {
+            std::memcpy(cidr.network.bytes.data(), data + pos, octets);
+        }
+        cidr.prefix = bit_len;
+        out.push_back(canonicalize_cidr(cidr));
+        pos += octets;
+    }
+    return true;
+}
+
+bool parse_as_path_bytes(const uint8_t* data,
+                         size_t len,
+                         bool four_byte_asn,
+                         std::vector<BgpAsPathSegment>& out) {
+    out.clear();
+    const size_t asn_width = four_byte_asn ? 4 : 2;
+    size_t pos = 0;
+    while (pos < len) {
+        if (pos + 2 > len) return false;
+        const uint8_t seg_type = data[pos];
+        const uint8_t seg_count = data[pos + 1];
+        pos += 2;
+        if ((seg_type != 1 && seg_type != 2 && seg_type != 3 && seg_type != 4) ||
+            seg_count == 0) {
+            return false;
+        }
+        const size_t bytes_needed = static_cast<size_t>(seg_count) * asn_width;
+        if (pos + bytes_needed > len) return false;
+        BgpAsPathSegment seg;
+        seg.segment_type = seg_type;
+        seg.asns.reserve(seg_count);
+        for (uint8_t i = 0; i < seg_count; ++i) {
+            const uint32_t asn =
+                four_byte_asn ? read_u32(data + pos) : static_cast<uint32_t>(read_u16(data + pos));
+            seg.asns.push_back(asn);
+            pos += asn_width;
+        }
+        out.push_back(std::move(seg));
+    }
+    return true;
+}
+
+size_t total_as_count(const std::vector<BgpAsPathSegment>& segs) noexcept {
+    size_t total = 0;
+    for (const auto& s : segs) total += s.asns.size();
+    return total;
+}
+
+std::vector<uint8_t> serialize_as_path(const std::vector<BgpAsPathSegment>& segs,
+                                       bool four_byte_asn,
+                                       bool* had_unmappable_4byte = nullptr) {
+    if (had_unmappable_4byte) *had_unmappable_4byte = false;
+    std::vector<uint8_t> out;
+    for (const auto& s : segs) {
+        size_t idx = 0;
+        while (idx < s.asns.size()) {
+            const size_t chunk = std::min<size_t>(255, s.asns.size() - idx);
+            out.push_back(s.segment_type);
+            out.push_back(static_cast<uint8_t>(chunk));
+            for (size_t k = 0; k < chunk; ++k) {
+                const uint32_t asn = s.asns[idx + k];
+                if (four_byte_asn) {
+                    push_u32(out, asn);
+                } else {
+                    if (asn > 65535u) {
+                        if (had_unmappable_4byte) *had_unmappable_4byte = true;
+                        push_u16(out, kBgpAsTrans);
+                    } else {
+                        push_u16(out, static_cast<uint16_t>(asn));
+                    }
+                }
+            }
+            idx += chunk;
+        }
+    }
+    return out;
+}
+
+bool set_nonblock_cloexec(int fd) noexcept {
+    const int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
+    const int fdfl = ::fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) (void)::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    return true;
+}
+
+bool is_link_data_usable(const LinkMetrics& m) noexcept {
+    if (!m.data_ready) return false;
+    if (m.state == LinkHealthState::Ready) return true;
+    if (m.state == LinkHealthState::Recovering && m.active_data_slots > 0) return true;
+    return false;
+}
+
+// Common JSON helper for LinkNeighborConfig & ExternalNeighborConfig policy keys.
+template <typename NeighborCfg>
+bool parse_common_neighbor_policy_json(const nlohmann::json& j,
+                                       NeighborCfg& out,
+                                       std::string& error) {
+    if (!j.contains("remoteAsn") || !j["remoteAsn"].is_number_unsigned()) {
+        error = "neighbor requires unsigned 'remoteAsn'";
+        return false;
+    }
+    const uint64_t rasn = j["remoteAsn"].get<uint64_t>();
+    if (rasn == 0 || rasn > 0xFFFFFFFFULL) {
+        error = "neighbor 'remoteAsn' must be in 1..4294967295";
+        return false;
+    }
+    out.remote_asn = static_cast<uint32_t>(rasn);
+
+    const bool has_ka = j.contains("keepaliveSec");
+    const bool has_ht = j.contains("holdTimeSec");
+    if (has_ka || has_ht) {
+        out.timers_explicit = true;
+        if (has_ka) {
+            if (!j["keepaliveSec"].is_number_unsigned() ||
+                j["keepaliveSec"].get<uint64_t>() > 65535) {
+                error = "invalid neighbor 'keepaliveSec'";
+                return false;
+            }
+            out.keepalive_sec = static_cast<uint16_t>(j["keepaliveSec"].get<uint64_t>());
+        }
+        if (has_ht) {
+            if (!j["holdTimeSec"].is_number_unsigned() ||
+                j["holdTimeSec"].get<uint64_t>() > 65535) {
+                error = "invalid neighbor 'holdTimeSec'";
+                return false;
+            }
+            out.hold_time_sec = static_cast<uint16_t>(j["holdTimeSec"].get<uint64_t>());
+        }
+    }
+
+    if (!j.contains("allowInPrefixes") || !j["allowInPrefixes"].is_array()) {
+        error = "neighbor requires array 'allowInPrefixes'";
+        return false;
+    }
+    for (const auto& item : j["allowInPrefixes"]) {
+        auto rule = PrefixRule::parse(item, &error);
+        if (!rule.has_value()) return false;
+        out.allow_in_prefixes.push_back(*rule);
+    }
+
+    if (!j.contains("allowOutPrefixes") || !j["allowOutPrefixes"].is_array()) {
+        error = "neighbor requires array 'allowOutPrefixes'";
+        return false;
+    }
+    for (const auto& item : j["allowOutPrefixes"]) {
+        auto rule = PrefixRule::parse(item, &error);
+        if (!rule.has_value()) return false;
+        out.allow_out_prefixes.push_back(*rule);
+    }
+
+    if (j.contains("maxPrefixes")) {
+        if (!j["maxPrefixes"].is_number_unsigned()) {
+            error = "invalid 'maxPrefixes'";
+            return false;
+        }
+        out.max_prefixes = static_cast<uint32_t>(j["maxPrefixes"].get<uint64_t>());
+    }
+    if (j.contains("localPref")) {
+        if (!j["localPref"].is_number_unsigned()) {
+            error = "invalid 'localPref'";
+            return false;
+        }
+        out.local_pref = static_cast<uint32_t>(j["localPref"].get<uint64_t>());
+    }
+    if (j.contains("routeReflectorClient")) {
+        if (!j["routeReflectorClient"].is_boolean()) {
+            error = "invalid 'routeReflectorClient'";
+            return false;
+        }
+        out.route_reflector_client = j["routeReflectorClient"].get<bool>();
+    }
+    if (j.contains("aigp")) {
+        if (!j["aigp"].is_boolean()) {
+            error = "invalid 'aigp'";
+            return false;
+        }
+        out.aigp = j["aigp"].get<bool>();
+    }
+    if (j.contains("telemetryRouting")) {
+        if (!j["telemetryRouting"].is_boolean()) {
+            error = "invalid 'telemetryRouting'";
+            return false;
+        }
+        out.telemetry_routing = j["telemetryRouting"].get<bool>();
+    }
+    if (j.contains("strictRpf")) {
+        if (!j["strictRpf"].is_boolean()) {
+            error = "invalid 'strictRpf'";
+            return false;
+        }
+        out.strict_rpf = j["strictRpf"].get<bool>();
+    }
+    if (j.contains("linkCostUs")) {
+        if (!j["linkCostUs"].is_number_unsigned()) {
+            error = "invalid 'linkCostUs'";
+            return false;
+        }
+        out.link_cost_us = j["linkCostUs"].get<uint64_t>();
+    }
+    if (j.contains("nextHopV4")) {
+        if (!j["nextHopV4"].is_string()) {
+            error = "'nextHopV4' must be a string";
+            return false;
+        }
+        auto ip = ip_stack::IpAddr::parse(j["nextHopV4"].get<std::string>());
+        if (!ip.has_value() || !ip->is_v4()) {
+            error = "invalid IPv4 address in 'nextHopV4'";
+            return false;
+        }
+        out.next_hop_v4 = *ip;
+    }
+    if (j.contains("nextHopV6")) {
+        if (!j["nextHopV6"].is_string()) {
+            error = "'nextHopV6' must be a string";
+            return false;
+        }
+        auto ip = ip_stack::IpAddr::parse(j["nextHopV6"].get<std::string>());
+        if (!ip.has_value() || !ip->is_v6()) {
+            error = "invalid IPv6 address in 'nextHopV6'";
+            return false;
+        }
+        out.next_hop_v6 = *ip;
+    }
+    return true;
+}
+
+}  // namespace
+
+// ---------------------------------------------- RouterConfig JSON & Check ---
+
+std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std::string& error) {
+    if (!j.is_object()) {
+        error = "'bgp' configuration must be a JSON object";
+        return std::nullopt;
+    }
+    static const std::set<std::string> kAllowedTopKeys = {
+        "asn", "routerId", "tun", "networks", "listen",
+        "listenPort", "neighbors", "externalNeighbors",
+    };
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (kAllowedTopKeys.count(it.key()) == 0) {
+            error = "unknown key in 'bgp': " + it.key();
+            return std::nullopt;
+        }
+    }
+
+    RouterConfig cfg;
+    if (!j.contains("asn") || !j["asn"].is_number_unsigned()) {
+        error = "'bgp.asn' is required and must be an unsigned integer";
+        return std::nullopt;
+    }
+    const uint64_t asn64 = j["asn"].get<uint64_t>();
+    if (asn64 == 0 || asn64 > 0xFFFFFFFFULL) {
+        error = "'bgp.asn' out of range";
+        return std::nullopt;
+    }
+    cfg.asn = static_cast<uint32_t>(asn64);
+
+    if (!j.contains("routerId") || !j["routerId"].is_string()) {
+        error = "'bgp.routerId' is required and must be an IPv4 string";
+        return std::nullopt;
+    }
+    auto rid = ip_stack::IpAddr::parse(j["routerId"].get<std::string>());
+    if (!rid.has_value() || !rid->is_v4()) {
+        error = "'bgp.routerId' must be a valid IPv4 address";
+        return std::nullopt;
+    }
+    cfg.router_id = *rid;
+
+    if (j.contains("tun")) {
+        const auto& jt = j["tun"];
+        if (!jt.is_object()) {
+            error = "'bgp.tun' must be a JSON object";
+            return std::nullopt;
+        }
+        static const std::set<std::string> kAllowedTunKeys = {"enabled", "name", "addresses", "mtu"};
+        for (auto it = jt.begin(); it != jt.end(); ++it) {
+            if (kAllowedTunKeys.count(it.key()) == 0) {
+                error = "unknown key in 'bgp.tun': " + it.key();
+                return std::nullopt;
+            }
+        }
+        if (jt.contains("enabled")) {
+            if (!jt["enabled"].is_boolean()) {
+                error = "'bgp.tun.enabled' must be a boolean";
+                return std::nullopt;
+            }
+            cfg.tun.enabled = jt["enabled"].get<bool>();
+        }
+        if (jt.contains("name")) {
+            if (!jt["name"].is_string()) {
+                error = "'bgp.tun.name' must be a string";
+                return std::nullopt;
+            }
+            cfg.tun.name = jt["name"].get<std::string>();
+        }
+        if (jt.contains("mtu")) {
+            if (!jt["mtu"].is_number_unsigned()) {
+                error = "'bgp.tun.mtu' must be an integer";
+                return std::nullopt;
+            }
+            const uint64_t m = jt["mtu"].get<uint64_t>();
+            if (m < 1280 || m > 9000) {
+                error = "'bgp.tun.mtu' must be in 1280..9000";
+                return std::nullopt;
+            }
+            cfg.tun.mtu = static_cast<uint16_t>(m);
+        }
+        if (jt.contains("addresses")) {
+            if (!jt["addresses"].is_array()) {
+                error = "'bgp.tun.addresses' must be an array";
+                return std::nullopt;
+            }
+            for (const auto& item : jt["addresses"]) {
+                if (!item.is_string()) {
+                    error = "'bgp.tun.addresses' items must be CIDR strings";
+                    return std::nullopt;
+                }
+                auto ic = parse_interface_cidr(item.get<std::string>(), &error);
+                if (!ic.has_value()) return std::nullopt;
+                cfg.tun.addresses.push_back(*ic);
+            }
+        }
+    }
+
+    if (j.contains("networks")) {
+        if (!j["networks"].is_array()) {
+            error = "'bgp.networks' must be an array";
+            return std::nullopt;
+        }
+        for (const auto& item : j["networks"]) {
+            if (!item.is_string()) {
+                error = "'bgp.networks' items must be CIDR strings";
+                return std::nullopt;
+            }
+            auto net = parse_strict_cidr(item.get<std::string>(), &error);
+            if (!net.has_value()) return std::nullopt;
+            cfg.networks.push_back(*net);
+        }
+    }
+
+    if (j.contains("listen")) {
+        if (!j["listen"].is_string() || j["listen"].get<std::string>().empty()) {
+            error = "'bgp.listen' must be a non-empty IP literal string";
+            return std::nullopt;
+        }
+        cfg.listen = j["listen"].get<std::string>();
+    }
+    if (j.contains("listenPort")) {
+        if (!j["listenPort"].is_number_unsigned() ||
+            j["listenPort"].get<uint64_t>() > 65535) {
+            error = "invalid 'bgp.listenPort'";
+            return std::nullopt;
+        }
+        cfg.listen_port = static_cast<uint16_t>(j["listenPort"].get<uint64_t>());
+    }
+
+    static const std::set<std::string> kCommonNeighborKeys = {
+        "remoteAsn", "keepaliveSec", "holdTimeSec", "allowInPrefixes", "allowOutPrefixes",
+        "maxPrefixes", "localPref", "routeReflectorClient", "aigp", "telemetryRouting",
+        "strictRpf", "linkCostUs", "nextHopV4", "nextHopV6",
+    };
+
+    if (j.contains("neighbors")) {
+        if (!j["neighbors"].is_array()) {
+            error = "'bgp.neighbors' must be an array";
+            return std::nullopt;
+        }
+        for (const auto& jn : j["neighbors"]) {
+            if (!jn.is_object()) {
+                error = "'bgp.neighbors' entry must be an object";
+                return std::nullopt;
+            }
+            for (auto it = jn.begin(); it != jn.end(); ++it) {
+                if (it.key() != "link" && kCommonNeighborKeys.count(it.key()) == 0) {
+                    error = "unknown key in 'bgp.neighbors': " + it.key();
+                    return std::nullopt;
+                }
+            }
+            if (!jn.contains("link") || !jn["link"].is_string() ||
+                jn["link"].get<std::string>().empty()) {
+                error = "neighbor entry requires non-empty string 'link'";
+                return std::nullopt;
+            }
+            LinkNeighborConfig lnc;
+            lnc.link = jn["link"].get<std::string>();
+            if (!parse_common_neighbor_policy_json(jn, lnc, error)) return std::nullopt;
+            cfg.neighbors.push_back(std::move(lnc));
+        }
+    }
+
+    if (j.contains("externalNeighbors")) {
+        if (!j["externalNeighbors"].is_array()) {
+            error = "'bgp.externalNeighbors' must be an array";
+            return std::nullopt;
+        }
+        for (const auto& je : j["externalNeighbors"]) {
+            if (!je.is_object()) {
+                error = "'bgp.externalNeighbors' entry must be an object";
+                return std::nullopt;
+            }
+            for (auto it = je.begin(); it != je.end(); ++it) {
+                if (it.key() != "address" && it.key() != "port" &&
+                    it.key() != "passive" && kCommonNeighborKeys.count(it.key()) == 0) {
+                    error = "unknown key in 'bgp.externalNeighbors': " + it.key();
+                    return std::nullopt;
+                }
+            }
+            if (!je.contains("address") || !je["address"].is_string()) {
+                error = "external neighbor requires string 'address'";
+                return std::nullopt;
+            }
+            ExternalNeighborConfig enc;
+            enc.address = je["address"].get<std::string>();
+            if (je.contains("port")) {
+                if (!je["port"].is_number_unsigned() ||
+                    je["port"].get<uint64_t>() == 0 ||
+                    je["port"].get<uint64_t>() > 65535) {
+                    error = "external neighbor 'port' must be in 1..65535";
+                    return std::nullopt;
+                }
+                enc.port = static_cast<uint16_t>(je["port"].get<uint64_t>());
+            }
+            if (je.contains("passive")) {
+                if (!je["passive"].is_boolean()) {
+                    error = "external neighbor 'passive' must be a boolean";
+                    return std::nullopt;
+                }
+                enc.passive = je["passive"].get<bool>();
+            }
+            if (!parse_common_neighbor_policy_json(je, enc, error)) return std::nullopt;
+            cfg.external_neighbors.push_back(std::move(enc));
+        }
+    }
+
+    if (!validate_router_config(cfg, error)) return std::nullopt;
+    return cfg;
+}
+
+bool validate_router_config(const RouterConfig& cfg, std::string& error) {
+    if (cfg.asn == 0) {
+        error = "BGP 'asn' must be nonzero";
+        return false;
+    }
+    if (!cfg.router_id.is_v4() ||
+        cfg.router_id.to_v4_host_u32() == 0 ||
+        is_multicast_or_broadcast_addr(cfg.router_id)) {
+        error = "BGP 'routerId' must be a valid nonzero unicast IPv4 identifier";
+        return false;
+    }
+    if (cfg.tun.mtu < 1280 || cfg.tun.mtu > 9000) {
+        error = "BGP 'tun.mtu' must be in 1280..9000";
+        return false;
+    }
+    for (const auto& addr : cfg.tun.addresses) {
+        if (!addr.network.valid() || is_unspecified_addr(addr.network) ||
+            is_multicast_or_broadcast_addr(addr.network) ||
+            is_loopback_addr(addr.network)) {
+            error = "invalid TUN interface address";
+            return false;
+        }
+    }
+    for (const auto& net : cfg.networks) {
+        if (!net.network.valid() || is_bogon_or_reserved_nlri(net)) {
+            error = "BGP 'networks' contains invalid or reserved bogon CIDR";
+            return false;
+        }
+    }
+    if (cfg.listen.has_value()) {
+        auto lip = ip_stack::IpAddr::parse(*cfg.listen);
+        if (!lip.has_value()) {
+            error = "BGP 'listen' must be a literal IPv4 or IPv6 address";
+            return false;
+        }
+    }
+
+    auto check_neighbor_common = [&](const auto& n, const std::string& label) -> bool {
+        if (n.remote_asn == 0) {
+            error = label + ": 'remoteAsn' must be nonzero";
+            return false;
+        }
+        if (n.hold_time_sec != 0 && n.hold_time_sec < 3) {
+            error = label + ": 'holdTimeSec' must be 0 or >= 3";
+            return false;
+        }
+        if (n.hold_time_sec > 0 && (n.keepalive_sec == 0 || n.keepalive_sec >= n.hold_time_sec)) {
+            error = label + ": 'keepaliveSec' must be > 0 and < 'holdTimeSec'";
+            return false;
+        }
+        if (n.telemetry_routing && !n.aigp) {
+            error = label + ": 'telemetryRouting' requires 'aigp' to be enabled";
+            return false;
+        }
+        if (n.route_reflector_client && n.remote_asn != cfg.asn) {
+            error = label + ": 'routeReflectorClient' requires an iBGP neighbor (same ASN)";
+            return false;
+        }
+        if (n.next_hop_v4.has_value() &&
+            (!n.next_hop_v4->is_v4() || is_unspecified_addr(*n.next_hop_v4) ||
+             is_multicast_or_broadcast_addr(*n.next_hop_v4))) {
+            error = label + ": invalid 'nextHopV4'";
+            return false;
+        }
+        if (n.next_hop_v6.has_value() &&
+            (!n.next_hop_v6->is_v6() || is_unspecified_addr(*n.next_hop_v6) ||
+             is_multicast_or_broadcast_addr(*n.next_hop_v6))) {
+            error = label + ": invalid 'nextHopV6'";
+            return false;
+        }
+        return true;
+    };
+
+    std::set<std::string> seen_links;
+    for (const auto& n : cfg.neighbors) {
+        if (n.link.empty()) {
+            error = "link neighbor requires non-empty 'link' name";
+            return false;
+        }
+        if (!seen_links.insert(n.link).second) {
+            error = "duplicate BGP neighbor for link '" + n.link + "'";
+            return false;
+        }
+        if (!check_neighbor_common(n, "link neighbor '" + n.link + "'")) return false;
+    }
+
+    std::set<ip_stack::IpAddr> seen_ext_ips;
+    for (const auto& ext : cfg.external_neighbors) {
+        auto ip = ip_stack::IpAddr::parse(ext.address);
+        if (!ip.has_value() || is_unspecified_addr(*ip) || is_multicast_or_broadcast_addr(*ip)) {
+            error = "external neighbor requires literal unicast IP address: " + ext.address;
+            return false;
+        }
+        if (ext.port == 0) {
+            error = "external neighbor 'port' must be nonzero";
+            return false;
+        }
+        if (!seen_ext_ips.insert(*ip).second) {
+            error = "duplicate external BGP neighbor address: " + ext.address;
+            return false;
+        }
+        if (ext.passive && !cfg.listen.has_value()) {
+            error = "passive external BGP neighbor requires 'bgp.listen' address";
+            return false;
+        }
+        if (!check_neighbor_common(ext, "external neighbor '" + ext.address + "'")) return false;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------ Wire Codec ---
+
+uint32_t compute_as_path_length(const std::vector<BgpAsPathSegment>& segments) noexcept {
+    uint32_t len = 0;
+    for (const auto& seg : segments) {
+        if (seg.segment_type == 1) {  // AS_SET counts as 1 per RFC 4271 §9.1.2.2
+            if (!seg.asns.empty()) len += 1;
+        } else if (seg.segment_type == 2) {  // AS_SEQUENCE
+            len += static_cast<uint32_t>(seg.asns.size());
+        }
+    }
+    return len;
+}
+
+bool as_path_contains(const std::vector<BgpAsPathSegment>& segments,
+                      uint32_t target_asn) noexcept {
+    for (const auto& seg : segments) {
+        for (uint32_t asn : seg.asns) {
+            if (asn == target_asn) return true;
+        }
+    }
+    return false;
+}
+
+std::optional<uint32_t> first_neighbor_as(const std::vector<BgpAsPathSegment>& segments) noexcept {
+    for (const auto& seg : segments) {
+        if (seg.segment_type == 2 && !seg.asns.empty()) {
+            return seg.asns.front();
+        }
+        if (seg.segment_type == 1 && !seg.asns.empty()) {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<BgpFrameHeader> peek_bgp_frame_header(std::span<const uint8_t> buf,
+                                                    bool extended_message_enabled,
+                                                    BgpErrorCode& err_code,
+                                                    uint8_t& err_subcode,
+                                                    std::vector<uint8_t>& err_data) {
+    err_data.clear();
+    if (buf.size() < kBgpHeaderSize) return std::nullopt;
+
+    for (size_t i = 0; i < 16; ++i) {
+        if (buf[i] != 0xFFu) {
+            err_code = BgpErrorCode::MessageHeaderError;
+            err_subcode = 1;  // Connection Not Synchronized
+            return std::nullopt;
+        }
+    }
+
+    const uint16_t msg_len = read_u16(buf.data() + 16);
+    const uint8_t raw_type = buf[18];
+
+    if (raw_type < 1 || raw_type > 4) {
+        err_code = BgpErrorCode::MessageHeaderError;
+        err_subcode = 3;  // Bad Message Type
+        err_data = {raw_type};
+        return std::nullopt;
+    }
+
+    const auto type = static_cast<BgpMessageType>(raw_type);
+    const uint16_t max_len =
+        (type == BgpMessageType::Open || !extended_message_enabled)
+            ? kBgpStandardMaxMessage
+            : kBgpExtendedMaxMessage;
+
+    bool len_ok = (msg_len >= kBgpHeaderSize && msg_len <= max_len);
+    if (type == BgpMessageType::Open && msg_len < 29) len_ok = false;
+    if (type == BgpMessageType::Update && msg_len < 23) len_ok = false;
+    if (type == BgpMessageType::Notification && msg_len < 21) len_ok = false;
+    if (type == BgpMessageType::Keepalive && msg_len != 19) len_ok = false;
+
+    if (!len_ok) {
+        err_code = BgpErrorCode::MessageHeaderError;
+        err_subcode = 2;  // Bad Message Length
+        push_u16(err_data, msg_len);
+        return std::nullopt;
+    }
+
+    return BgpFrameHeader{msg_len, type};
+}
+
+std::vector<uint8_t> encode_bgp_open(const BgpOpenMessage& open) {
+    std::vector<uint8_t> caps;
+    auto add_cap = [&](uint8_t code, std::span<const uint8_t> val) {
+        caps.push_back(code);
+        caps.push_back(static_cast<uint8_t>(val.size()));
+        caps.insert(caps.end(), val.begin(), val.end());
+    };
+
+    if (open.capabilities.mp_ipv4_unicast) {
+        const uint8_t v[4] = {0x00, 0x01, 0x00, 0x01};
+        add_cap(kCapMpBgp, v);
+    }
+    if (open.capabilities.mp_ipv6_unicast) {
+        const uint8_t v[4] = {0x00, 0x02, 0x00, 0x01};
+        add_cap(kCapMpBgp, v);
+    }
+    if (open.capabilities.ext_nexthop_ipv4_via_ipv6) {
+        // RFC 8950 §3: 2-octet NLRI AFI=1, 2-octet NLRI SAFI=1, 2-octet NH AFI=2 (6 octets).
+        const uint8_t v[6] = {0x00, 0x01, 0x00, 0x01, 0x00, 0x02};
+        add_cap(kCapExtendedNextHop, v);
+    }
+    if (open.capabilities.extended_message) {
+        add_cap(kCapExtendedMessage, {});
+    }
+    if (open.capabilities.four_octet_asn.has_value()) {
+        std::vector<uint8_t> v;
+        push_u32(v, *open.capabilities.four_octet_asn);
+        add_cap(kCapFourOctetAsn, v);
+    }
+    if (open.capabilities.link_local_nexthop) {
+        add_cap(kCapLinkLocalNextHop, {});
+    }
+
+    std::vector<uint8_t> opt_params;
+    if (!caps.empty()) {
+        opt_params.push_back(2);  // Capability Optional Parameter (RFC 5492)
+        opt_params.push_back(static_cast<uint8_t>(caps.size()));
+        opt_params.insert(opt_params.end(), caps.begin(), caps.end());
+    }
+
+    const uint32_t eff_asn = open.effective_asn();
+    const uint16_t hdr_as =
+        (open.my_as_2byte != 0)
+            ? open.my_as_2byte
+            : (eff_asn > 65535u ? kBgpAsTrans : static_cast<uint16_t>(eff_asn));
+
+    std::vector<uint8_t> body;
+    body.reserve(10 + opt_params.size());
+    body.push_back(open.version);
+    push_u16(body, hdr_as);
+    push_u16(body, open.hold_time_sec);
+    body.insert(body.end(), open.bgp_identifier.bytes.begin(),
+                open.bgp_identifier.bytes.begin() + 4);
+    body.push_back(static_cast<uint8_t>(opt_params.size()));
+    body.insert(body.end(), opt_params.begin(), opt_params.end());
+
+    std::vector<uint8_t> out;
+    out.reserve(kBgpHeaderSize + body.size());
+    append_bgp_header(out, BgpMessageType::Open, body.size());
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::optional<BgpOpenMessage> decode_bgp_open(std::span<const uint8_t> frame,
+                                              BgpErrorCode& err_code,
+                                              uint8_t& err_subcode,
+                                              std::vector<uint8_t>& err_data,
+                                              std::string* diag) {
+    err_data.clear();
+    auto hdr = peek_bgp_frame_header(frame, /*extended_message_enabled=*/false,
+                                     err_code, err_subcode, err_data);
+    if (!hdr.has_value()) {
+        if (diag) *diag = "invalid BGP header on OPEN";
+        return std::nullopt;
+    }
+    if (hdr->type != BgpMessageType::Open || frame.size() != hdr->length) {
+        err_code = BgpErrorCode::MessageHeaderError;
+        err_subcode = 2;
+        if (diag) *diag = "unexpected message type or truncated OPEN";
+        return std::nullopt;
+    }
+
+    const uint8_t* body = frame.data() + kBgpHeaderSize;
+    const size_t body_len = frame.size() - kBgpHeaderSize;
+
+    BgpOpenMessage out;
+    out.capabilities.mp_ipv4_unicast = false;
+    out.capabilities.mp_ipv6_unicast = false;
+    out.capabilities.ext_nexthop_ipv4_via_ipv6 = false;
+    out.capabilities.extended_message = false;
+    out.capabilities.four_octet_asn = std::nullopt;
+    out.capabilities.link_local_nexthop = false;
+
+    out.version = body[0];
+    if (out.version != kBgpVersion) {
+        err_code = BgpErrorCode::OpenMessageError;
+        err_subcode = 1;  // Unsupported Version Number
+        push_u16(err_data, kBgpVersion);
+        if (diag) *diag = "unsupported BGP version";
+        return std::nullopt;
+    }
+
+    out.my_as_2byte = read_u16(body + 1);
+    out.hold_time_sec = read_u16(body + 3);
+    if (out.hold_time_sec == 1 || out.hold_time_sec == 2) {
+        err_code = BgpErrorCode::OpenMessageError;
+        err_subcode = 6;  // Unacceptable Hold Time
+        if (diag) *diag = "unacceptable BGP HoldTime (1 or 2)";
+        return std::nullopt;
+    }
+
+    out.bgp_identifier.family = 4;
+    out.bgp_identifier.bytes.fill(0);
+    std::memcpy(out.bgp_identifier.bytes.data(), body + 5, 4);
+    if (out.bgp_identifier.to_v4_host_u32() == 0 ||
+        is_multicast_or_broadcast_addr(out.bgp_identifier)) {
+        err_code = BgpErrorCode::OpenMessageError;
+        err_subcode = 3;  // Bad BGP Identifier
+        if (diag) *diag = "invalid BGP Identifier in OPEN";
+        return std::nullopt;
+    }
+
+    const size_t opt_len = body[9];
+    if (10 + opt_len != body_len) {
+        err_code = BgpErrorCode::OpenMessageError;
+        err_subcode = 0;  // Unspecific OPEN error (malformed Optional Parameters)
+        if (diag) *diag = "OPEN Optional Parameters length mismatch";
+        return std::nullopt;
+    }
+
+    size_t pos = 10;
+    while (pos < body_len) {
+        if (pos + 2 > body_len) {
+            err_code = BgpErrorCode::OpenMessageError;
+            err_subcode = 0;
+            return std::nullopt;
+        }
+        const uint8_t param_type = body[pos];
+        const uint8_t param_len = body[pos + 1];
+        pos += 2;
+        if (pos + param_len > body_len) {
+            err_code = BgpErrorCode::OpenMessageError;
+            err_subcode = 0;
+            return std::nullopt;
+        }
+        if (param_type != 2) {
+            err_code = BgpErrorCode::OpenMessageError;
+            err_subcode = 4;  // Unsupported Optional Parameter
+            return std::nullopt;
+        }
+        size_t cpos = 0;
+        const uint8_t* cbuf = body + pos;
+        while (cpos < param_len) {
+            if (cpos + 2 > param_len) {
+                err_code = BgpErrorCode::OpenMessageError;
+                err_subcode = 0;
+                return std::nullopt;
+            }
+            const uint8_t cap_code = cbuf[cpos];
+            const uint8_t cap_len = cbuf[cpos + 1];
+            cpos += 2;
+            if (cpos + cap_len > param_len) {
+                err_code = BgpErrorCode::OpenMessageError;
+                err_subcode = 0;
+                return std::nullopt;
+            }
+            const uint8_t* cval = cbuf + cpos;
+            if (cap_code == kCapMpBgp) {
+                if (cap_len != 4) {
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = 0;
+                    return std::nullopt;
+                }
+                const uint16_t afi = read_u16(cval);
+                const uint8_t safi = cval[3];
+                if (afi == kAfiIpv4 && safi == kSafiUnicast) {
+                    out.capabilities.mp_ipv4_unicast = true;
+                } else if (afi == kAfiIpv6 && safi == kSafiUnicast) {
+                    out.capabilities.mp_ipv6_unicast = true;
+                }
+            } else if (cap_code == kCapExtendedNextHop) {
+                if (cap_len % 6 != 0) {
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = 0;
+                    return std::nullopt;
+                }
+                for (size_t off = 0; off < cap_len; off += 6) {
+                    const uint16_t nlri_afi = read_u16(cval + off);
+                    const uint16_t nlri_safi = read_u16(cval + off + 2);
+                    const uint16_t nh_afi = read_u16(cval + off + 4);
+                    if (nlri_afi == kAfiIpv4 &&
+                        (nlri_safi == kSafiUnicast || (nlri_safi & 0xFFu) == kSafiUnicast) &&
+                        nh_afi == kAfiIpv6) {
+                        out.capabilities.ext_nexthop_ipv4_via_ipv6 = true;
+                    }
+                }
+            } else if (cap_code == kCapExtendedMessage) {
+                if (cap_len != 0) {
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = 0;
+                    return std::nullopt;
+                }
+                out.capabilities.extended_message = true;
+            } else if (cap_code == kCapFourOctetAsn) {
+                if (cap_len != 4) {
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = 0;
+                    return std::nullopt;
+                }
+                out.capabilities.four_octet_asn = read_u32(cval);
+            } else if (cap_code == kCapLinkLocalNextHop) {
+                if (cap_len != 0) {
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = 0;
+                    return std::nullopt;
+                }
+                out.capabilities.link_local_nexthop = true;
+            }
+            cpos += cap_len;
+        }
+        pos += param_len;
+    }
+
+    if (out.effective_asn() == 0) {
+        err_code = BgpErrorCode::OpenMessageError;
+        err_subcode = 2;  // Bad Peer AS
+        if (diag) *diag = "OPEN carries zero Peer AS";
+        return std::nullopt;
+    }
+    if (out.capabilities.four_octet_asn.has_value()) {
+        const uint32_t as4 = *out.capabilities.four_octet_asn;
+        if (as4 <= 65535u && out.my_as_2byte != as4) {
+            err_code = BgpErrorCode::OpenMessageError;
+            err_subcode = 2;
+            if (diag) *diag = "OPEN 2-byte AS disagrees with Capability 65 4-octet AS";
+            return std::nullopt;
+        }
+        if (as4 > 65535u && out.my_as_2byte != kBgpAsTrans) {
+            err_code = BgpErrorCode::OpenMessageError;
+            err_subcode = 2;
+            if (diag) *diag = "OPEN 4-octet AS > 65535 requires AS_TRANS (23456) in 2-byte field";
+            return std::nullopt;
+        }
+    }
+    return out;
+}
+
+std::vector<uint8_t> encode_bgp_keepalive() {
+    std::vector<uint8_t> out;
+    out.reserve(kBgpHeaderSize);
+    append_bgp_header(out, BgpMessageType::Keepalive, 0);
+    return out;
+}
+
+std::vector<uint8_t> encode_bgp_notification(BgpErrorCode code,
+                                             uint8_t subcode,
+                                             std::span<const uint8_t> data) {
+    std::vector<uint8_t> out;
+    out.reserve(kBgpHeaderSize + 2 + data.size());
+    append_bgp_header(out, BgpMessageType::Notification, 2 + data.size());
+    out.push_back(static_cast<uint8_t>(code));
+    out.push_back(subcode);
+    out.insert(out.end(), data.begin(), data.end());
+    return out;
+}
+
+std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& classic_withdrawn_v4,
+                                       const std::vector<ip_stack::IpCidr>& mp_unreach,
+                                       uint16_t mp_unreach_afi,
+                                       const BgpUpdateAttributes& attrs,
+                                       const std::vector<ip_stack::IpCidr>& classic_nlri_v4,
+                                       const BgpSessionEncodeParams& params) {
+    std::vector<uint8_t> withdrawn_bytes;
+    for (const auto& p : classic_withdrawn_v4) {
+        if (p.network.is_v4()) encode_nlri_prefix(withdrawn_bytes, p);
+    }
+
+    const bool has_reachable = !classic_nlri_v4.empty() || !attrs.mp_reach_nlri.empty();
+
+    std::vector<uint8_t> attr_bytes;
+    if (has_reachable) {
+        // 1. ORIGIN (Well-known Mandatory, flags = 0x40)
+        const uint8_t origin_val[1] = {attrs.origin};
+        append_attr(attr_bytes, kAttrFlagTransitive, kAttrOrigin, origin_val);
+
+        // 2. AS_PATH (+ RFC 6793 AS4_PATH when speaking to a 2-octet peer with >65535 ASNs)
+        bool needed_as4 = false;
+        const auto as_bytes = serialize_as_path(attrs.as_path, params.four_byte_asn, &needed_as4);
+        append_attr(attr_bytes, kAttrFlagTransitive, kAttrAsPath, as_bytes);
+
+        // 3. NEXT_HOP (for classic IPv4 NLRI)
+        if (!classic_nlri_v4.empty() && attrs.next_hop_v4.has_value() &&
+            attrs.next_hop_v4->is_v4()) {
+            append_attr(attr_bytes, kAttrFlagTransitive, kAttrNextHop,
+                        std::span<const uint8_t>(attrs.next_hop_v4->bytes.data(), 4));
+        }
+
+        // 4. MED (Optional Non-transitive = 0x80)
+        if (attrs.med.has_value()) {
+            std::vector<uint8_t> v;
+            push_u32(v, *attrs.med);
+            append_attr(attr_bytes, kAttrFlagOptional, kAttrMed, v);
+        }
+
+        // 5. LOCAL_PREF (Well-known on iBGP only, flags = 0x40)
+        if (!params.is_ebgp) {
+            std::vector<uint8_t> v;
+            push_u32(v, attrs.local_pref.value_or(100));
+            append_attr(attr_bytes, kAttrFlagTransitive, kAttrLocalPref, v);
+        }
+
+        // 6. ATOMIC_AGGREGATE
+        if (attrs.atomic_aggregate) {
+            append_attr(attr_bytes, kAttrFlagTransitive, kAttrAtomicAggregate, {});
+        }
+
+        // 7. AGGREGATOR (+ AS4_AGGREGATOR if 2-byte session & ASN > 65535)
+        if (attrs.aggregator.has_value() && attrs.aggregator->second.is_v4()) {
+            const uint32_t agg_asn = attrs.aggregator->first;
+            const auto& agg_ip = attrs.aggregator->second;
+            std::vector<uint8_t> v;
+            if (params.four_byte_asn) {
+                push_u32(v, agg_asn);
+            } else {
+                push_u16(v, agg_asn > 65535u ? kBgpAsTrans : static_cast<uint16_t>(agg_asn));
+            }
+            v.insert(v.end(), agg_ip.bytes.begin(), agg_ip.bytes.begin() + 4);
+            append_attr(attr_bytes, kAttrFlagOptional | kAttrFlagTransitive, kAttrAggregator, v);
+
+            if (!params.four_byte_asn && agg_asn > 65535u) {
+                std::vector<uint8_t> v4;
+                push_u32(v4, agg_asn);
+                v4.insert(v4.end(), agg_ip.bytes.begin(), agg_ip.bytes.begin() + 4);
+                append_attr(attr_bytes, kAttrFlagOptional | kAttrFlagTransitive,
+                            kAttrAs4Aggregator, v4);
+            }
+        }
+
+        // 8. COMMUNITIES
+        if (!attrs.communities.empty()) {
+            std::vector<uint8_t> v;
+            v.reserve(attrs.communities.size() * 4);
+            for (uint32_t c : attrs.communities) push_u32(v, c);
+            append_attr(attr_bytes, kAttrFlagOptional | kAttrFlagTransitive, kAttrCommunities, v);
+        }
+
+        // 9 & 10. ORIGINATOR_ID & CLUSTER_LIST (RFC 4456, iBGP only, Optional Non-transitive)
+        if (!params.is_ebgp) {
+            if (attrs.originator_id.has_value() && attrs.originator_id->is_v4()) {
+                append_attr(attr_bytes, kAttrFlagOptional, kAttrOriginatorId,
+                            std::span<const uint8_t>(attrs.originator_id->bytes.data(), 4));
+            }
+            if (!attrs.cluster_list.empty()) {
+                std::vector<uint8_t> v;
+                for (const auto& cid : attrs.cluster_list) {
+                    if (cid.is_v4()) {
+                        v.insert(v.end(), cid.bytes.begin(), cid.bytes.begin() + 4);
+                    }
+                }
+                if (!v.empty()) {
+                    append_attr(attr_bytes, kAttrFlagOptional, kAttrClusterList, v);
+                }
+            }
+        }
+
+        // 14. MP_REACH_NLRI (Optional Non-transitive = 0x80)
+        if (!attrs.mp_reach_nlri.empty() && attrs.mp_next_hop.has_value()) {
+            std::vector<uint8_t> mp;
+            const uint16_t afi =
+                (attrs.mp_reach_afi != 0)
+                    ? attrs.mp_reach_afi
+                    : (attrs.mp_reach_nlri.front().network.is_v4() ? kAfiIpv4 : kAfiIpv6);
+            push_u16(mp, afi);
+            mp.push_back(kSafiUnicast);
+            if (attrs.mp_next_hop->is_v4()) {
+                mp.push_back(4);
+                mp.insert(mp.end(), attrs.mp_next_hop->bytes.begin(),
+                          attrs.mp_next_hop->bytes.begin() + 4);
+            } else {
+                const bool include_ll = attrs.mp_link_local_next_hop.has_value() &&
+                                        attrs.mp_link_local_next_hop->is_v6();
+                mp.push_back(include_ll ? 32 : 16);
+                mp.insert(mp.end(), attrs.mp_next_hop->bytes.begin(),
+                          attrs.mp_next_hop->bytes.end());
+                if (include_ll) {
+                    mp.insert(mp.end(), attrs.mp_link_local_next_hop->bytes.begin(),
+                              attrs.mp_link_local_next_hop->bytes.end());
+                }
+            }
+            mp.push_back(0);  // Reserved SNPA count = 0
+            for (const auto& p : attrs.mp_reach_nlri) {
+                encode_nlri_prefix(mp, p);
+            }
+            append_attr(attr_bytes, kAttrFlagOptional, kAttrMpReachNlri, mp);
+        }
+
+        // 17. AS4_PATH (RFC 6793 when 2-byte session carries 4-byte ASNs)
+        if (!params.four_byte_asn && needed_as4) {
+            const auto as4_bytes = serialize_as_path(attrs.as_path, /*four_byte_asn=*/true);
+            append_attr(attr_bytes, kAttrFlagOptional | kAttrFlagTransitive,
+                        kAttrAs4Path, as4_bytes);
+        }
+
+        // 26. AIGP (RFC 7311: Optional Non-transitive = 0x80, TLV Type=1, Length=11, Value=u64)
+        if (attrs.aigp_metric.has_value()) {
+            std::vector<uint8_t> tlv;
+            tlv.reserve(11);
+            tlv.push_back(1);       // AIGP TLV Type 1
+            push_u16(tlv, 11);      // TLV Length including 3-byte header
+            push_u64(tlv, *attrs.aigp_metric);
+            append_attr(attr_bytes, kAttrFlagOptional, kAttrAigp, tlv);
+        }
+    }
+
+    // 15. MP_UNREACH_NLRI
+    if (!mp_unreach.empty()) {
+        std::vector<uint8_t> unreach;
+        const uint16_t afi =
+            (mp_unreach_afi != 0)
+                ? mp_unreach_afi
+                : (mp_unreach.front().network.is_v4() ? kAfiIpv4 : kAfiIpv6);
+        push_u16(unreach, afi);
+        unreach.push_back(kSafiUnicast);
+        for (const auto& p : mp_unreach) {
+            encode_nlri_prefix(unreach, p);
+        }
+        append_attr(attr_bytes, kAttrFlagOptional, kAttrMpUnreachNlri, unreach);
+    }
+
+    std::vector<uint8_t> nlri_bytes;
+    for (const auto& p : classic_nlri_v4) {
+        if (p.network.is_v4()) encode_nlri_prefix(nlri_bytes, p);
+    }
+
+    const size_t body_len = 2 + withdrawn_bytes.size() + 2 + attr_bytes.size() + nlri_bytes.size();
+    std::vector<uint8_t> out;
+    out.reserve(kBgpHeaderSize + body_len);
+    append_bgp_header(out, BgpMessageType::Update, body_len);
+    push_u16(out, static_cast<uint16_t>(withdrawn_bytes.size()));
+    out.insert(out.end(), withdrawn_bytes.begin(), withdrawn_bytes.end());
+    push_u16(out, static_cast<uint16_t>(attr_bytes.size()));
+    out.insert(out.end(), attr_bytes.begin(), attr_bytes.end());
+    out.insert(out.end(), nlri_bytes.begin(), nlri_bytes.end());
+    return out;
+}
+
+DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
+                                   const BgpSessionEncodeParams& params) {
+    DecodedBgpUpdate res;
+    auto fail_reset = [&](BgpErrorCode code, uint8_t subcode, const char* msg) {
+        res.action = UpdateErrorAction::SessionReset;
+        res.notify_code = code;
+        res.notify_subcode = subcode;
+        res.diagnostic = msg;
+        return res;
+    };
+
+    auto hdr = peek_bgp_frame_header(frame, params.extended_message,
+                                     res.notify_code, res.notify_subcode, res.notify_data);
+    if (!hdr.has_value()) {
+        res.action = UpdateErrorAction::SessionReset;
+        res.diagnostic = "invalid BGP header on UPDATE";
+        return res;
+    }
+    if (hdr->type != BgpMessageType::Update || frame.size() != hdr->length) {
+        return fail_reset(BgpErrorCode::MessageHeaderError, 2, "truncated UPDATE frame");
+    }
+
+    const uint8_t* body = frame.data() + kBgpHeaderSize;
+    const size_t body_len = frame.size() - kBgpHeaderSize;
+    if (body_len < 4) {
+        return fail_reset(BgpErrorCode::MessageHeaderError, 2, "UPDATE shorter than 23 bytes");
+    }
+
+    const uint16_t withdrawn_len = read_u16(body);
+    if (2 + static_cast<size_t>(withdrawn_len) + 2 > body_len) {
+        return fail_reset(BgpErrorCode::UpdateMessageError, 1,
+                          "Withdrawn Routes Length overflows UPDATE");
+    }
+    if (!decode_nlri_list(body + 2, withdrawn_len, 4, res.withdrawn)) {
+        return fail_reset(BgpErrorCode::UpdateMessageError, 10,
+                          "malformed IPv4 prefix in Withdrawn Routes");
+    }
+
+    const uint16_t attr_len = read_u16(body + 2 + withdrawn_len);
+    const size_t attr_offset = 4 + static_cast<size_t>(withdrawn_len);
+    if (attr_offset + static_cast<size_t>(attr_len) > body_len) {
+        return fail_reset(BgpErrorCode::UpdateMessageError, 1,
+                          "Total Path Attribute Length overflows UPDATE");
+    }
+
+    const size_t nlri_offset = attr_offset + static_cast<size_t>(attr_len);
+    if (!decode_nlri_list(body + nlri_offset, body_len - nlri_offset, 4, res.classic_nlri_v4)) {
+        return fail_reset(BgpErrorCode::UpdateMessageError, 10,
+                          "malformed IPv4 prefix in classic NLRI");
+    }
+
+    // Parse Path Attributes applying RFC 7606 error classification.
+    bool treat_as_withdraw = false;
+    std::string taw_reason;
+    auto mark_taw = [&](const char* reason) {
+        if (!treat_as_withdraw) {
+            treat_as_withdraw = true;
+            taw_reason = reason;
+        }
+    };
+
+    std::set<uint8_t> seen_attrs;
+    bool has_origin = false;
+    bool has_as_path = false;
+    bool has_next_hop_v4 = false;
+    std::optional<std::vector<BgpAsPathSegment>> parsed_as4_path;
+    std::optional<std::pair<uint32_t, ip_stack::IpAddr>> parsed_as4_agg;
+
+    const uint8_t* abuf = body + attr_offset;
+    size_t apos = 0;
+    while (apos < attr_len) {
+        if (apos + 2 > attr_len) {
+            return fail_reset(BgpErrorCode::UpdateMessageError, 1,
+                              "truncated Path Attribute header");
+        }
+        const uint8_t flags = abuf[apos];
+        const uint8_t code = abuf[apos + 1];
+        apos += 2;
+
+        size_t alen = 0;
+        if ((flags & kAttrFlagExtendedLen) != 0) {
+            if (apos + 2 > attr_len) {
+                return fail_reset(BgpErrorCode::UpdateMessageError, 1,
+                                  "truncated extended Path Attribute length");
+            }
+            alen = read_u16(abuf + apos);
+            apos += 2;
+        } else {
+            if (apos + 1 > attr_len) {
+                return fail_reset(BgpErrorCode::UpdateMessageError, 1,
+                                  "truncated Path Attribute length");
+            }
+            alen = abuf[apos];
+            apos += 1;
+        }
+
+        if (apos + alen > attr_len) {
+            // RFC 7606 §4: attribute length overruns Total Path Attribute Length.
+            return fail_reset(BgpErrorCode::UpdateMessageError, 5,
+                              "Path Attribute length exceeds Total Path Attribute Length");
+        }
+
+        const uint8_t* aval = abuf + apos;
+        apos += alen;
+
+        // RFC 7606 §3(e): duplicate attributes -> discard duplicates except MP_REACH/MP_UNREACH.
+        if (!seen_attrs.insert(code).second) {
+            if (code == kAttrMpReachNlri || code == kAttrMpUnreachNlri) {
+                return fail_reset(BgpErrorCode::UpdateMessageError, 1,
+                                  "duplicate MP_REACH_NLRI or MP_UNREACH_NLRI attribute");
+            }
+            ++res.discarded_attributes;
+            continue;
+        }
+
+        switch (code) {
+            case kAttrOrigin: {
+                if ((flags & kAttrFlagOptional) != 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen != 1 || aval[0] > 2) {
+                    mark_taw("RFC 7606 §7.1: malformed ORIGIN attribute");
+                    break;
+                }
+                res.attrs.origin = aval[0];
+                has_origin = true;
+                break;
+            }
+            case kAttrAsPath: {
+                if ((flags & kAttrFlagOptional) != 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    !parse_as_path_bytes(aval, alen, params.four_byte_asn, res.attrs.as_path)) {
+                    mark_taw("RFC 7606 §7.2: malformed AS_PATH attribute");
+                    break;
+                }
+                has_as_path = true;
+                break;
+            }
+            case kAttrNextHop: {
+                if ((flags & kAttrFlagOptional) != 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen != 4) {
+                    mark_taw("RFC 7606 §7.3: malformed NEXT_HOP attribute length/flags");
+                    break;
+                }
+                ip_stack::IpAddr nh;
+                nh.family = 4;
+                nh.bytes.fill(0);
+                std::memcpy(nh.bytes.data(), aval, 4);
+                if (is_unspecified_addr(nh) || is_multicast_or_broadcast_addr(nh)) {
+                    mark_taw("RFC 7606 §7.3: syntactically invalid IPv4 NEXT_HOP");
+                    break;
+                }
+                res.attrs.next_hop_v4 = nh;
+                has_next_hop_v4 = true;
+                break;
+            }
+            case kAttrMed: {
+                if ((flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) != 0 ||
+                    alen != 4) {
+                    mark_taw("RFC 7606 §7.4: malformed MULTI_EXIT_DISC attribute");
+                    break;
+                }
+                res.attrs.med = read_u32(aval);
+                break;
+            }
+            case kAttrLocalPref: {
+                if (params.is_ebgp) {
+                    // RFC 7606 §7.5: LOCAL_PREF on eBGP -> attribute discard.
+                    ++res.discarded_attributes;
+                    break;
+                }
+                if ((flags & kAttrFlagOptional) != 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen != 4) {
+                    mark_taw("RFC 7606 §7.5: malformed LOCAL_PREF attribute on iBGP");
+                    break;
+                }
+                res.attrs.local_pref = read_u32(aval);
+                break;
+            }
+            case kAttrAtomicAggregate: {
+                if (alen != 0) {
+                    // RFC 7606 §7.6: attribute discard.
+                    ++res.discarded_attributes;
+                    break;
+                }
+                res.attrs.atomic_aggregate = true;
+                break;
+            }
+            case kAttrAggregator: {
+                const size_t expected = params.four_byte_asn ? 8 : 6;
+                if (alen != expected) {
+                    // RFC 7606 §7.7: attribute discard.
+                    ++res.discarded_attributes;
+                    break;
+                }
+                const uint32_t agg_as =
+                    params.four_byte_asn ? read_u32(aval) : static_cast<uint32_t>(read_u16(aval));
+                ip_stack::IpAddr agg_ip;
+                agg_ip.family = 4;
+                std::memcpy(agg_ip.bytes.data(), aval + (params.four_byte_asn ? 4 : 2), 4);
+                res.attrs.aggregator = std::make_pair(agg_as, agg_ip);
+                break;
+            }
+            case kAttrCommunities: {
+                if (alen == 0 || (alen % 4) != 0) {
+                    // RFC 7606 §7.8: attribute discard.
+                    ++res.discarded_attributes;
+                    break;
+                }
+                res.attrs.communities.reserve(alen / 4);
+                for (size_t off = 0; off < alen; off += 4) {
+                    res.attrs.communities.push_back(read_u32(aval + off));
+                }
+                break;
+            }
+            case kAttrOriginatorId: {
+                if (params.is_ebgp) {
+                    ++res.discarded_attributes;
+                    break;
+                }
+                if ((flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) != 0 ||
+                    alen != 4) {
+                    mark_taw("RFC 7606 §7.9: malformed ORIGINATOR_ID attribute");
+                    break;
+                }
+                ip_stack::IpAddr oid;
+                oid.family = 4;
+                std::memcpy(oid.bytes.data(), aval, 4);
+                res.attrs.originator_id = oid;
+                break;
+            }
+            case kAttrClusterList: {
+                if (params.is_ebgp) {
+                    ++res.discarded_attributes;
+                    break;
+                }
+                if ((flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) != 0 ||
+                    alen == 0 || (alen % 4) != 0) {
+                    mark_taw("RFC 7606 §7.10: malformed CLUSTER_LIST attribute");
+                    break;
+                }
+                for (size_t off = 0; off < alen; off += 4) {
+                    ip_stack::IpAddr cid;
+                    cid.family = 4;
+                    std::memcpy(cid.bytes.data(), aval + off, 4);
+                    res.attrs.cluster_list.push_back(cid);
+                }
+                break;
+            }
+            case kAttrMpReachNlri: {
+                // RFC 7606 §7.11: malformed MP_REACH_NLRI requires session reset.
+                if (alen < 5) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 9,
+                                      "MP_REACH_NLRI shorter than 5 bytes");
+                }
+                const uint16_t afi = read_u16(aval);
+                const uint8_t safi = aval[2];
+                const uint8_t nh_len = aval[3];
+                if ((afi != kAfiIpv4 && afi != kAfiIpv6) || safi != kSafiUnicast) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 9,
+                                      "unsupported AFI/SAFI in MP_REACH_NLRI");
+                }
+                if (4 + static_cast<size_t>(nh_len) + 1 > alen) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 9,
+                                      "MP_REACH_NLRI next-hop length overflows attribute");
+                }
+                const uint8_t* nh_ptr = aval + 4;
+                if (nh_len == 4 && afi == kAfiIpv4) {
+                    ip_stack::IpAddr nh;
+                    nh.family = 4;
+                    std::memcpy(nh.bytes.data(), nh_ptr, 4);
+                    res.attrs.mp_next_hop = nh;
+                } else if (nh_len == 16) {
+                    ip_stack::IpAddr nh;
+                    nh.family = 6;
+                    std::memcpy(nh.bytes.data(), nh_ptr, 16);
+                    res.attrs.mp_next_hop = nh;
+                } else if (nh_len == 32) {
+                    ip_stack::IpAddr nh_g;
+                    nh_g.family = 6;
+                    std::memcpy(nh_g.bytes.data(), nh_ptr, 16);
+                    ip_stack::IpAddr nh_ll;
+                    nh_ll.family = 6;
+                    std::memcpy(nh_ll.bytes.data(), nh_ptr + 16, 16);
+                    res.attrs.mp_next_hop = is_unspecified_addr(nh_g) ? nh_ll : nh_g;
+                    res.attrs.mp_link_local_next_hop = nh_ll;
+                } else {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 9,
+                                      "invalid next-hop length in MP_REACH_NLRI");
+                }
+
+                const size_t nlri_pos = 4 + static_cast<size_t>(nh_len) + 1;
+                const uint8_t fam = (afi == kAfiIpv4) ? 4 : 6;
+                res.attrs.mp_reach_afi = afi;
+                if (!decode_nlri_list(aval + nlri_pos, alen - nlri_pos, fam,
+                                      res.attrs.mp_reach_nlri)) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 9,
+                                      "malformed NLRI inside MP_REACH_NLRI");
+                }
+                if (is_unspecified_addr(*res.attrs.mp_next_hop) ||
+                    is_multicast_or_broadcast_addr(*res.attrs.mp_next_hop)) {
+                    mark_taw("syntactically invalid next hop in MP_REACH_NLRI");
+                }
+                break;
+            }
+            case kAttrMpUnreachNlri: {
+                if (alen < 3) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 9,
+                                      "MP_UNREACH_NLRI shorter than 3 bytes");
+                }
+                const uint16_t afi = read_u16(aval);
+                const uint8_t safi = aval[2];
+                if ((afi != kAfiIpv4 && afi != kAfiIpv6) || safi != kSafiUnicast) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 9,
+                                      "unsupported AFI/SAFI in MP_UNREACH_NLRI");
+                }
+                const uint8_t fam = (afi == kAfiIpv4) ? 4 : 6;
+                if (!decode_nlri_list(aval + 3, alen - 3, fam, res.withdrawn)) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 9,
+                                      "malformed NLRI inside MP_UNREACH_NLRI");
+                }
+                break;
+            }
+            case kAttrAs4Path: {
+                if (params.four_byte_asn) {
+                    // RFC 6793 §4.1: discard AS4_PATH on native 4-octet BGP sessions.
+                    ++res.discarded_attributes;
+                    break;
+                }
+                std::vector<BgpAsPathSegment> segs4;
+                if (!parse_as_path_bytes(aval, alen, /*four_byte_asn=*/true, segs4)) {
+                    ++res.discarded_attributes;
+                    break;
+                }
+                parsed_as4_path = std::move(segs4);
+                break;
+            }
+            case kAttrAs4Aggregator: {
+                if (params.four_byte_asn || alen != 8) {
+                    ++res.discarded_attributes;
+                    break;
+                }
+                const uint32_t agg_as4 = read_u32(aval);
+                ip_stack::IpAddr agg_ip;
+                agg_ip.family = 4;
+                std::memcpy(agg_ip.bytes.data(), aval + 4, 4);
+                parsed_as4_agg = std::make_pair(agg_as4, agg_ip);
+                break;
+            }
+            case kAttrAigp: {
+                // RFC 7311 §3.2 / RFC 7606 §7.13: malformed AIGP -> attribute discard.
+                size_t tpos = 0;
+                bool aigp_bad = (alen < 11);
+                std::optional<uint64_t> first_aigp;
+                while (!aigp_bad && tpos < alen) {
+                    if (tpos + 3 > alen) {
+                        aigp_bad = true;
+                        break;
+                    }
+                    const uint8_t tlv_type = aval[tpos];
+                    const uint16_t tlv_len = read_u16(aval + tpos + 1);
+                    if (tlv_len < 3 || tpos + tlv_len > alen) {
+                        aigp_bad = true;
+                        break;
+                    }
+                    if (tlv_type == 1) {
+                        if (tlv_len != 11) {
+                            aigp_bad = true;
+                            break;
+                        }
+                        if (!first_aigp.has_value()) {
+                            first_aigp = read_u64(aval + tpos + 3);
+                        }
+                    }
+                    tpos += tlv_len;
+                }
+                if (aigp_bad || !first_aigp.has_value()) {
+                    ++res.discarded_attributes;
+                } else {
+                    res.attrs.aigp_metric = *first_aigp;
+                }
+                break;
+            }
+            default: {
+                // Unrecognized attribute: if Well-known (Optional bit clear) -> treat-as-withdraw
+                // when NLRIs present, else ignore optional transitive/non-transitive safely.
+                if ((flags & kAttrFlagOptional) == 0) {
+                    mark_taw("unrecognized well-known attribute");
+                }
+                break;
+            }
+        }
+    }
+
+    // Reconstruct 4-octet AS_PATH on legacy 2-octet speaker sessions per RFC 6793 §4.2.3.
+    if (!params.four_byte_asn && has_as_path && parsed_as4_path.has_value()) {
+        const size_t n2 = total_as_count(res.attrs.as_path);
+        const size_t n4 = total_as_count(*parsed_as4_path);
+        if (n2 >= n4) {
+            const size_t keep_leading = n2 - n4;
+            std::vector<BgpAsPathSegment> merged;
+            size_t kept = 0;
+            for (const auto& s : res.attrs.as_path) {
+                if (kept >= keep_leading) break;
+                BgpAsPathSegment part;
+                part.segment_type = s.segment_type;
+                for (uint32_t a : s.asns) {
+                    if (kept >= keep_leading) break;
+                    part.asns.push_back(a);
+                    ++kept;
+                }
+                if (!part.asns.empty()) merged.push_back(std::move(part));
+            }
+            for (const auto& s4 : *parsed_as4_path) {
+                merged.push_back(s4);
+            }
+            res.attrs.as_path = std::move(merged);
+        }
+    }
+    if (!params.four_byte_asn && parsed_as4_agg.has_value() &&
+        res.attrs.aggregator.has_value() &&
+        res.attrs.aggregator->first == kBgpAsTrans) {
+        res.attrs.aggregator = *parsed_as4_agg;
+    }
+
+    // Check mandatory attributes whenever reachable NLRIs are present (RFC 7606 §3(c)).
+    const bool has_any_reachable =
+        !res.classic_nlri_v4.empty() || !res.attrs.mp_reach_nlri.empty();
+    if (has_any_reachable) {
+        if (!has_origin) mark_taw("missing mandatory ORIGIN attribute");
+        if (!has_as_path) mark_taw("missing mandatory AS_PATH attribute");
+        if (!res.classic_nlri_v4.empty() && !has_next_hop_v4) {
+            mark_taw("missing mandatory NEXT_HOP attribute for classic IPv4 NLRI");
+        }
+    }
+
+    if (treat_as_withdraw) {
+        if (has_any_reachable) {
+            res.action = UpdateErrorAction::TreatAsWithdraw;
+            res.diagnostic = taw_reason;
+            for (const auto& p : res.classic_nlri_v4) res.withdrawn.push_back(p);
+            for (const auto& p : res.attrs.mp_reach_nlri) res.withdrawn.push_back(p);
+            res.classic_nlri_v4.clear();
+            res.attrs.mp_reach_nlri.clear();
+        } else {
+            // Pure withdrawal UPDATE with stray malformed attribute: apply withdrawals cleanly.
+            ++res.discarded_attributes;
+        }
+    }
+    return res;
+}
+
+// ------------------------------------------------------------- BgpEngine ---
+
+struct BgpEngine::LearnedRoute {
+    ip_stack::IpCidr prefix{};
+    ip_stack::IpAddr next_hop{};
+    std::string next_hop_link_scope;  // non-empty when `next_hop` is link-local on a PeerLink
+    uint32_t local_pref{100};
+    uint8_t origin{0};
+    std::vector<BgpAsPathSegment> as_path;
+    std::optional<uint32_t> med;
+    std::optional<uint64_t> received_aigp;
+    std::vector<uint32_t> communities;
+    std::optional<ip_stack::IpAddr> originator_id;
+    std::vector<ip_stack::IpAddr> cluster_list;
+    ip_stack::IpAddr sender_router_id{};
+    bool from_ebgp{true};
+    bool from_rr_client{false};
+};
+
+struct BgpEngine::ResolvedCandidate {
+    bool is_local_origin{false};
+    ip_stack::IpCidr prefix{};
+    FibDisposition disposition{FibDisposition::Drop};
+    std::string source_neighbor_id;
+    std::string egress_link_name;
+    std::shared_ptr<PeerLink> egress_peer_link;
+    std::shared_ptr<std::atomic<bool>> egress_link_retired;
+    std::optional<ip_stack::IpAddr> gateway;
+
+    // Ranking attributes
+    uint32_t local_pref{100};
+    std::optional<uint64_t> received_aigp;
+    std::optional<uint64_t> total_aigp;
+    uint32_t as_path_len{0};
+    std::vector<BgpAsPathSegment> as_path;
+    uint8_t origin{0};
+    std::optional<uint32_t> med;
+    std::optional<uint32_t> first_as;
+    bool from_ebgp{false};
+    bool from_rr_client{false};
+    uint64_t next_hop_cost_us{0};
+    uint32_t tie_router_id{0};
+    size_t cluster_list_len{0};
+    std::string tie_neighbor_key;
+
+    // Attributes preserved for export
+    ip_stack::IpAddr original_next_hop{};
+    std::string original_next_hop_scope;
+    std::vector<uint32_t> communities;
+    std::optional<ip_stack::IpAddr> originator_id;
+    std::vector<ip_stack::IpAddr> cluster_list;
+    ip_stack::IpAddr sender_router_id{};
+};
+
+struct ExportedRouteSignature {
+    ip_stack::IpAddr next_hop{};
+    uint8_t origin{0};
+    std::vector<BgpAsPathSegment> as_path;
+    std::optional<uint32_t> med;
+    std::optional<uint32_t> local_pref;
+    std::optional<uint64_t> aigp_metric;
+    std::optional<ip_stack::IpAddr> originator_id;
+    std::vector<ip_stack::IpAddr> cluster_list;
+    std::vector<uint32_t> communities;
+    bool via_mp_reach{false};
+
+    bool operator==(const ExportedRouteSignature& o) const {
+        if (next_hop != o.next_hop || origin != o.origin ||
+            med != o.med || local_pref != o.local_pref ||
+            aigp_metric != o.aigp_metric || originator_id != o.originator_id ||
+            cluster_list != o.cluster_list || communities != o.communities ||
+            via_mp_reach != o.via_mp_reach || as_path.size() != o.as_path.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < as_path.size(); ++i) {
+            if (as_path[i].segment_type != o.as_path[i].segment_type ||
+                as_path[i].asns != o.as_path[i].asns) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct BgpEngine::NeighborSession {
+    std::string id;
+    std::string sort_key;
+    bool is_link{true};
+
+    // Link neighbor fields
+    std::string link_name;
+    std::shared_ptr<PeerLink> link;
+    std::shared_ptr<std::atomic<bool>> link_retired{std::make_shared<std::atomic<bool>>(false)};
+    LinkMetrics latest_metrics{};
+    bool channel_bound{false};
+    uint64_t bound_epoch{0};
+
+    // External TCP neighbor fields
+    ip_stack::IpAddr ext_peer_ip{};
+    uint16_t ext_port{179};
+    bool ext_passive{false};
+    int tcp_fd{-1};
+    bool tcp_connecting{false};
+    std::optional<ip_stack::IpAddr> local_sock_ip;
+    std::chrono::steady_clock::time_point next_dial_at{};
+    uint32_t dial_failures{0};
+
+    // Common policy fields
+    uint32_t remote_asn{0};
+    uint16_t cfg_keepalive_sec{60};
+    uint16_t cfg_hold_time_sec{180};
+    std::vector<PrefixRule> allow_in_prefixes;
+    std::vector<PrefixRule> allow_out_prefixes;
+    uint32_t max_prefixes{2000};
+    uint32_t local_pref{100};
+    bool route_reflector_client{false};
+    bool aigp{false};
+    bool telemetry_routing{false};
+    bool strict_rpf{false};
+    uint64_t link_cost_us{1000};
+    std::optional<ip_stack::IpAddr> next_hop_v4;
+    std::optional<ip_stack::IpAddr> next_hop_v6;
+
+    // Smoothed data-plane RTT telemetry with hysteresis (never control_rtt_us)
+    uint64_t ewma_data_rtt_us{0};
+    uint64_t committed_data_rtt_us{0};
+    std::optional<std::chrono::steady_clock::time_point> candidate_rtt_since;
+
+    // Negotiated BGP FSM state
+    BgpFsmState state{BgpFsmState::Idle};
+    ip_stack::IpAddr peer_router_id{};
+    uint16_t negotiated_hold_sec{180};
+    uint16_t negotiated_keepalive_sec{60};
+    bool neg_four_byte_asn{true};
+    bool neg_extended_msg{false};
+    bool neg_mp_ipv4{false};
+    bool neg_mp_ipv6{false};
+    bool neg_rfc8950{false};
+    bool neg_link_local_nh{false};
+
+    std::chrono::steady_clock::time_point last_valid_bgp_rx{};
+    std::chrono::steady_clock::time_point last_bgp_tx{};
+    std::chrono::steady_clock::time_point idle_hold_until{};
+
+    std::vector<uint8_t> rx_buf;
+    std::vector<uint8_t> tx_buf;
+    size_t tx_off{0};
+
+    std::map<ip_stack::IpCidr, LearnedRoute, IpCidrLess> adj_rib_in;
+    size_t adj_in_v4_count{0};
+    size_t adj_in_v6_count{0};
+    std::map<ip_stack::IpCidr, ExportedRouteSignature, IpCidrLess> adj_rib_out;
+
+    uint64_t updates_received{0};
+    uint64_t updates_sent{0};
+    uint64_t notifications_sent{0};
+    uint64_t notifications_received{0};
+    uint64_t treat_as_withdraw_count{0};
+    uint64_t attribute_discard_count{0};
+
+    uint64_t effective_hop_cost_us() const noexcept {
+        if (aigp && telemetry_routing && committed_data_rtt_us > 0) {
+            return committed_data_rtt_us;
+        }
+        return link_cost_us;
+    }
+
+    uint16_t max_message_size() const noexcept {
+        return neg_extended_msg ? kBgpExtendedMaxMessage : kBgpStandardMaxMessage;
+    }
+};
+
+BgpEngine::BgpEngine(RouterConfig config,
+                     std::shared_ptr<FibRouter> fib_router,
+                     KernelRouteSync* route_sync,
+                     RouteBackend* route_backend)
+    : config_(std::move(config)),
+      local_vll_(derive_virtual_link_local(config_.router_id).value_or(ip_stack::IpAddr{})),
+      fib_router_(fib_router ? std::move(fib_router) : std::make_shared<FibRouter>()),
+      route_sync_(route_sync),
+      route_backend_(route_backend) {
+    for (const auto& lnc : config_.neighbors) {
+        auto s = std::make_unique<NeighborSession>();
+        s->id = "link:" + lnc.link;
+        s->sort_key = "0:" + lnc.link;
+        s->is_link = true;
+        s->link_name = lnc.link;
+        s->remote_asn = lnc.remote_asn;
+        s->cfg_keepalive_sec = lnc.keepalive_sec;
+        s->cfg_hold_time_sec = lnc.hold_time_sec;
+        s->allow_in_prefixes = lnc.allow_in_prefixes;
+        s->allow_out_prefixes = lnc.allow_out_prefixes;
+        s->max_prefixes = lnc.max_prefixes;
+        s->local_pref = lnc.local_pref;
+        s->route_reflector_client = lnc.route_reflector_client;
+        s->aigp = lnc.aigp;
+        s->telemetry_routing = lnc.telemetry_routing;
+        s->strict_rpf = lnc.strict_rpf;
+        s->link_cost_us = lnc.link_cost_us;
+        s->next_hop_v4 = lnc.next_hop_v4;
+        s->next_hop_v6 = lnc.next_hop_v6;
+        link_sessions_[lnc.link] = s.get();
+        sessions_.push_back(std::move(s));
+    }
+
+    for (const auto& enc : config_.external_neighbors) {
+        auto ip = ip_stack::IpAddr::parse(enc.address);
+        if (!ip.has_value()) continue;
+        auto s = std::make_unique<NeighborSession>();
+        s->id = "ext:" + ip->to_string() + ":" + std::to_string(enc.port);
+        s->sort_key = "1:" + ip->to_string();
+        s->is_link = false;
+        s->ext_peer_ip = *ip;
+        s->ext_port = enc.port;
+        s->ext_passive = enc.passive;
+        s->remote_asn = enc.remote_asn;
+        s->cfg_keepalive_sec = enc.keepalive_sec;
+        s->cfg_hold_time_sec = enc.hold_time_sec;
+        s->allow_in_prefixes = enc.allow_in_prefixes;
+        s->allow_out_prefixes = enc.allow_out_prefixes;
+        s->max_prefixes = enc.max_prefixes;
+        s->local_pref = enc.local_pref;
+        s->route_reflector_client = enc.route_reflector_client;
+        s->aigp = enc.aigp;
+        s->telemetry_routing = enc.telemetry_routing;
+        s->strict_rpf = enc.strict_rpf;
+        s->link_cost_us = enc.link_cost_us;
+        s->next_hop_v4 = enc.next_hop_v4;
+        s->next_hop_v6 = enc.next_hop_v6;
+        sessions_.push_back(std::move(s));
+    }
+}
+
+BgpEngine::~BgpEngine() {
+    stop();
+}
+
+void BgpEngine::set_telemetry_hysteresis_hold(std::chrono::milliseconds hold) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    telemetry_hold_ = hold;
+}
+
+bool BgpEngine::attach_peer_link(const std::string& link_name,
+                                 std::shared_ptr<PeerLink> link,
+                                 std::string& error) {
+    if (!link) {
+        error = "cannot attach null PeerLink for '" + link_name + "'";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = link_sessions_.find(link_name);
+    if (it == link_sessions_.end()) {
+        error = "unknown BGP link neighbor '" + link_name + "'";
+        return false;
+    }
+    NeighborSession* sess = it->second;
+    if (sess->link && sess->link_retired) {
+        sess->link_retired->store(true, std::memory_order_release);
+    }
+    sess->link_retired = std::make_shared<std::atomic<bool>>(false);
+    sess->link = std::move(link);
+    sess->latest_metrics = sess->link->metrics();
+    sess->link->set_telemetry_enabled(sess->aigp && sess->telemetry_routing);
+    routing_dirty_ = true;
+    return true;
+}
+
+bool BgpEngine::setup_tcp_listener(std::string& error) {
+    if (!config_.listen.has_value()) return true;
+    auto bind_ip = ip_stack::IpAddr::parse(*config_.listen);
+    if (!bind_ip.has_value()) {
+        error = "invalid BGP listen address: " + *config_.listen;
+        return false;
+    }
+
+    const int af = bind_ip->is_v4() ? AF_INET : AF_INET6;
+    int fd = ::socket(af, SOCK_STREAM, 0);
+    if (fd < 0) {
+        error = std::string("socket(BGP listen) failed: ") + std::strerror(errno);
+        return false;
+    }
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (af == AF_INET6) {
+        (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    }
+    if (!set_nonblock_cloexec(fd)) {
+        error = "failed to configure nonblocking BGP listener";
+        ::close(fd);
+        return false;
+    }
+
+    sockaddr_storage ss{};
+    socklen_t slen = 0;
+    if (bind_ip->is_v4()) {
+        auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(config_.listen_port);
+        std::memcpy(&sin->sin_addr, bind_ip->bytes.data(), 4);
+        slen = sizeof(sockaddr_in);
+    } else {
+        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(config_.listen_port);
+        std::memcpy(&sin6->sin6_addr, bind_ip->bytes.data(), 16);
+        slen = sizeof(sockaddr_in6);
+    }
+
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&ss), slen) < 0) {
+        error = std::string("bind(BGP listen) failed: ") + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
+    if (::listen(fd, 32) < 0) {
+        error = std::string("listen(BGP listen) failed: ") + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
+
+    sockaddr_storage bound{};
+    socklen_t blen = sizeof(bound);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+        if (bound.ss_family == AF_INET) {
+            bound_listen_port_.store(
+                ntohs(reinterpret_cast<sockaddr_in*>(&bound)->sin_port),
+                std::memory_order_release);
+        } else if (bound.ss_family == AF_INET6) {
+            bound_listen_port_.store(
+                ntohs(reinterpret_cast<sockaddr_in6*>(&bound)->sin6_port),
+                std::memory_order_release);
+        }
+    }
+    listen_fd_ = fd;
+    return true;
+}
+
+bool BgpEngine::start(std::string& error) {
+    if (!validate_router_config(config_, error)) return false;
+    if (running_.load(std::memory_order_acquire)) return true;
+
+    int fds[2]{-1, -1};
+    if (::pipe(fds) < 0 || !set_nonblock_cloexec(fds[0]) || !set_nonblock_cloexec(fds[1])) {
+        if (fds[0] >= 0) ::close(fds[0]);
+        if (fds[1] >= 0) ::close(fds[1]);
+        error = "failed to create BGP event wakeup pipe";
+        return false;
+    }
+    wake_read_fd_.store(fds[0], std::memory_order_release);
+    wake_write_fd_.store(fds[1], std::memory_order_release);
+
+    if (!setup_tcp_listener(error)) {
+        const int rfd = wake_read_fd_.exchange(-1, std::memory_order_acq_rel);
+        const int wfd = wake_write_fd_.exchange(-1, std::memory_order_acq_rel);
+        if (rfd >= 0) ::close(rfd);
+        if (wfd >= 0) ::close(wfd);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        recompute_routing_locked();
+    }
+
+    stop_requested_.store(false, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+    loop_thread_ = CompactThread([this] { event_loop(); });
+    wake_loop();
+    return true;
+}
+
+void BgpEngine::stop() {
+    if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    stop_requested_.store(true, std::memory_order_release);
+    wake_loop();
+    if (loop_thread_.joinable()) {
+        loop_thread_.join();
+    }
+
+    std::vector<std::shared_ptr<PeerLink>> resets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& sp : sessions_) {
+            if (sp->state == BgpFsmState::Established ||
+                sp->state == BgpFsmState::OpenSent ||
+                sp->state == BgpFsmState::OpenConfirm) {
+                const auto cease = encode_bgp_notification(BgpErrorCode::Cease, 6);
+                sp->tx_buf.insert(sp->tx_buf.end(), cease.begin(), cease.end());
+                flush_session_tx(*sp);
+            }
+            if (sp->link_retired) {
+                sp->link_retired->store(true, std::memory_order_release);
+            }
+            teardown_session(*sp, /*reset_transport=*/false, now);
+            if (sp->tcp_fd >= 0) {
+                ::close(sp->tcp_fd);
+                sp->tcp_fd = -1;
+            }
+        }
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+        }
+        const int rfd = wake_read_fd_.exchange(-1, std::memory_order_acq_rel);
+        if (rfd >= 0) {
+            ::close(rfd);
+        }
+        const int wfd = wake_write_fd_.exchange(-1, std::memory_order_acq_rel);
+        if (wfd >= 0) {
+            ::close(wfd);
+        }
+        resets.swap(pending_channel_resets_);
+    }
+    for (auto& link : resets) {
+        if (link) link->bgp_channel().reset_session();
+    }
+}
+
+void BgpEngine::wake_loop() noexcept {
+    const int wfd = wake_write_fd_.load(std::memory_order_acquire);
+    if (wfd < 0) return;
+    if (!wake_pending_.exchange(true, std::memory_order_acq_rel)) {
+        const uint8_t b = 1;
+        (void)::write(wfd, &b, 1);
+    }
+}
+
+void BgpEngine::drain_wakeup_pipe() noexcept {
+    wake_pending_.store(false, std::memory_order_release);
+    const int rfd = wake_read_fd_.load(std::memory_order_acquire);
+    if (rfd < 0) return;
+    uint8_t scratch[64];
+    while (::read(rfd, scratch, sizeof(scratch)) > 0) {
+    }
+}
+
+void BgpEngine::on_link_state_change(const std::string& link_name,
+                                     const LinkMetrics& snapshot) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = link_sessions_.find(link_name);
+        if (it == link_sessions_.end()) return;
+        NeighborSession* sess = it->second;
+        const bool was_usable = is_link_data_usable(sess->latest_metrics);
+        const bool now_usable = is_link_data_usable(snapshot);
+        sess->latest_metrics = snapshot;
+
+        const auto now = std::chrono::steady_clock::now();
+        const bool cost_changed = update_telemetry_locked(*sess, snapshot, now);
+        if (was_usable != now_usable || cost_changed) {
+            routing_dirty_ = true;
+            // Synchronously recompute Loc-RIB -> FibSnapshot -> KernelRouteSync and flush
+            // BGP withdrawals/updates so both local and upstream failover complete immediately.
+            recompute_routing_locked();
+            sync_all_exports_locked();
+            for (auto& sp : sessions_) {
+                flush_session_tx(*sp);
+            }
+        }
+    }
+    wake_loop();
+}
+
+void BgpEngine::notify_channel_event(const std::string& link_name) {
+    (void)link_name;
+    wake_loop();
+}
+
+bool BgpEngine::update_telemetry_locked(NeighborSession& sess,
+                                        const LinkMetrics& metrics,
+                                        std::chrono::steady_clock::time_point now) {
+    // Never inspect `control_rtt_us`; only `data_rtt_us` on AIGP+telemetry sessions is used.
+    if (!sess.aigp || !sess.telemetry_routing || metrics.data_rtt_us == 0) {
+        return false;
+    }
+    const uint64_t sample = metrics.data_rtt_us;
+    if (sess.ewma_data_rtt_us == 0) {
+        sess.ewma_data_rtt_us = sample;
+    } else {
+        sess.ewma_data_rtt_us = (sess.ewma_data_rtt_us * 7 + sample) / 8;
+    }
+
+    if (sess.committed_data_rtt_us == 0) {
+        sess.committed_data_rtt_us = sess.ewma_data_rtt_us;
+        sess.candidate_rtt_since.reset();
+        return true;
+    }
+
+    const uint64_t diff =
+        (sess.ewma_data_rtt_us > sess.committed_data_rtt_us)
+            ? (sess.ewma_data_rtt_us - sess.committed_data_rtt_us)
+            : (sess.committed_data_rtt_us - sess.ewma_data_rtt_us);
+
+    const bool exceeds_threshold =
+        (diff >= 5000ULL) && (diff * 5ULL >= sess.committed_data_rtt_us);
+    if (!exceeds_threshold) {
+        sess.candidate_rtt_since.reset();
+        return false;
+    }
+
+    if (!sess.candidate_rtt_since.has_value()) {
+        sess.candidate_rtt_since = now;
+    }
+    if (now - *sess.candidate_rtt_since >= telemetry_hold_) {
+        sess.committed_data_rtt_us = sess.ewma_data_rtt_us;
+        sess.candidate_rtt_since.reset();
+        return true;
+    }
+    return false;
+}
+
+void BgpEngine::event_loop() {
+    std::vector<pollfd> pfds;
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+        pfds.clear();
+        const int rfd = wake_read_fd_.load(std::memory_order_acquire);
+        if (rfd >= 0) {
+            pfds.push_back(pollfd{rfd, POLLIN, 0});
+        }
+        if (listen_fd_ >= 0) {
+            pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+        }
+
+        int timeout_ms = 50;
+        std::vector<std::shared_ptr<PeerLink>> resets;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto now = std::chrono::steady_clock::now();
+
+            if (listen_fd_ >= 0) {
+                accept_pending_tcp_peers(now);
+            }
+
+            for (auto& sp : sessions_) {
+                if (sp->is_link) {
+                    drive_link_channel_session(*sp, now);
+                } else {
+                    drive_external_tcp_session(*sp, now);
+                    if (sp->tcp_fd >= 0) {
+                        short ev = POLLIN;
+                        if (sp->tcp_connecting || sp->tx_off < sp->tx_buf.size()) {
+                            ev = static_cast<short>(ev | POLLOUT);
+                        }
+                        pfds.push_back(pollfd{sp->tcp_fd, ev, 0});
+                    }
+                }
+                check_session_timers(*sp, now);
+            }
+
+            if (routing_dirty_) {
+                recompute_routing_locked();
+            }
+            sync_all_exports_locked();
+            for (auto& sp : sessions_) {
+                flush_session_tx(*sp);
+            }
+            resets.swap(pending_channel_resets_);
+        }
+        for (auto& link : resets) {
+            if (link) link->bgp_channel().reset_session();
+        }
+
+        if (stop_requested_.load(std::memory_order_acquire)) break;
+        if (!pfds.empty()) {
+            const int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
+            if (rc > 0 && !pfds.empty() && pfds[0].fd == rfd &&
+                (pfds[0].revents & POLLIN) != 0) {
+                drain_wakeup_pipe();
+            }
+        }
+    }
+}
+
+void BgpEngine::accept_pending_tcp_peers(std::chrono::steady_clock::time_point now) {
+    while (listen_fd_ >= 0) {
+        sockaddr_storage peer_ss{};
+        socklen_t peer_len = sizeof(peer_ss);
+        int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        ip_stack::IpAddr src_ip;
+        if (peer_ss.ss_family == AF_INET) {
+            src_ip.family = 4;
+            std::memcpy(src_ip.bytes.data(),
+                        &reinterpret_cast<sockaddr_in*>(&peer_ss)->sin_addr, 4);
+        } else if (peer_ss.ss_family == AF_INET6) {
+            src_ip.family = 6;
+            std::memcpy(src_ip.bytes.data(),
+                        &reinterpret_cast<sockaddr_in6*>(&peer_ss)->sin6_addr, 16);
+        }
+
+        // Strict source-IP filtering against configured externalNeighbors!
+        NeighborSession* matched = nullptr;
+        for (auto& sp : sessions_) {
+            if (!sp->is_link && sp->ext_peer_ip == src_ip) {
+                matched = sp.get();
+                break;
+            }
+        }
+        if (matched == nullptr || matched->state == BgpFsmState::Established ||
+            !set_nonblock_cloexec(cfd)) {
+            ::close(cfd);
+            continue;
+        }
+
+        tune_tcp_socket(cfd);
+        if (matched->tcp_fd >= 0) {
+            ::close(matched->tcp_fd);
+            matched->tcp_fd = -1;
+        }
+
+        sockaddr_storage local_ss{};
+        socklen_t local_len = sizeof(local_ss);
+        matched->local_sock_ip.reset();
+        if (::getsockname(cfd, reinterpret_cast<sockaddr*>(&local_ss), &local_len) == 0) {
+            ip_stack::IpAddr lip;
+            if (local_ss.ss_family == AF_INET) {
+                lip.family = 4;
+                std::memcpy(lip.bytes.data(),
+                            &reinterpret_cast<sockaddr_in*>(&local_ss)->sin_addr, 4);
+                matched->local_sock_ip = lip;
+            } else if (local_ss.ss_family == AF_INET6) {
+                lip.family = 6;
+                std::memcpy(lip.bytes.data(),
+                            &reinterpret_cast<sockaddr_in6*>(&local_ss)->sin6_addr, 16);
+                matched->local_sock_ip = lip;
+            }
+        }
+
+        matched->tcp_fd = cfd;
+        matched->tcp_connecting = false;
+        matched->rx_buf.clear();
+        matched->tx_buf.clear();
+        matched->tx_off = 0;
+        start_bgp_open(*matched, now);
+    }
+}
+
+void BgpEngine::drive_external_tcp_session(NeighborSession& sess,
+                                           std::chrono::steady_clock::time_point now) {
+    if (sess.tcp_fd < 0) {
+        if (sess.ext_passive || now < sess.idle_hold_until || now < sess.next_dial_at) {
+            return;
+        }
+        const int af = sess.ext_peer_ip.is_v4() ? AF_INET : AF_INET6;
+        int fd = ::socket(af, SOCK_STREAM, 0);
+        if (fd < 0 || !set_nonblock_cloexec(fd)) {
+            if (fd >= 0) ::close(fd);
+            sess.next_dial_at = now + std::chrono::milliseconds(500);
+            return;
+        }
+        tune_tcp_socket(fd);
+
+        sockaddr_storage ss{};
+        socklen_t slen = 0;
+        if (sess.ext_peer_ip.is_v4()) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
+            sin->sin_family = AF_INET;
+            sin->sin_port = htons(sess.ext_port);
+            std::memcpy(&sin->sin_addr, sess.ext_peer_ip.bytes.data(), 4);
+            slen = sizeof(sockaddr_in);
+        } else {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons(sess.ext_port);
+            std::memcpy(&sin6->sin6_addr, sess.ext_peer_ip.bytes.data(), 16);
+            slen = sizeof(sockaddr_in6);
+        }
+
+        const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&ss), slen);
+        if (rc < 0 && errno != EINPROGRESS) {
+            ::close(fd);
+            const uint32_t shift = std::min<uint32_t>(sess.dial_failures++, 5u);
+            sess.next_dial_at = now + std::chrono::milliseconds(200u << shift);
+            return;
+        }
+
+        sess.tcp_fd = fd;
+        sess.tcp_connecting = (rc < 0);
+        sess.state = BgpFsmState::Connect;
+        sess.rx_buf.clear();
+        sess.tx_buf.clear();
+        sess.tx_off = 0;
+        if (!sess.tcp_connecting) {
+            sockaddr_storage local_ss{};
+            socklen_t local_len = sizeof(local_ss);
+            if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local_ss), &local_len) == 0) {
+                ip_stack::IpAddr lip;
+                if (local_ss.ss_family == AF_INET) {
+                    lip.family = 4;
+                    std::memcpy(lip.bytes.data(),
+                                &reinterpret_cast<sockaddr_in*>(&local_ss)->sin_addr, 4);
+                    sess.local_sock_ip = lip;
+                } else if (local_ss.ss_family == AF_INET6) {
+                    lip.family = 6;
+                    std::memcpy(lip.bytes.data(),
+                                &reinterpret_cast<sockaddr_in6*>(&local_ss)->sin6_addr, 16);
+                    sess.local_sock_ip = lip;
+                }
+            }
+            start_bgp_open(sess, now);
+        }
+        return;
+    }
+
+    if (sess.tcp_connecting) {
+        pollfd pfd{sess.tcp_fd, POLLOUT, 0};
+        if (::poll(&pfd, 1, 0) <= 0) return;
+        int so_err = 0;
+        socklen_t elen = sizeof(so_err);
+        if (::getsockopt(sess.tcp_fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) < 0 || so_err != 0) {
+            teardown_session(sess, /*reset_transport=*/true, now);
+            const uint32_t shift = std::min<uint32_t>(sess.dial_failures++, 5u);
+            sess.next_dial_at = now + std::chrono::milliseconds(200u << shift);
+            return;
+        }
+        sess.tcp_connecting = false;
+        sess.dial_failures = 0;
+        sockaddr_storage local_ss{};
+        socklen_t local_len = sizeof(local_ss);
+        if (::getsockname(sess.tcp_fd, reinterpret_cast<sockaddr*>(&local_ss), &local_len) == 0) {
+            ip_stack::IpAddr lip;
+            if (local_ss.ss_family == AF_INET) {
+                lip.family = 4;
+                std::memcpy(lip.bytes.data(),
+                            &reinterpret_cast<sockaddr_in*>(&local_ss)->sin_addr, 4);
+                sess.local_sock_ip = lip;
+            } else if (local_ss.ss_family == AF_INET6) {
+                lip.family = 6;
+                std::memcpy(lip.bytes.data(),
+                            &reinterpret_cast<sockaddr_in6*>(&local_ss)->sin6_addr, 16);
+                sess.local_sock_ip = lip;
+            }
+        }
+        start_bgp_open(sess, now);
+    }
+
+    flush_session_tx(sess);
+
+    uint8_t chunk[8192];
+    for (;;) {
+        if (sess.tcp_fd < 0) break;
+        const ssize_t n = ::recv(sess.tcp_fd, chunk, sizeof(chunk), 0);
+        if (n > 0) {
+            sess.rx_buf.insert(sess.rx_buf.end(), chunk, chunk + n);
+            process_session_rx(sess, now);
+            if (sess.rx_buf.size() > 2 * kBgpExtendedMaxMessage) {
+                teardown_session(sess, /*reset_transport=*/true, now);
+                break;
+            }
+        } else if (n == 0) {
+            teardown_session(sess, /*reset_transport=*/true, now);
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            teardown_session(sess, /*reset_transport=*/true, now);
+            break;
+        }
+    }
+}
+
+void BgpEngine::drive_link_channel_session(NeighborSession& sess,
+                                           std::chrono::steady_clock::time_point now) {
+    if (!sess.link) return;
+    sess.latest_metrics = sess.link->metrics();
+    if (update_telemetry_locked(sess, sess.latest_metrics, now)) {
+        routing_dirty_ = true;
+    }
+
+    BgpByteChannel& ch = sess.link->bgp_channel();
+    const bool open = ch.session_open();
+    const uint64_t epoch = ch.session_epoch();
+
+    if (!open) {
+        if (sess.channel_bound || sess.state != BgpFsmState::Idle) {
+            // Immediate BGP session teardown and route withdrawal when session_open() is false!
+            teardown_session(sess, /*reset_transport=*/false, now);
+        }
+        return;
+    }
+
+    if (!sess.channel_bound) {
+        if (now < sess.idle_hold_until) return;
+        sess.channel_bound = true;
+        sess.bound_epoch = epoch;
+        sess.rx_buf.clear();
+        sess.tx_buf.clear();
+        sess.tx_off = 0;
+        start_bgp_open(sess, now);
+    } else if (epoch != sess.bound_epoch) {
+        // session_epoch() changed -> peer session restarted; tear down old state & routes
+        // immediately and initiate a fresh BGP OPEN exchange on the new epoch!
+        teardown_session(sess, /*reset_transport=*/false, now);
+        sess.channel_bound = true;
+        sess.bound_epoch = epoch;
+        start_bgp_open(sess, now);
+    }
+    // Note: when `open == true && epoch == sess.bound_epoch`, hitless continuity preserves
+    // `sess.rx_buf`, `sess.tx_buf`, `sess.state == Established`, and `sess.adj_rib_in`
+    // WITHOUT refreshing `sess.last_valid_bgp_rx` (`HoldTimer`)!
+
+    flush_session_tx(sess);
+
+    uint8_t chunk[8192];
+    for (;;) {
+        if (!sess.channel_bound) break;
+        const size_t n = ch.try_read(chunk);
+        if (n == 0) break;
+        sess.rx_buf.insert(sess.rx_buf.end(), chunk, chunk + n);
+        process_session_rx(sess, now);
+    }
+}
+
+void BgpEngine::flush_session_tx(NeighborSession& sess) {
+    if (sess.tx_off >= sess.tx_buf.size()) {
+        sess.tx_buf.clear();
+        sess.tx_off = 0;
+        return;
+    }
+
+    const uint8_t* ptr = sess.tx_buf.data() + sess.tx_off;
+    const size_t rem = sess.tx_buf.size() - sess.tx_off;
+
+    if (sess.is_link) {
+        if (!sess.link || !sess.channel_bound) return;
+        const size_t w = sess.link->bgp_channel().try_write(std::span<const uint8_t>(ptr, rem));
+        sess.tx_off += w;
+    } else {
+        if (sess.tcp_fd < 0 || sess.tcp_connecting) return;
+        const ssize_t w = ::send(sess.tcp_fd, ptr, rem,
+#ifdef MSG_NOSIGNAL
+                                 MSG_NOSIGNAL
+#else
+                                 0
+#endif
+        );
+        if (w > 0) {
+            sess.tx_off += static_cast<size_t>(w);
+        }
+    }
+
+    if (sess.tx_off >= sess.tx_buf.size()) {
+        sess.tx_buf.clear();
+        sess.tx_off = 0;
+    } else if (sess.tx_off > 32768) {
+        sess.tx_buf.erase(sess.tx_buf.begin(),
+                          sess.tx_buf.begin() + static_cast<std::ptrdiff_t>(sess.tx_off));
+        sess.tx_off = 0;
+    }
+}
+
+void BgpEngine::start_bgp_open(NeighborSession& sess,
+                               std::chrono::steady_clock::time_point now) {
+    BgpOpenMessage open;
+    open.version = kBgpVersion;
+    open.hold_time_sec = sess.cfg_hold_time_sec;
+    open.bgp_identifier = config_.router_id;
+    open.capabilities.mp_ipv4_unicast = true;
+    open.capabilities.mp_ipv6_unicast = true;
+    open.capabilities.ext_nexthop_ipv4_via_ipv6 = true;
+    open.capabilities.extended_message = true;
+    open.capabilities.four_octet_asn = config_.asn;
+    open.capabilities.link_local_nexthop = sess.is_link;
+
+    const auto frame = encode_bgp_open(open);
+    sess.tx_buf.insert(sess.tx_buf.end(), frame.begin(), frame.end());
+
+    sess.state = BgpFsmState::OpenSent;
+    sess.negotiated_hold_sec = (sess.cfg_hold_time_sec > 0) ? sess.cfg_hold_time_sec : 180;
+    sess.negotiated_keepalive_sec = sess.cfg_keepalive_sec;
+    sess.neg_extended_msg = false;
+    sess.last_valid_bgp_rx = now;
+    sess.last_bgp_tx = now;
+    flush_session_tx(sess);
+}
+
+void BgpEngine::process_session_rx(NeighborSession& sess,
+                                   std::chrono::steady_clock::time_point now) {
+    while (sess.rx_buf.size() >= kBgpHeaderSize) {
+        BgpErrorCode err_code = BgpErrorCode::MessageHeaderError;
+        uint8_t err_sub = 1;
+        std::vector<uint8_t> err_data;
+        auto hdr = peek_bgp_frame_header(sess.rx_buf, sess.neg_extended_msg,
+                                         err_code, err_sub, err_data);
+        if (!hdr.has_value()) {
+            send_notification_and_reset(sess, err_code, err_sub, err_data, now);
+            return;
+        }
+        if (sess.rx_buf.size() < hdr->length) {
+            // Incomplete message: retain parser state across stream rebinds!
+            return;
+        }
+
+        std::vector<uint8_t> frame(sess.rx_buf.begin(),
+                                   sess.rx_buf.begin() + static_cast<std::ptrdiff_t>(hdr->length));
+        sess.rx_buf.erase(sess.rx_buf.begin(),
+                          sess.rx_buf.begin() + static_cast<std::ptrdiff_t>(hdr->length));
+
+        if (hdr->type == BgpMessageType::Open) {
+            handle_open_frame(sess, frame, now);
+            if (sess.state == BgpFsmState::Idle) return;
+        } else if (hdr->type == BgpMessageType::Keepalive) {
+            if (sess.state == BgpFsmState::OpenConfirm) {
+                sess.last_valid_bgp_rx = now;  // Valid BGP message refreshes HoldTimer
+                sess.state = BgpFsmState::Established;
+                routing_dirty_ = true;
+                recompute_routing_locked();
+                sync_all_exports_locked();
+            } else if (sess.state == BgpFsmState::Established) {
+                sess.last_valid_bgp_rx = now;
+            } else {
+                send_notification_and_reset(sess, BgpErrorCode::FiniteStateMachineError,
+                                            1, {}, now);
+                return;
+            }
+        } else if (hdr->type == BgpMessageType::Update) {
+            if (sess.state != BgpFsmState::Established) {
+                send_notification_and_reset(sess, BgpErrorCode::FiniteStateMachineError,
+                                            2, {}, now);
+                return;
+            }
+            handle_update_frame(sess, frame, now);
+            if (sess.state == BgpFsmState::Idle) return;
+        } else if (hdr->type == BgpMessageType::Notification) {
+            ++sess.notifications_received;
+            teardown_session(sess, /*reset_transport=*/true, now);
+            sess.idle_hold_until = now + std::chrono::milliseconds(500);
+            return;
+        }
+    }
+}
+
+void BgpEngine::handle_open_frame(NeighborSession& sess,
+                                  std::span<const uint8_t> frame,
+                                  std::chrono::steady_clock::time_point now) {
+    if (sess.state != BgpFsmState::OpenSent) {
+        send_notification_and_reset(sess, BgpErrorCode::FiniteStateMachineError, 1, {}, now);
+        return;
+    }
+
+    BgpErrorCode err_code = BgpErrorCode::OpenMessageError;
+    uint8_t err_sub = 0;
+    std::vector<uint8_t> err_data;
+    auto open = decode_bgp_open(frame, err_code, err_sub, err_data);
+    if (!open.has_value()) {
+        send_notification_and_reset(sess, err_code, err_sub, err_data, now);
+        return;
+    }
+
+    if (open->effective_asn() != sess.remote_asn) {
+        send_notification_and_reset(sess, BgpErrorCode::OpenMessageError,
+                                    2 /* Bad Peer AS */, {}, now);
+        return;
+    }
+    if (sess.remote_asn == config_.asn && open->bgp_identifier == config_.router_id) {
+        send_notification_and_reset(sess, BgpErrorCode::OpenMessageError,
+                                    3 /* Bad BGP Identifier */, {}, now);
+        return;
+    }
+
+    sess.peer_router_id = open->bgp_identifier;
+    sess.negotiated_hold_sec = std::min(sess.cfg_hold_time_sec, open->hold_time_sec);
+    if (sess.negotiated_hold_sec == 0) {
+        sess.negotiated_keepalive_sec = 0;
+    } else {
+        const uint16_t third = std::max<uint16_t>(1, sess.negotiated_hold_sec / 3);
+        sess.negotiated_keepalive_sec = std::min(sess.cfg_keepalive_sec, third);
+    }
+
+    sess.neg_four_byte_asn = open->capabilities.four_octet_asn.has_value();
+    sess.neg_extended_msg = open->capabilities.extended_message;
+    sess.neg_mp_ipv4 = open->capabilities.mp_ipv4_unicast;
+    sess.neg_mp_ipv6 = open->capabilities.mp_ipv6_unicast;
+    sess.neg_rfc8950 = sess.neg_mp_ipv4 && open->capabilities.ext_nexthop_ipv4_via_ipv6;
+    sess.neg_link_local_nh = sess.is_link && open->capabilities.link_local_nexthop;
+
+    sess.last_valid_bgp_rx = now;
+    sess.state = BgpFsmState::OpenConfirm;
+
+    const auto ka = encode_bgp_keepalive();
+    sess.tx_buf.insert(sess.tx_buf.end(), ka.begin(), ka.end());
+    sess.last_bgp_tx = now;
+    flush_session_tx(sess);
+}
+
+void BgpEngine::handle_update_frame(NeighborSession& sess,
+                                    std::span<const uint8_t> frame,
+                                    std::chrono::steady_clock::time_point now) {
+    BgpSessionEncodeParams params;
+    params.is_ebgp = (sess.remote_asn != config_.asn);
+    params.four_byte_asn = sess.neg_four_byte_asn;
+    params.extended_message = sess.neg_extended_msg;
+
+    DecodedBgpUpdate dec = decode_bgp_update(frame, params);
+    if (dec.action == UpdateErrorAction::SessionReset) {
+        send_notification_and_reset(sess, dec.notify_code, dec.notify_subcode,
+                                    dec.notify_data, now);
+        return;
+    }
+
+    // Valid (or RFC 7606 handled) BGP UPDATE refreshes HoldTimer.
+    sess.last_valid_bgp_rx = now;
+    ++sess.updates_received;
+    sess.attribute_discard_count += dec.discarded_attributes;
+    if (dec.action == UpdateErrorAction::TreatAsWithdraw) {
+        ++sess.treat_as_withdraw_count;
+    }
+
+    bool rib_changed = false;
+
+    // 1. Apply withdrawals first so replacement routes don't double-count against `max_prefixes`.
+    for (const auto& raw_w : dec.withdrawn) {
+        const ip_stack::IpCidr w = canonicalize_cidr(raw_w);
+        const auto it = sess.adj_rib_in.find(w);
+        if (it != sess.adj_rib_in.end()) {
+            if (w.network.is_v4()) {
+                if (sess.adj_in_v4_count > 0) --sess.adj_in_v4_count;
+            } else {
+                if (sess.adj_in_v6_count > 0) --sess.adj_in_v6_count;
+            }
+            sess.adj_rib_in.erase(it);
+            rib_changed = true;
+        }
+    }
+
+    // 2. Process reachable NLRIs (both classic IPv4 and MP_REACH_NLRI).
+    auto admit_prefix = [&](const ip_stack::IpCidr& raw_p,
+                            const ip_stack::IpAddr& nh) -> bool {
+        const ip_stack::IpCidr p = canonicalize_cidr(raw_p);
+
+        LearnedRoute lr;
+        lr.prefix = p;
+        lr.next_hop = nh;
+        if (is_link_local_v6(nh)) {
+            if (!sess.is_link) {
+                // Reject link-local next hop on an unscoped external TCP session unless Cap 71.
+                if (!sess.neg_link_local_nh) return true;
+            }
+            lr.next_hop_link_scope = sess.is_link ? sess.link_name : sess.id;
+        }
+        lr.from_ebgp = (sess.remote_asn != config_.asn);
+        lr.from_rr_client = (!lr.from_ebgp && sess.route_reflector_client);
+        lr.local_pref = lr.from_ebgp
+                            ? sess.local_pref
+                            : (sess.local_pref != 100
+                                   ? sess.local_pref
+                                   : dec.attrs.local_pref.value_or(100));
+        lr.origin = dec.attrs.origin;
+        lr.as_path = dec.attrs.as_path;
+        lr.med = dec.attrs.med;
+        if (sess.aigp && dec.attrs.aigp_metric.has_value()) {
+            lr.received_aigp = dec.attrs.aigp_metric;
+        }
+        lr.communities = dec.attrs.communities;
+        lr.originator_id = dec.attrs.originator_id;
+        lr.cluster_list = dec.attrs.cluster_list;
+        lr.sender_router_id = sess.peer_router_id;
+
+        if (!validate_import_route_locked(sess, p, lr)) {
+            // If an updated advertisement for an existing prefix now violates policy/loop rules,
+            // withdraw the previously accepted entry!
+            const auto existing = sess.adj_rib_in.find(p);
+            if (existing != sess.adj_rib_in.end()) {
+                if (p.network.is_v4()) --sess.adj_in_v4_count;
+                else --sess.adj_in_v6_count;
+                sess.adj_rib_in.erase(existing);
+                rib_changed = true;
+            }
+            return true;
+        }
+
+        const auto existing = sess.adj_rib_in.find(p);
+        if (existing == sess.adj_rib_in.end()) {
+            const size_t new_fam_count =
+                (p.network.is_v4() ? sess.adj_in_v4_count : sess.adj_in_v6_count) + 1;
+            if (sess.max_prefixes > 0 && new_fam_count > sess.max_prefixes) {
+                // Enforce `max_prefixes` cap BEFORE publishing excess routes!
+                std::vector<uint8_t> cease_data;
+                push_u16(cease_data, p.network.is_v4() ? kAfiIpv4 : kAfiIpv6);
+                cease_data.push_back(kSafiUnicast);
+                push_u32(cease_data, sess.max_prefixes);
+                send_notification_and_reset(sess, BgpErrorCode::Cease,
+                                            1 /* Max Prefixes Reached */, cease_data, now);
+                return false;
+            }
+            if (p.network.is_v4()) ++sess.adj_in_v4_count;
+            else ++sess.adj_in_v6_count;
+        }
+
+        sess.adj_rib_in[p] = std::move(lr);
+        rib_changed = true;
+        return true;
+    };
+
+    if (!dec.classic_nlri_v4.empty() && dec.attrs.next_hop_v4.has_value()) {
+        for (const auto& p : dec.classic_nlri_v4) {
+            if (!admit_prefix(p, *dec.attrs.next_hop_v4)) return;
+        }
+    }
+
+    if (!dec.attrs.mp_reach_nlri.empty() && dec.attrs.mp_next_hop.has_value()) {
+        const ip_stack::IpAddr& mp_nh = *dec.attrs.mp_next_hop;
+        for (const auto& p : dec.attrs.mp_reach_nlri) {
+            // IPv4 NLRI with IPv6 next hop requires negotiated RFC 8950!
+            if (p.network.is_v4() && mp_nh.is_v6() && !sess.neg_rfc8950) {
+                continue;
+            }
+            if (p.network.is_v6() && !sess.neg_mp_ipv6) {
+                continue;
+            }
+            if (!admit_prefix(p, mp_nh)) return;
+        }
+    }
+
+    if (rib_changed) {
+        routing_dirty_ = true;
+        recompute_routing_locked();
+        sync_all_exports_locked();
+    }
+}
+
+void BgpEngine::check_session_timers(NeighborSession& sess,
+                                     std::chrono::steady_clock::time_point now) {
+    if (sess.state == BgpFsmState::Idle || sess.state == BgpFsmState::Connect) return;
+
+    if (sess.negotiated_hold_sec > 0) {
+        const auto hold_dur = std::chrono::seconds(sess.negotiated_hold_sec);
+        if (now - sess.last_valid_bgp_rx >= hold_dur) {
+            send_notification_and_reset(sess, BgpErrorCode::HoldTimerExpired, 0, {}, now);
+            return;
+        }
+    }
+
+    if (sess.state == BgpFsmState::Established && sess.negotiated_keepalive_sec > 0) {
+        const auto ka_dur = std::chrono::seconds(sess.negotiated_keepalive_sec);
+        if (now - sess.last_bgp_tx >= ka_dur) {
+            const auto ka = encode_bgp_keepalive();
+            sess.tx_buf.insert(sess.tx_buf.end(), ka.begin(), ka.end());
+            sess.last_bgp_tx = now;
+            flush_session_tx(sess);
+        }
+    }
+}
+
+void BgpEngine::send_notification_and_reset(NeighborSession& sess,
+                                            BgpErrorCode code,
+                                            uint8_t subcode,
+                                            std::span<const uint8_t> data,
+                                            std::chrono::steady_clock::time_point now) {
+    const auto notif = encode_bgp_notification(code, subcode, data);
+    sess.tx_buf.insert(sess.tx_buf.end(), notif.begin(), notif.end());
+    ++sess.notifications_sent;
+    flush_session_tx(sess);
+    teardown_session(sess, /*reset_transport=*/true, now);
+    sess.idle_hold_until = now + std::chrono::milliseconds(500);
+}
+
+void BgpEngine::teardown_session(NeighborSession& sess,
+                                 bool reset_transport,
+                                 std::chrono::steady_clock::time_point now) {
+    (void)now;
+    const bool had_routes = !sess.adj_rib_in.empty() || sess.state == BgpFsmState::Established;
+
+    if (sess.is_link) {
+        if (reset_transport && sess.link) {
+            // Defer `reset_session()` until `mutex_` is released because `PeerLink`
+            // implementations may synchronously invoke `StateCallbackFn` (`on_link_state_change`).
+            pending_channel_resets_.push_back(sess.link);
+        }
+        sess.channel_bound = false;
+    } else {
+        if (sess.tcp_fd >= 0) {
+            ::close(sess.tcp_fd);
+            sess.tcp_fd = -1;
+        }
+        sess.tcp_connecting = false;
+        sess.local_sock_ip.reset();
+    }
+
+    sess.state = BgpFsmState::Idle;
+    sess.rx_buf.clear();
+    sess.tx_buf.clear();
+    sess.tx_off = 0;
+    sess.adj_rib_in.clear();
+    sess.adj_in_v4_count = 0;
+    sess.adj_in_v6_count = 0;
+    sess.adj_rib_out.clear();
+
+    if (had_routes) {
+        routing_dirty_ = true;
+        recompute_routing_locked();
+        sync_all_exports_locked();
+    }
+}
+
+bool BgpEngine::validate_import_route_locked(const NeighborSession& sess,
+                                             const ip_stack::IpCidr& prefix,
+                                             const LearnedRoute& route) const {
+    // 1. Default-deny `allow_in_prefixes` (empty denies all; `/0` requires exact `/0` rule).
+    if (!prefix_list_allows(sess.allow_in_prefixes, prefix)) {
+        return false;
+    }
+    // 2. Reject bogon and reserved destination NLRIs (`127.0.0.0/8`, `224.0.0.0/4`,
+    //    `ff00::/8`, `fe80::/10`, etc.).
+    if (is_bogon_or_reserved_nlri(prefix)) {
+        return false;
+    }
+    // 3. Reject AS_PATH loops (`local_asn` in AS_PATH) and on eBGP verify first AS == remote_asn.
+    if (as_path_contains(route.as_path, config_.asn)) {
+        return false;
+    }
+    // 4. Reject RFC 4456 Route Reflector loops (`ORIGINATOR_ID` or `CLUSTER_LIST`).
+    if (route.originator_id.has_value() && *route.originator_id == config_.router_id) {
+        return false;
+    }
+    for (const auto& cid : route.cluster_list) {
+        if (cid == config_.router_id) return false;
+    }
+    // 5. Reject next hops equal to our own local addresses.
+    if (local_vll_.valid() && route.next_hop == local_vll_) {
+        return false;
+    }
+    for (const auto& tun_cidr : config_.tun.addresses) {
+        if (route.next_hop == tun_cidr.network) return false;
+        // Reject learned prefixes that hijack a local interface address (except `/0` default).
+        if (prefix.prefix > 0 && prefix.network.family == tun_cidr.network.family) {
+            const ip_stack::IpCidr local_net = canonicalize_cidr(tun_cidr);
+            if (prefix == local_net ||
+                (prefix.prefix >= local_net.prefix && prefix.contains(tun_cidr.network))) {
+                return false;
+            }
+        }
+    }
+    // 6. Reject conflicting local origins (`cfg.networks`).
+    for (const auto& local_orig : config_.networks) {
+        if (canonicalize_cidr(local_orig) == prefix) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<BgpEngine::ResolvedCandidate> BgpEngine::resolve_candidate_locked(
+    const NeighborSession& sess,
+    const ip_stack::IpCidr& prefix,
+    const LearnedRoute& route) const {
+    auto make_base = [&]() {
+        ResolvedCandidate rc;
+        rc.is_local_origin = false;
+        rc.prefix = prefix;
+        rc.source_neighbor_id = sess.id;
+        rc.local_pref = route.local_pref;
+        rc.received_aigp = route.received_aigp;
+        rc.as_path_len = compute_as_path_length(route.as_path);
+        rc.as_path = route.as_path;
+        rc.origin = route.origin;
+        rc.med = route.med;
+        rc.first_as = first_neighbor_as(route.as_path);
+        rc.from_ebgp = route.from_ebgp;
+        rc.from_rr_client = route.from_rr_client;
+        const ip_stack::IpAddr eff_rid = route.originator_id.value_or(route.sender_router_id);
+        rc.tie_router_id = eff_rid.is_v4() ? eff_rid.to_v4_host_u32() : UINT32_MAX;
+        rc.cluster_list_len = route.cluster_list.size();
+        rc.tie_neighbor_key = sess.sort_key;
+        rc.original_next_hop = route.next_hop;
+        rc.original_next_hop_scope = route.next_hop_link_scope;
+        rc.communities = route.communities;
+        rc.originator_id = route.originator_id;
+        rc.cluster_list = route.cluster_list;
+        rc.sender_router_id = route.sender_router_id;
+        return rc;
+    };
+
+    // Case 1: Interface-scoped link-local next hop -> resolves strictly to that authenticated link.
+    if (!route.next_hop_link_scope.empty()) {
+        const auto lit = link_sessions_.find(route.next_hop_link_scope);
+        if (lit == link_sessions_.end()) return std::nullopt;
+        const NeighborSession* ls = lit->second;
+        if (ls->state != BgpFsmState::Established || !ls->link ||
+            ls->link_retired->load(std::memory_order_acquire) ||
+            !is_link_data_usable(ls->latest_metrics)) {
+            return std::nullopt;
+        }
+        auto rc = make_base();
+        rc.disposition = FibDisposition::PeerLink;
+        rc.egress_link_name = ls->link_name;
+        rc.egress_peer_link = ls->link;
+        rc.egress_link_retired = ls->link_retired;
+        rc.next_hop_cost_us = ls->effective_hop_cost_us();
+        if (rc.received_aigp.has_value()) {
+            rc.total_aigp = sat_add_u64(*rc.received_aigp, rc.next_hop_cost_us);
+        }
+        return rc;
+    }
+
+    // Case 2: Route learned directly over a PeerLink (eBGP or peer-configured numbered NH).
+    if (sess.is_link &&
+        (route.from_ebgp ||
+         (sess.next_hop_v4.has_value() && route.next_hop != *sess.next_hop_v4) ||
+         !sess.next_hop_v4.has_value())) {
+        // Check if `route.next_hop` actually belongs to another PeerLink (e.g. iBGP RR reflection
+        // carrying another peer's numbered next hop!).
+        if (!route.from_ebgp) {
+            for (const auto& other_sp : sessions_) {
+                if (other_sp.get() == &sess || !other_sp->is_link) continue;
+                // Check if `other_sp` originated routes with this exact numbered next_hop:
+                bool matches_other = false;
+                for (const auto& [opfx, olr] : other_sp->adj_rib_in) {
+                    (void)opfx;
+                    if (olr.next_hop_link_scope.empty() && olr.next_hop == route.next_hop) {
+                        matches_other = true;
+                        break;
+                    }
+                }
+                if (matches_other) {
+                    if (other_sp->state != BgpFsmState::Established || !other_sp->link ||
+                        other_sp->link_retired->load(std::memory_order_acquire) ||
+                        !is_link_data_usable(other_sp->latest_metrics)) {
+                        return std::nullopt;
+                    }
+                    auto rc = make_base();
+                    rc.disposition = FibDisposition::PeerLink;
+                    rc.egress_link_name = other_sp->link_name;
+                    rc.egress_peer_link = other_sp->link;
+                    rc.egress_link_retired = other_sp->link_retired;
+                    rc.next_hop_cost_us = other_sp->effective_hop_cost_us();
+                    if (rc.received_aigp.has_value()) {
+                        rc.total_aigp = sat_add_u64(*rc.received_aigp, rc.next_hop_cost_us);
+                    }
+                    return rc;
+                }
+            }
+        }
+
+        if (!sess.link || sess.link_retired->load(std::memory_order_acquire) ||
+            !is_link_data_usable(sess.latest_metrics)) {
+            return std::nullopt;
+        }
+        auto rc = make_base();
+        rc.disposition = FibDisposition::PeerLink;
+        rc.egress_link_name = sess.link_name;
+        rc.egress_peer_link = sess.link;
+        rc.egress_link_retired = sess.link_retired;
+        rc.next_hop_cost_us = sess.effective_hop_cost_us();
+        if (rc.received_aigp.has_value()) {
+            rc.total_aigp = sat_add_u64(*rc.received_aigp, rc.next_hop_cost_us);
+        }
+        return rc;
+    }
+
+    // Case 3: External BGP numbered next hop -> requires local TUN delivery (`tun.enabled`)
+    // and an independent underlay host gateway (never resolving solely through the overlay!).
+    if (!config_.tun.enabled) {
+        // Pure transit router suppresses HostGateway routes it cannot forward.
+        return std::nullopt;
+    }
+    if (prefix.prefix > 0 && prefix.contains(route.next_hop)) {
+        // Recursive self-containment loop: next hop lies inside its own prefix!
+        return std::nullopt;
+    }
+    // Reject if `route.next_hop` is only reachable via an overlay PeerLink prefix
+    // (unless `route.next_hop` is the direct external TCP peer endpoint itself!).
+    const bool is_direct_ext_peer = (!sess.is_link && route.next_hop == sess.ext_peer_ip);
+    if (!is_direct_ext_peer) {
+        if (route_backend_ != nullptr) {
+            std::string err;
+            auto upath = route_backend_->resolve_underlay_path(
+                route.next_hop, config_.tun.name, err);
+            if (!upath.has_value()) return std::nullopt;
+        } else {
+            return std::nullopt;
+        }
+    }
+
+    auto rc = make_base();
+    rc.disposition = FibDisposition::HostGateway;
+    rc.gateway = route.next_hop;
+    rc.next_hop_cost_us = sess.effective_hop_cost_us();
+    if (rc.received_aigp.has_value()) {
+        rc.total_aigp = sat_add_u64(*rc.received_aigp, rc.next_hop_cost_us);
+    }
+    return rc;
+}
+
+namespace {
+
+int compare_pre_med(const auto& a, const auto& b) noexcept {
+    if (a.is_local_origin != b.is_local_origin) {
+        return a.is_local_origin ? -1 : 1;  // -1 means `a` is better
+    }
+    if (a.local_pref != b.local_pref) {
+        return (a.local_pref > b.local_pref) ? -1 : 1;  // higher LOCAL_PREF wins
+    }
+    if (a.total_aigp.has_value() != b.total_aigp.has_value()) {
+        return a.total_aigp.has_value() ? -1 : 1;  // RFC 7311 §3.3.1: AIGP beats non-AIGP
+    }
+    if (a.total_aigp.has_value() && *a.total_aigp != *b.total_aigp) {
+        return (*a.total_aigp < *b.total_aigp) ? -1 : 1;  // lower AIGP cost wins
+    }
+    if (a.as_path_len != b.as_path_len) {
+        return (a.as_path_len < b.as_path_len) ? -1 : 1;  // shorter AS_PATH wins
+    }
+    if (a.origin != b.origin) {
+        return (a.origin < b.origin) ? -1 : 1;  // lower ORIGIN (IGP < EGP < INCOMPLETE) wins
+    }
+    return 0;
+}
+
+bool better_post_med(const auto& a, const auto& b) noexcept {
+    if (a.from_ebgp != b.from_ebgp) return a.from_ebgp;  // eBGP over iBGP
+    if (a.next_hop_cost_us != b.next_hop_cost_us) {
+        return a.next_hop_cost_us < b.next_hop_cost_us;  // lower next-hop cost
+    }
+    if (a.tie_router_id != b.tie_router_id) {
+        return a.tie_router_id < b.tie_router_id;  // lower BGP Identifier / ORIGINATOR_ID
+    }
+    if (a.cluster_list_len != b.cluster_list_len) {
+        return a.cluster_list_len < b.cluster_list_len;  // shorter CLUSTER_LIST
+    }
+    return a.tie_neighbor_key < b.tie_neighbor_key;  // deterministic neighbor address
+}
+
+}  // namespace
+
+void BgpEngine::recompute_routing_locked() {
+    routing_dirty_ = false;
+    std::map<ip_stack::IpCidr, std::vector<ResolvedCandidate>, IpCidrLess> candidates_by_prefix;
+
+    // 1. Originate `config_.networks` ONLY while a local delivery path (`tun.enabled`) exists.
+    if (config_.tun.enabled) {
+        for (const auto& raw_net : config_.networks) {
+            const ip_stack::IpCidr net = canonicalize_cidr(raw_net);
+            if (!net.network.valid() || is_bogon_or_reserved_nlri(net)) continue;
+            ResolvedCandidate rc;
+            rc.is_local_origin = true;
+            rc.prefix = net;
+            rc.disposition = FibDisposition::LocalTun;
+            rc.local_pref = UINT32_MAX;
+            rc.received_aigp = 0;
+            rc.total_aigp = 0;
+            rc.as_path_len = 0;
+            rc.origin = 0;  // IGP
+            rc.from_ebgp = false;
+            rc.next_hop_cost_us = 0;
+            rc.tie_router_id = config_.router_id.to_v4_host_u32();
+            candidates_by_prefix[net].push_back(std::move(rc));
+        }
+    }
+
+    // 2. Resolve next hops for every learned route across all Established sessions.
+    for (const auto& sp : sessions_) {
+        if (sp->state != BgpFsmState::Established) continue;
+        for (const auto& [pfx, lr] : sp->adj_rib_in) {
+            auto resolved = resolve_candidate_locked(*sp, pfx, lr);
+            if (resolved.has_value()) {
+                candidates_by_prefix[pfx].push_back(std::move(*resolved));
+            }
+        }
+    }
+
+    // 3. Best-path selection per prefix.
+    loc_rib_.clear();
+    for (auto& [pfx, cands] : candidates_by_prefix) {
+        if (cands.empty()) continue;
+
+        // Keep top tier up to ORIGIN.
+        size_t best_pre_idx = 0;
+        for (size_t i = 1; i < cands.size(); ++i) {
+            if (compare_pre_med(cands[i], cands[best_pre_idx]) < 0) {
+                best_pre_idx = i;
+            }
+        }
+        std::vector<const ResolvedCandidate*> tied;
+        for (const auto& c : cands) {
+            if (compare_pre_med(c, cands[best_pre_idx]) == 0) {
+                tied.push_back(&c);
+            }
+        }
+
+        // Order-independent same-neighbor-AS MED filtering (RFC 4271 §9.1.2.2: missing MED == 0).
+        std::map<uint32_t, uint32_t> min_med_by_as;
+        for (const auto* c : tied) {
+            if (c->first_as.has_value()) {
+                const uint32_t m = c->med.value_or(0);
+                const auto it = min_med_by_as.find(*c->first_as);
+                if (it == min_med_by_as.end() || m < it->second) {
+                    min_med_by_as[*c->first_as] = m;
+                }
+            }
+        }
+
+        const ResolvedCandidate* winner = nullptr;
+        for (const auto* c : tied) {
+            if (c->first_as.has_value()) {
+                if (c->med.value_or(0) > min_med_by_as[*c->first_as]) continue;
+            }
+            if (winner == nullptr || better_post_med(*c, *winner)) {
+                winner = c;
+            }
+        }
+        if (winner != nullptr) {
+            loc_rib_.emplace(pfx, *winner);
+        }
+    }
+
+    // 4. Build and atomically publish immutable `FibSnapshot`.
+    auto snap = std::make_shared<FibSnapshot>();
+
+    std::optional<ip_stack::IpAddr> icmp_v4;
+    std::optional<ip_stack::IpAddr> icmp_v6;
+    if (config_.tun.enabled) {
+        for (const auto& addr_cidr : config_.tun.addresses) {
+            if (!addr_cidr.network.valid()) continue;
+            if (addr_cidr.network.is_v4() && !icmp_v4.has_value()) {
+                icmp_v4 = addr_cidr.network;
+            } else if (addr_cidr.network.is_v6() &&
+                       !is_link_local_v6(addr_cidr.network) &&
+                       !icmp_v6.has_value()) {
+                icmp_v6 = addr_cidr.network;
+            }
+
+            // Local TUN host `/32` or `/128` route + connected TUN subnet.
+            FibRouteEntry host_entry;
+            host_entry.disposition = FibDisposition::LocalTun;
+            host_entry.prefix =
+                ip_stack::IpCidr{addr_cidr.network, addr_cidr.network.is_v4() ? 32 : 128};
+            snap->add_route(std::move(host_entry));
+
+            const ip_stack::IpCidr sub = canonicalize_cidr(addr_cidr);
+            if (sub.prefix < (sub.network.is_v4() ? 32 : 128)) {
+                FibRouteEntry sub_entry;
+                sub_entry.disposition = FibDisposition::LocalTun;
+                sub_entry.prefix = sub;
+                snap->add_route(std::move(sub_entry));
+            }
+        }
+    }
+    snap->set_icmp_sources(icmp_v4, icmp_v6);
+
+    std::vector<DesiredOverlayRoute> desired_host_routes;
+    for (const auto& [pfx, best] : loc_rib_) {
+        FibRouteEntry fe;
+        fe.disposition = best.disposition;
+        fe.prefix = pfx;
+        fe.neighbor_name = best.egress_link_name;
+        fe.peer_link = best.egress_peer_link;
+        fe.link_retired = best.egress_link_retired;
+        fe.gateway = best.gateway;
+        snap->add_route(std::move(fe));
+
+        if (!best.is_local_origin) {
+            DesiredOverlayRoute dor;
+            dor.prefix = pfx;
+            dor.resolves_to_peer = (best.disposition == FibDisposition::PeerLink);
+            dor.gateway = (best.disposition == FibDisposition::HostGateway)
+                              ? best.gateway
+                              : std::nullopt;
+            dor.egress_interface =
+                (best.disposition == FibDisposition::PeerLink) ? config_.tun.name : std::string{};
+            desired_host_routes.push_back(std::move(dor));
+        }
+    }
+
+    // Populate per-neighbor ingress source-address validation tables (including accepted
+    // alternate paths in `adj_rib_in` so asymmetric routing works when `strict_rpf == false`).
+    for (const auto& sp : sessions_) {
+        if (!sp->is_link) continue;
+        NeighborIngressPolicy pol;
+        pol.strict_rpf = sp->strict_rpf;
+        pol.allow_in_prefixes = sp->allow_in_prefixes;
+        if (sp->state == BgpFsmState::Established && sp->link &&
+            !sp->link_retired->load(std::memory_order_acquire) &&
+            is_link_data_usable(sp->latest_metrics)) {
+            int32_t idx = 0;
+            for (const auto& [apfx, alr] : sp->adj_rib_in) {
+                (void)alr;
+                if (apfx.network.is_v4()) {
+                    pol.accepted_v4.insert(apfx, idx++);
+                } else if (apfx.network.is_v6()) {
+                    pol.accepted_v6.insert(apfx, idx++);
+                }
+            }
+        }
+        snap->set_neighbor_ingress(sp->link_name, std::move(pol));
+    }
+
+    fib_router_->publish_snapshot(std::move(snap));
+
+    if (route_sync_ != nullptr) {
+        (void)route_sync_->reconcile(desired_host_routes);
+    }
+}
+
+void BgpEngine::sync_all_exports_locked() {
+    for (auto& sp : sessions_) {
+        if (sp->state == BgpFsmState::Established) {
+            sync_neighbor_exports_locked(*sp);
+        }
+    }
+}
+
+void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
+    if (target.state != BgpFsmState::Established) return;
+
+    // Do not advertise reachability across a PeerLink that lacks usable data capacity!
+    const bool target_link_usable =
+        !target.is_link ||
+        (target.link && !target.link_retired->load(std::memory_order_acquire) &&
+         is_link_data_usable(target.latest_metrics));
+
+    const bool target_is_ebgp = (target.remote_asn != config_.asn);
+    std::map<ip_stack::IpCidr, ExportedRouteSignature, IpCidrLess> desired_out;
+
+    if (target_link_usable && !target.allow_out_prefixes.empty()) {
+        for (const auto& [pfx, best] : loc_rib_) {
+            // Pure transit router suppresses any route it cannot forward.
+            if (best.disposition == FibDisposition::Drop) continue;
+            if (!config_.tun.enabled && best.disposition != FibDisposition::PeerLink) continue;
+
+            // Split horizon: never export a route back to the neighbor it was learned from.
+            if (!best.is_local_origin && best.source_neighbor_id == target.id) continue;
+
+            // iBGP mesh & RFC 4456 Route Reflection rules.
+            const bool learned_from_ibgp = (!best.is_local_origin && !best.from_ebgp);
+            const bool is_reflecting = (learned_from_ibgp && !target_is_ebgp);
+            if (learned_from_ibgp && !target_is_ebgp) {
+                if (!best.from_rr_client && !target.route_reflector_client) {
+                    continue;  // non-client iBGP -> non-client iBGP: do not reflect
+                }
+            }
+
+            // Explicit export allowlist & bogon guard.
+            if (!prefix_list_allows(target.allow_out_prefixes, pfx)) continue;
+            if (is_bogon_or_reserved_nlri(pfx)) continue;
+
+            // Family capability guard.
+            if (pfx.network.is_v6() && !target.neg_mp_ipv6) continue;
+
+            // Determine export Next Hop & whether next-hop-self rewrite applies:
+            // Never export an interface-scoped / link-local next hop unchanged to another peer!
+            const bool orig_nh_is_scoped =
+                !best.original_next_hop_scope.empty() || is_link_local_v6(best.original_next_hop);
+            const bool rewrite_nh_to_self =
+                best.is_local_origin || target_is_ebgp || orig_nh_is_scoped ||
+                (pfx.network.is_v4() && target.next_hop_v4.has_value()) ||
+                (pfx.network.is_v6() && target.next_hop_v6.has_value());
+
+            std::optional<ip_stack::IpAddr> export_nh;
+            bool via_mp_reach = pfx.network.is_v6();
+
+            if (!rewrite_nh_to_self) {
+                // Preserving numbered original next hop on iBGP / route reflection:
+                if (pfx.network.is_v4() && best.original_next_hop.is_v6()) {
+                    if (!target.neg_rfc8950) continue;
+                    via_mp_reach = true;
+                }
+                export_nh = best.original_next_hop;
+            } else if (pfx.network.is_v4()) {
+                if (target.next_hop_v4.has_value()) {
+                    export_nh = *target.next_hop_v4;
+                    via_mp_reach = false;
+                } else if (target.is_link && target.neg_rfc8950) {
+                    if (target.next_hop_v6.has_value() &&
+                        (!is_link_local_v6(*target.next_hop_v6) || target.neg_link_local_nh)) {
+                        export_nh = *target.next_hop_v6;
+                        via_mp_reach = true;
+                    } else if (target.neg_link_local_nh && local_vll_.valid()) {
+                        export_nh = local_vll_;
+                        via_mp_reach = true;
+                    }
+                } else if (!target.is_link && target.local_sock_ip.has_value() &&
+                           target.local_sock_ip->is_v4()) {
+                    export_nh = *target.local_sock_ip;
+                    via_mp_reach = false;
+                } else if (target.next_hop_v6.has_value() && target.neg_rfc8950 &&
+                           (!is_link_local_v6(*target.next_hop_v6) || target.neg_link_local_nh)) {
+                    export_nh = *target.next_hop_v6;
+                    via_mp_reach = true;
+                }
+            } else {  // IPv6 NLRI
+                if (target.next_hop_v6.has_value()) {
+                    if (!is_link_local_v6(*target.next_hop_v6) || target.neg_link_local_nh) {
+                        export_nh = *target.next_hop_v6;
+                    }
+                } else if (target.is_link && target.neg_link_local_nh && local_vll_.valid()) {
+                    export_nh = local_vll_;
+                } else if (!target.is_link && target.local_sock_ip.has_value() &&
+                           target.local_sock_ip->is_v6() &&
+                           (!is_link_local_v6(*target.local_sock_ip) ||
+                            target.neg_link_local_nh)) {
+                    export_nh = *target.local_sock_ip;
+                }
+                via_mp_reach = true;
+            }
+
+            // Suppress advertisement if no valid next hop exists for this family on `target`!
+            if (!export_nh.has_value() || !export_nh->valid()) continue;
+
+            ExportedRouteSignature sig;
+            sig.next_hop = *export_nh;
+            sig.via_mp_reach = via_mp_reach;
+            sig.origin = best.origin;
+            sig.communities = best.communities;
+
+            // AS_PATH construction
+            sig.as_path = best.as_path;
+            if (target_is_ebgp) {
+                // Prepend local_asn once on eBGP export.
+                if (!sig.as_path.empty() && sig.as_path.front().segment_type == 2 &&
+                    sig.as_path.front().asns.size() < 255) {
+                    sig.as_path.front().asns.insert(sig.as_path.front().asns.begin(), config_.asn);
+                } else {
+                    BgpAsPathSegment lead;
+                    lead.segment_type = 2;
+                    lead.asns.push_back(config_.asn);
+                    sig.as_path.insert(sig.as_path.begin(), std::move(lead));
+                }
+            }
+
+            // LOCAL_PREF & MED
+            if (!target_is_ebgp) {
+                sig.local_pref = best.is_local_origin ? uint32_t(100) : best.local_pref;
+                sig.med = best.med;
+            }
+
+            // RFC 4456 Route Reflection attributes (ORIGINATOR_ID & CLUSTER_LIST)
+            if (is_reflecting) {
+                const ip_stack::IpAddr orig_id =
+                    best.originator_id.value_or(best.sender_router_id);
+                if (target.peer_router_id.valid() && orig_id == target.peer_router_id) {
+                    continue;  // Do not reflect back to the route's originator!
+                }
+                sig.originator_id = orig_id;
+                sig.cluster_list.push_back(config_.router_id);
+                sig.cluster_list.insert(sig.cluster_list.end(),
+                                        best.cluster_list.begin(), best.cluster_list.end());
+            } else if (!target_is_ebgp && !best.is_local_origin) {
+                sig.originator_id = best.originator_id;
+                sig.cluster_list = best.cluster_list;
+            }
+
+            // RFC 7311 AIGP export: suppress when disabled; never double-count hops!
+            if (target.aigp) {
+                if (best.is_local_origin) {
+                    sig.aigp_metric = 0;
+                } else if (rewrite_nh_to_self && best.total_aigp.has_value()) {
+                    sig.aigp_metric = *best.total_aigp;
+                } else if (!rewrite_nh_to_self && best.received_aigp.has_value()) {
+                    sig.aigp_metric = *best.received_aigp;
+                }
+            }
+
+            desired_out.emplace(pfx, std::move(sig));
+        }
+    }
+
+    BgpSessionEncodeParams enc_params;
+    enc_params.is_ebgp = target_is_ebgp;
+    enc_params.four_byte_asn = target.neg_four_byte_asn;
+    enc_params.extended_message = target.neg_extended_msg;
+
+    // 1. Emit withdrawals for prefixes in `target.adj_rib_out` missing from `desired_out`.
+    std::vector<ip_stack::IpCidr> withdraw_classic_v4;
+    std::vector<ip_stack::IpCidr> withdraw_mp_v4;
+    std::vector<ip_stack::IpCidr> withdraw_mp_v6;
+
+    for (auto it = target.adj_rib_out.begin(); it != target.adj_rib_out.end();) {
+        if (desired_out.find(it->first) == desired_out.end()) {
+            if (it->first.network.is_v6()) {
+                withdraw_mp_v6.push_back(it->first);
+            } else if (it->second.via_mp_reach) {
+                withdraw_mp_v4.push_back(it->first);
+            } else {
+                withdraw_classic_v4.push_back(it->first);
+            }
+            it = target.adj_rib_out.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (!withdraw_classic_v4.empty() || !withdraw_mp_v6.empty()) {
+        BgpUpdateAttributes empty_attrs;
+        const auto msg = encode_bgp_update(withdraw_classic_v4, withdraw_mp_v6, kAfiIpv6,
+                                           empty_attrs, {}, enc_params);
+        target.tx_buf.insert(target.tx_buf.end(), msg.begin(), msg.end());
+        target.last_bgp_tx = std::chrono::steady_clock::now();
+        ++target.updates_sent;
+    }
+    if (!withdraw_mp_v4.empty()) {
+        BgpUpdateAttributes empty_attrs;
+        const auto msg = encode_bgp_update({}, withdraw_mp_v4, kAfiIpv4,
+                                           empty_attrs, {}, enc_params);
+        target.tx_buf.insert(target.tx_buf.end(), msg.begin(), msg.end());
+        target.last_bgp_tx = std::chrono::steady_clock::now();
+        ++target.updates_sent;
+    }
+
+    // 2. Emit announcements for new or changed prefixes in `desired_out`.
+    for (const auto& [pfx, sig] : desired_out) {
+        const auto prev = target.adj_rib_out.find(pfx);
+        if (prev != target.adj_rib_out.end() && prev->second == sig) {
+            continue;
+        }
+
+        BgpUpdateAttributes attrs;
+        attrs.origin = sig.origin;
+        attrs.as_path = sig.as_path;
+        attrs.med = sig.med;
+        attrs.local_pref = sig.local_pref;
+        attrs.communities = sig.communities;
+        attrs.originator_id = sig.originator_id;
+        attrs.cluster_list = sig.cluster_list;
+        attrs.aigp_metric = sig.aigp_metric;
+
+        std::vector<ip_stack::IpCidr> classic_nlri;
+        if (sig.via_mp_reach) {
+            attrs.mp_next_hop = sig.next_hop;
+            attrs.mp_reach_afi = pfx.network.is_v4() ? kAfiIpv4 : kAfiIpv6;
+            attrs.mp_reach_nlri.push_back(pfx);
+        } else {
+            attrs.next_hop_v4 = sig.next_hop;
+            classic_nlri.push_back(pfx);
+        }
+
+        const auto msg = encode_bgp_update({}, {}, 0, attrs, classic_nlri, enc_params);
+        if (msg.size() <= target.max_message_size()) {
+            target.tx_buf.insert(target.tx_buf.end(), msg.begin(), msg.end());
+            target.last_bgp_tx = std::chrono::steady_clock::now();
+            ++target.updates_sent;
+            target.adj_rib_out[pfx] = sig;
+        }
+    }
+}
+
+std::vector<NeighborStatusSnapshot> BgpEngine::neighbor_snapshots() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<NeighborStatusSnapshot> out;
+    out.reserve(sessions_.size());
+    for (const auto& sp : sessions_) {
+        NeighborStatusSnapshot ns;
+        ns.id = sp->id;
+        ns.link_name = sp->link_name;
+        ns.remote_address = sp->is_link ? std::string{} : sp->ext_peer_ip.to_string();
+        ns.remote_asn = sp->remote_asn;
+        ns.fsm_state = sp->state;
+        ns.is_link_neighbor = sp->is_link;
+        ns.link_data_ready = sp->is_link && is_link_data_usable(sp->latest_metrics);
+        ns.channel_epoch = sp->bound_epoch;
+        ns.effective_hop_cost_us = sp->effective_hop_cost_us();
+        ns.accepted_prefixes_v4 = sp->adj_in_v4_count;
+        ns.accepted_prefixes_v6 = sp->adj_in_v6_count;
+        ns.exported_prefixes = sp->adj_rib_out.size();
+        ns.updates_received = sp->updates_received;
+        ns.updates_sent = sp->updates_sent;
+        ns.notifications_sent = sp->notifications_sent;
+        ns.notifications_received = sp->notifications_received;
+        ns.treat_as_withdraw_count = sp->treat_as_withdraw_count;
+        ns.attribute_discard_count = sp->attribute_discard_count;
+        out.push_back(std::move(ns));
+    }
+    return out;
+}
+
+std::vector<LocRibEntrySnapshot> BgpEngine::loc_rib_snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<LocRibEntrySnapshot> out;
+    out.reserve(loc_rib_.size());
+    for (const auto& [pfx, rc] : loc_rib_) {
+        LocRibEntrySnapshot e;
+        e.prefix = pfx;
+        e.disposition = rc.disposition;
+        e.source_neighbor = rc.source_neighbor_id;
+        e.egress_link = rc.egress_link_name;
+        e.next_hop = rc.is_local_origin ? std::nullopt
+                                        : std::optional<ip_stack::IpAddr>(rc.original_next_hop);
+        e.local_pref = rc.local_pref;
+        e.total_aigp = rc.total_aigp;
+        e.as_path_len = rc.as_path_len;
+        e.origin = rc.origin;
+        e.med = rc.med;
+        e.from_ebgp = rc.from_ebgp;
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+// --------------------------------------------------------- OverlayRouter ---
+
+OverlayRouter::OverlayRouter(RouterConfig config)
+    : OverlayRouter(std::move(config), Options{}) {}
+
+OverlayRouter::OverlayRouter(RouterConfig config, Options options)
+    : config_(std::move(config)),
+      options_(std::move(options)),
+      fib_router_(std::make_shared<FibRouter>(options_.icmp_rate_per_sec, options_.icmp_burst)) {}
+
+OverlayRouter::~OverlayRouter() {
+    stop();
+}
+
+bool OverlayRouter::add_peer_link(const std::string& link_name,
+                                  std::shared_ptr<PeerLink> link,
+                                  std::string& error) {
+    if (started_.load(std::memory_order_acquire)) {
+        error = "cannot add PeerLink after OverlayRouter::start()";
+        return false;
+    }
+    if (!link) {
+        error = "PeerLink is null";
+        return false;
+    }
+    bool configured = false;
+    for (const auto& n : config_.neighbors) {
+        if (n.link == link_name) {
+            configured = true;
+            break;
+        }
+    }
+    if (!configured) {
+        error = "no BGP neighbor configured for link '" + link_name + "'";
+        return false;
+    }
+    attached_links_[link_name] = std::move(link);
+    return true;
+}
+
+bool OverlayRouter::start(std::string& error) {
+    if (started_.load(std::memory_order_acquire)) return true;
+    if (!validate_router_config(config_, error)) return false;
+
+    // 1. Setup TUN device (`MemoryTunDevice` when `tun.enabled == false` or custom injected;
+    //    OS kernel TUN when `tun.enabled == true` and no custom TUN was injected).
+    if (options_.custom_tun) {
+        tun_ = options_.custom_tun;
+        memory_tun_ = std::dynamic_pointer_cast<MemoryTunDevice>(tun_);
+    } else if (config_.tun.enabled) {
+        auto os_tun = create_os_tun(config_.tun, error);
+        if (!os_tun) return false;
+        tun_ = std::shared_ptr<TunDevice>(std::move(os_tun));
+        config_.tun.name = tun_->interface_name();
+    } else {
+        memory_tun_ = std::make_shared<MemoryTunDevice>(
+            config_.tun.name.empty() ? "memtun0" : config_.tun.name, config_.tun.mtu);
+        tun_ = memory_tun_;
+    }
+
+    if (config_.tun.name.empty() && tun_) {
+        config_.tun.name = tun_->interface_name();
+    }
+
+    fib_router_->set_tun_device(tun_);
+
+    // 2. Setup `KernelRouteSync` when an actual OS TUN is active (`tun.enabled && !custom_tun`)
+    //    or when a custom `RouteBackend` was explicitly injected for route sync testing.
+    if (options_.custom_route_backend) {
+        route_backend_ = options_.custom_route_backend;
+    } else if (config_.tun.enabled && !options_.custom_tun) {
+        route_backend_ = create_os_route_backend(error);
+        if (!route_backend_) {
+            tun_->stop();
+            return false;
+        }
+    }
+
+    if (route_backend_) {
+        route_sync_ = std::make_unique<KernelRouteSync>(route_backend_, tun_->interface_name());
+        std::vector<ip_stack::IpAddr> endpoints = options_.protected_endpoints;
+        for (const auto& ext : config_.external_neighbors) {
+            if (auto eip = ip_stack::IpAddr::parse(ext.address); eip.has_value()) {
+                endpoints.push_back(*eip);
+            }
+        }
+        (void)route_sync_->set_protected_endpoints(endpoints);
+    }
+
+    // 3. Build `BgpEngine` and bind every attached `PeerLink`.
+    engine_ = std::make_unique<BgpEngine>(config_, fib_router_,
+                                          route_sync_.get(), route_backend_.get());
+    for (const auto& [name, link] : attached_links_) {
+        if (!engine_->attach_peer_link(name, link, error)) {
+            if (route_sync_) route_sync_->stop();
+            if (tun_) tun_->stop();
+            return false;
+        }
+    }
+
+    // Start engine FIRST (opening its wakeup pipe) before exposing asynchronous callbacks!
+    if (!engine_->start(error)) {
+        if (route_sync_) route_sync_->stop();
+        tun_->stop();
+        return false;
+    }
+
+    FibRouter* fib_raw = fib_router_.get();
+    BgpEngine* eng_raw = engine_.get();
+    tun_->set_packet_sink([fib_raw](std::span<const uint8_t> pkt) {
+        fib_raw->on_tun_packet(pkt);
+    });
+
+    for (const auto& [name, link] : attached_links_) {
+        link->set_packet_sink([fib_raw, name](std::span<const uint8_t> pkt) {
+            fib_raw->on_peer_packet(name, pkt);
+        });
+        link->set_state_callback([eng_raw, name](const LinkMetrics& m) {
+            eng_raw->on_link_state_change(name, m);
+        });
+        link->bgp_channel().set_event_callback([eng_raw, name]() {
+            eng_raw->notify_channel_event(name);
+        });
+        eng_raw->notify_channel_event(name);
+    }
+
+    started_.store(true, std::memory_order_release);
+    return true;
+}
+
+void OverlayRouter::stop() {
+    if (!started_.load(std::memory_order_acquire)) return;
+    if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+
+    // 1. Fence callbacks first.
+    if (tun_) {
+        tun_->set_packet_sink({});
+    }
+    for (const auto& [name, link] : attached_links_) {
+        (void)name;
+        if (!link) continue;
+        link->set_packet_sink({});
+        link->set_state_callback({});
+        link->bgp_channel().set_event_callback({});
+    }
+
+    // 2. Withdraw exports / send Cease and stop BGP event loop.
+    if (engine_) {
+        engine_->stop();
+    }
+
+    // 3. Remove owned host routes cleanly without touching unrelated RTPROT_BGP routes.
+    if (route_sync_) {
+        route_sync_->stop();
+    }
+
+    // 4. Release TUN device.
+    if (tun_) {
+        tun_->stop();
+    }
+}
+
+bool OverlayRouter::set_protected_endpoints(const std::vector<ip_stack::IpAddr>& endpoints) {
+    if (!route_sync_) return true;
+    std::vector<ip_stack::IpAddr> merged = endpoints;
+    for (const auto& ext : config_.external_neighbors) {
+        if (auto eip = ip_stack::IpAddr::parse(ext.address); eip.has_value()) {
+            merged.push_back(*eip);
+        }
+    }
+    return route_sync_->set_protected_endpoints(merged);
+}
+
+}  // namespace kerlico::bgp

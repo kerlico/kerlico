@@ -2711,4 +2711,313 @@ size_t Outbound::prune_expired() {
     return pruned;
 }
 
+// --------------------------------------------------------- RawTcpStream ----
+
+RawTcpStream::RawTcpStream(int fd) noexcept : fd_(fd) {
+#ifdef SO_NOSIGPIPE
+    if (fd >= 0) {
+        int one = 1;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+}
+
+RawTcpStream::~RawTcpStream() {
+    int f = fd_.exchange(-1, std::memory_order_acq_rel);
+    if (f >= 0) {
+        ::close(f);
+    }
+}
+
+size_t RawTcpStream::read(uint8_t* buffer, size_t capacity) {
+    int initial_fd = fd_.load(std::memory_order_acquire);
+    if (initial_fd < 0) {
+        throw OpenError(OpenError::Kind::Transport);
+    }
+    if (capacity == 0) {
+        return 0;
+    }
+
+    for (;;) {
+        int f = fd_.load(std::memory_order_acquire);
+        if (f < 0) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        ssize_t n = ::recv(f, buffer, capacity, 0);
+        if (n < 0 && errno == ENOTSOCK) {
+            n = ::read(f, buffer, capacity);
+        }
+        if (n > 0) {
+            return static_cast<size_t>(n);
+        }
+        if (n == 0) {
+            return 0;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int flags = ::fcntl(f, F_GETFL, 0);
+            if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+                pollfd pfd{f, POLLIN, 0};
+                int pr = ::poll(&pfd, 1, kTcpPollSliceMs);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+                if (pr == 0) {
+                    continue;
+                }
+                if ((pfd.revents & POLLNVAL) != 0) {
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+                continue;
+            }
+        }
+        throw OpenError(OpenError::Kind::Transport);
+    }
+}
+
+size_t RawTcpStream::write(const uint8_t* data, size_t length) {
+    int initial_fd = fd_.load(std::memory_order_acquire);
+    if (initial_fd < 0) {
+        throw OpenError(OpenError::Kind::Transport);
+    }
+    if (length == 0) {
+        return 0;
+    }
+
+    size_t sent = 0;
+    while (sent < length) {
+        int f = fd_.load(std::memory_order_acquire);
+        if (f < 0) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        ssize_t w = ::send(f, data + sent, length - sent, send_flags());
+        if (w < 0 && errno == ENOTSOCK) {
+            w = ::write(f, data + sent, length - sent);
+        }
+        if (w > 0) {
+            sent += static_cast<size_t>(w);
+            continue;
+        }
+        if (w == 0) {
+            throw OpenError(OpenError::Kind::Transport);
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int flags = ::fcntl(f, F_GETFL, 0);
+            if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+                pollfd pfd{f, POLLOUT, 0};
+                int pr = ::poll(&pfd, 1, kTcpPollSliceMs);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+                if (pr == 0) {
+                    continue;
+                }
+                if ((pfd.revents & POLLNVAL) != 0) {
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+                continue;
+            }
+        }
+        throw OpenError(OpenError::Kind::Transport);
+    }
+    return length;
+}
+
+void RawTcpStream::close_write() {
+    int f = fd_.load(std::memory_order_acquire);
+    if (f >= 0) {
+        (void)::shutdown(f, SHUT_WR);
+    }
+}
+
+void RawTcpStream::abort() {
+    int f = fd_.load(std::memory_order_acquire);
+    if (f >= 0) {
+        (void)::shutdown(f, SHUT_RDWR);
+    }
+}
+
+int RawTcpStream::splice_read_fd() const {
+    return fd_.load(std::memory_order_acquire);
+}
+
+int RawTcpStream::splice_write_fd() const {
+    return fd_.load(std::memory_order_acquire);
+}
+
+int RawTcpStream::raw_fd() const noexcept {
+    return fd_.load(std::memory_order_acquire);
+}
+
+int RawTcpStream::release_fd() noexcept {
+    return fd_.exchange(-1, std::memory_order_acq_rel);
+}
+
+// ------------------------------------------------- peer-link stream dial ----
+
+DialedLinkStream Outbound::dial_direct_tcp_stream(const std::string& host, uint16_t port,
+                                                  bool low_notsent_lowat,
+                                                  std::string& error) const {
+    error.clear();
+    if (host.empty() || port == 0) {
+        error = "direct link dial failed";
+        return {};
+    }
+
+    std::string target = host;
+    if (target.size() >= 2 && target.front() == '[' && target.back() == ']') {
+        std::string stripped = target.substr(1, target.size() - 2);
+        if (dns_wire::ip_literal_family(stripped) == 6) {
+            target = std::move(stripped);
+        }
+    }
+
+    std::vector<std::string> candidates;
+    int literal_fam = dns_wire::ip_literal_family(target);
+    if (literal_fam == 4 || literal_fam == 6) {
+        candidates.push_back(target);
+    } else {
+        auto resolver = dns();
+        ResolvedAddresses resolved =
+            resolver ? resolver->resolve(target) : DnsResolver{}.resolve(target);
+        candidates = resolved.all();
+    }
+
+    for (const auto& ip : candidates) {
+        sockaddr_storage ss{};
+        socklen_t ss_len = 0;
+        int family = 0;
+        in_addr a4{};
+        in6_addr a6{};
+        if (::inet_pton(AF_INET, ip.c_str(), &a4) == 1) {
+            family = AF_INET;
+            auto* sin = reinterpret_cast<sockaddr_in*>(&ss);
+            sin->sin_family = AF_INET;
+            sin->sin_port = htons(port);
+            sin->sin_addr = a4;
+            ss_len = sizeof(sockaddr_in);
+        } else if (::inet_pton(AF_INET6, ip.c_str(), &a6) == 1) {
+            family = AF_INET6;
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons(port);
+            sin6->sin6_addr = a6;
+            ss_len = sizeof(sockaddr_in6);
+        } else {
+            continue;
+        }
+
+        int fd = ::socket(family, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        tune_tcp_socket(fd);
+#ifdef TCP_NOTSENT_LOWAT
+        if (low_notsent_lowat) {
+            int lowat = 65536;  // 64 KiB
+            (void)::setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+        }
+#endif
+        if (!connect_tcp_nonblocking(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len,
+                                     kConnectTimeoutMs)) {
+            ::close(fd);
+            continue;
+        }
+#ifdef TCP_NOTSENT_LOWAT
+        if (low_notsent_lowat) {
+            int lowat = 65536;  // 64 KiB
+            (void)::setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+        }
+#endif
+        return DialedLinkStream{std::make_shared<RawTcpStream>(fd), std::string(),
+                                CarrierSharing::Dedicated};
+    }
+
+    error = "direct link dial failed";
+    return {};
+}
+
+DialedLinkStream Outbound::dial_landing_stream(const std::string& via_ref,
+                                               const Destination& destination,
+                                               const std::string& pinned_endpoint,
+                                               std::string& error) const {
+    error.clear();
+    LandingRecursionGuard guard;
+    if (!guard.active) {
+        error = "recursive landing dial rejected";
+        return {};
+    }
+
+    if (destination.host.empty() || destination.port == 0) {
+        error = "link via landing dial failed";
+        return {};
+    }
+
+    std::optional<LandingSelection> selection;
+    if (via_ref == "landing") {
+        selection = resolve_landing(std::nullopt);
+    } else if (via_ref.rfind("landing:", 0) == 0 && via_ref.size() > 8) {
+        selection = resolve_landing(via_ref.substr(8));
+    } else {
+        error = "link via landing dial failed";
+        return {};
+    }
+
+    if (!selection.has_value() || selection->endpoints.empty()) {
+        error = "link via landing dial failed";
+        return {};
+    }
+
+    if (!pinned_endpoint.empty()) {
+        const LandingEndpoint* matched = nullptr;
+        for (const LandingEndpoint* endpoint : selection->endpoints) {
+            if (endpoint != nullptr && endpoint->name == pinned_endpoint) {
+                matched = endpoint;
+                break;
+            }
+        }
+        if (matched == nullptr || !matched->dial) {
+            error = "pinned landing endpoint dial failed";
+            return {};
+        }
+        std::shared_ptr<InboundStream> stream;
+        try {
+            stream = matched->dial(destination);
+        } catch (...) {
+            error = "pinned landing endpoint dial failed";
+            return {};
+        }
+        if (!stream) {
+            error = "pinned landing endpoint dial failed";
+            return {};
+        }
+        CarrierSharing sharing =
+            (stream->splice_read_fd() >= 0) ? CarrierSharing::Dedicated : CarrierSharing::Unknown;
+        return DialedLinkStream{std::move(stream), matched->name, sharing};
+    }
+
+    for (const LandingEndpoint* endpoint : selection->endpoints) {
+        if (endpoint == nullptr || !endpoint->dial) continue;
+        std::shared_ptr<InboundStream> stream;
+        try {
+            stream = endpoint->dial(destination);
+        } catch (...) {
+            continue;
+        }
+        if (!stream) continue;
+        CarrierSharing sharing =
+            (stream->splice_read_fd() >= 0) ? CarrierSharing::Dedicated : CarrierSharing::Unknown;
+        return DialedLinkStream{std::move(stream), endpoint->name, sharing};
+    }
+
+    error = "link via landing dial failed";
+    return {};
+}
+
 }  // namespace kerlico
