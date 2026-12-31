@@ -111,7 +111,7 @@ This example defines two SOCKS5 endpoints and an ordered policy. The inbound may
 }
 ```
 
-A bare `landing` uses the node's `landingPolicy`, then `defaultLandingPolicy`. A bare reference without a policy fails configuration validation. `landing:<name>` selects a policy or an endpoint. Both share one namespace. Global and node policy fields must reference a policy.
+A bare `landing` uses the node's `landingPolicy`, then `defaultLandingPolicy`. A bare reference without a policy fails configuration validation. `landing:<name>` selects a policy or an endpoint. Both share one namespace. Global and node policy fields must reference a policy. An explicit default exit such as `landing:backup` only handles unmatched traffic. It does not override the policy used by a bare `landing` rule.
 
 ### 3.2 Permissions
 
@@ -202,7 +202,7 @@ flowchart LR
 
 `kerlico-dns` supplies the default resolver and optional UDP and TCP listeners. Nodes can override `dns`. Exact `hosts` matches take precedence over FakeDNS and upstream servers. `queryStrategy` accepts `UseIP` (A and AAAA), `UseIPv4` (A) or `UseIPv6` (AAAA).
 
-The RFC 1035 engine validates backward compression pointers, follows CNAME chains, supports EDNS0 and caches answers by TTL. Cache hits return the remaining whole seconds of the original TTL. An exception from the upstream callback yields `SERVFAIL` on UDP and closes the affected TCP connection. A truncated UDP reply (`TC=1`) triggers a TCP retry. Each upstream has its own exit. A landing policy selects endpoints in order.
+The RFC 1035 engine validates backward compression pointers, follows CNAME chains, supports EDNS0 and caches answers by TTL. The cache limits positive answers to 5–300 seconds and retains empty answers for 10 seconds. Hits return the remaining whole seconds of the cache lifetime. An exception from the upstream callback yields `SERVFAIL` on UDP and closes the affected TCP connection. A truncated UDP reply (`TC=1`) triggers a TCP retry. Each upstream has its own exit. A landing policy selects endpoints in order.
 
 FakeDNS allocates addresses from `198.18.0.0/15` and `fc00::/18`. Unmapped fake addresses cannot be dialed. Rule evaluation and dialing reuse the same resolution result. A landing normally receives the destination name unchanged. A WireGuard landing needs an IP address and uses the server resolver.
 

@@ -96,6 +96,37 @@ int main() {
                     "landingPolicy": "pool", "landingAccess": ["a"]}]
     })"));
 
+    // A named default exit does not supply a policy for bare landing rules.
+    assert(rejected(R"({
+      "landings": {"a": {"protocol": "mock", "address": "203.0.113.10", "port": 1080}},
+      "inbounds": [{"tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                    "outbound": "landing:a",
+                    "rules": [{"domain": ["example.org"], "outbound": "landing"}]}]
+    })"));
+    {
+        auto config = ok(R"({
+          "landings": {
+            "a": {"protocol": "mock", "address": "203.0.113.10", "port": 1080},
+            "b": {"protocol": "mock", "address": "203.0.113.11", "port": 1080}
+          },
+          "landingPolicies": {"pool": {"targets": ["b"]}, "global": {"targets": ["a", "b"]}},
+          "defaultLandingPolicy": "global",
+          "inbounds": [
+            {"tag": "first", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+             "outbound": "landing:a", "landingPolicy": "pool",
+             "rules": [{"domain": ["example.org"], "outbound": "landing"}]},
+            {"tag": "second", "protocol": "mock", "listen": "127.0.0.1", "port": 1081,
+             "outbound": "landing:b",
+             "rules": [{"domain": ["example.org"], "outbound": "landing"}]}
+          ]
+        })");
+        assert(config && config->nodes.size() == 2);
+        assert(config->nodes[0].landing_policy == "a");
+        assert(config->nodes[1].landing_policy == "b");
+        assert(config->nodes[0].rules.at(0).landing_name == "pool");
+        assert(config->nodes[1].rules.at(0).landing_name == "global");
+    }
+
     // An empty inbounds array is valid: a server can start as landing-only.
     {
         std::string error;

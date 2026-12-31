@@ -111,7 +111,7 @@ sequenceDiagram
 }
 ```
 
-单写 `landing` 时优先使用节点的 `landingPolicy`，其次使用 `defaultLandingPolicy`。若未提供可用策略，配置校验直接失败。`landing:<name>` 可指定策略或落地节点，两者共用一个命名空间。全局及节点的策略字段必须指向策略。
+单写 `landing` 时优先使用节点的 `landingPolicy`，其次使用 `defaultLandingPolicy`。若未提供可用策略，配置校验直接失败。`landing:<name>` 可指定策略或落地节点，两者共用一个命名空间。全局及节点的策略字段必须指向策略。节点的默认出口即使显式指定了落地节点，也只影响未匹配规则的流量，不会覆盖规则中单写 `landing` 所用的策略。
 
 ### 3.2 权限
 
@@ -202,7 +202,7 @@ flowchart LR
 
 `kerlico-dns` 提供默认解析器和可选的 UDP、TCP 监听器。各节点可覆盖 `dns`。精确命中 `hosts` 时优先使用该记录，不再访问 FakeDNS 或上游。`queryStrategy` 可取 `UseIP`（A 和 AAAA）、`UseIPv4`（A）或 `UseIPv6`（AAAA）。
 
-RFC 1035 解析器检查向后指向的压缩指针，跟随 CNAME 链，支持 EDNS0，并按 TTL 缓存应答。缓存命中时，返回原始 TTL 剩余的整秒数。若上游回调抛出异常，UDP 返回 `SERVFAIL`，TCP 则关闭出错的连接。UDP 应答被截断（`TC=1`）时会改用 TCP 重试。每个上游可独立选择出口，落地策略按序选择节点。
+RFC 1035 解析器检查向后指向的压缩指针，跟随 CNAME 链，支持 EDNS0，并按 TTL 缓存应答。有地址的应答缓存 5 至 300 秒，空应答缓存 10 秒。缓存命中时，返回缓存有效期剩余的整秒数。若上游回调抛出异常，UDP 返回 `SERVFAIL`，TCP 则关闭出错的连接。UDP 应答被截断（`TC=1`）时会改用 TCP 重试。每个上游可独立选择出口，落地策略按序选择节点。
 
 FakeDNS 从 `198.18.0.0/15` 和 `fc00::/18` 分配地址。没有映射的虚拟地址不能用于拨号。规则匹配和拨号复用同一次解析结果。落地节点通常收到原始目标域名；WireGuard 落地需要 IP 地址，因此会使用服务端解析器。
 

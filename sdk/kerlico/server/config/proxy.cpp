@@ -172,15 +172,16 @@ bool Parser::parse_node_routing(const json& item, NodeConfig& node) {
 
     if (node.landing_policy && !check_node_landing(*node.landing_policy)) return false;
 
-    // A bare reference has the same resolution order in a rule and in a node default.
+    // The default exit can name an endpoint. Bare rules still resolve against
+    // the declared policy, independent of the destination of unmatched traffic.
+    const auto bare_policy = node.landing_policy ? node.landing_policy
+                                                 : config.default_landing_policy;
     auto check_default_landing = [&]() {
-        const auto& selected = node.landing_policy ? node.landing_policy
-                                                   : config.default_landing_policy;
-        if (!selected) {
+        if (!bare_policy) {
             error = "node " + node.tag + " uses bare landing without a policy";
             return false;
         }
-        return check_node_landing(*selected);
+        return check_node_landing(*bare_policy);
     };
 
     if (node.outbound.rfind("landing:", 0) == 0) {
@@ -253,6 +254,7 @@ bool Parser::parse_node_routing(const json& item, NodeConfig& node) {
             } else if (outbound == "landing") {
                 parsed.choice = OutboundChoice::Landing;
                 if (!check_default_landing()) return false;
+                parsed.landing_name = bare_policy;
             } else if (auto choice = parse_outbound(outbound)) {
                 parsed.choice = *choice;
             } else {
