@@ -1,0 +1,1084 @@
+#include "kerlico/bgp/fib.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
+namespace kerlico::bgp {
+
+namespace {
+
+constexpr uint8_t kProtoIcmpV4 = 1;
+constexpr uint8_t kProtoTcp = 6;
+constexpr uint8_t kProtoUdp = 17;
+constexpr uint8_t kProtoIcmpV6 = 58;
+
+std::atomic<uint64_t> g_next_fib_router_id{1};
+
+struct TlsFibCacheSlot {
+    uint64_t router_id{0};
+    uint64_t generation{0};
+    uint32_t pin_depth{0};
+    std::shared_ptr<const FibSnapshot> snapshot;
+};
+
+thread_local std::array<TlsFibCacheSlot, 16> g_tls_fib_cache{};
+
+class SpinLockGuard {
+public:
+    explicit SpinLockGuard(std::atomic_flag& flag) noexcept : flag_(flag) {
+        while (flag_.test_and_set(std::memory_order_acquire)) {
+        }
+    }
+    ~SpinLockGuard() { flag_.clear(std::memory_order_release); }
+    SpinLockGuard(const SpinLockGuard&) = delete;
+    SpinLockGuard& operator=(const SpinLockGuard&) = delete;
+
+private:
+    std::atomic_flag& flag_;
+};
+
+uint64_t monotonic_now_ns() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+uint16_t read_be16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t read_be32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+void write_be16(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[1] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+void write_be32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+uint32_t ones_complement_sum_be(const uint8_t* data, size_t len, uint32_t sum = 0) noexcept {
+    size_t i = 0;
+    while (i + 1 < len) {
+        sum += static_cast<uint32_t>((static_cast<uint16_t>(data[i]) << 8) | data[i + 1]);
+        i += 2;
+    }
+    if (i < len) {
+        sum += static_cast<uint32_t>(static_cast<uint16_t>(data[i]) << 8);
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return sum;
+}
+
+uint16_t finalize_checksum(uint32_t sum) noexcept {
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return static_cast<uint16_t>(~sum & 0xFFFFu);
+}
+
+uint16_t compute_icmpv6_checksum(const ip_stack::IpAddr& src,
+                                 const ip_stack::IpAddr& dst,
+                                 const uint8_t* icmp6,
+                                 size_t icmp6_len) noexcept {
+    uint32_t sum = 0;
+    sum = ones_complement_sum_be(src.bytes.data(), 16, sum);
+    sum = ones_complement_sum_be(dst.bytes.data(), 16, sum);
+    const uint32_t len32 = static_cast<uint32_t>(icmp6_len);
+    sum += (len32 >> 16) & 0xFFFFu;
+    sum += len32 & 0xFFFFu;
+    sum += static_cast<uint32_t>(kProtoIcmpV6);
+    sum = ones_complement_sum_be(icmp6, icmp6_len, sum);
+    return finalize_checksum(sum);
+}
+
+uint64_t fnv1a_mix(uint64_t h, const uint8_t* bytes, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t fnv1a_u32(uint64_t h, uint32_t v) noexcept {
+    uint8_t b[4] = {
+        static_cast<uint8_t>((v >> 24) & 0xFFu),
+        static_cast<uint8_t>((v >> 16) & 0xFFu),
+        static_cast<uint8_t>((v >> 8) & 0xFFu),
+        static_cast<uint8_t>(v & 0xFFu),
+    };
+    return fnv1a_mix(h, b, 4);
+}
+
+uint32_t finalize_flow_hash(uint64_t h) noexcept {
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    uint32_t out = static_cast<uint32_t>(h ^ (h >> 32));
+    return out == 0 ? 1u : out;
+}
+
+struct Ipv6HeaderWalkResult {
+    bool valid{false};
+    bool is_fragmented{false};
+    bool is_non_initial_fragment{false};
+    uint32_t frag_id{0};
+    uint8_t upper_proto{0};
+    size_t upper_offset{40};
+};
+
+Ipv6HeaderWalkResult walk_ipv6_extension_headers(std::span<const uint8_t> pkt) noexcept {
+    Ipv6HeaderWalkResult res;
+    if (pkt.size() < 40) return res;
+    const size_t total = 40 + static_cast<size_t>(read_be16(pkt.data() + 4));
+    if (total > pkt.size()) return res;
+
+    uint8_t next_hdr = pkt[6];
+    size_t offset = 40;
+    for (int ext = 0; ext < 6; ++ext) {
+        if (next_hdr == 0 || next_hdr == 43 || next_hdr == 60) {
+            if (offset + 8 > total) return res;
+            const size_t ext_len = (static_cast<size_t>(pkt[offset + 1]) + 1) * 8;
+            if (offset + ext_len > total) return res;
+            next_hdr = pkt[offset];
+            offset += ext_len;
+        } else if (next_hdr == 51) {  // RFC 4302 AH
+            if (offset + 8 > total) return res;
+            const size_t ext_len = (static_cast<size_t>(pkt[offset + 1]) + 2) * 4;
+            if (offset + ext_len > total) return res;
+            next_hdr = pkt[offset];
+            offset += ext_len;
+        } else if (next_hdr == 44) {  // RFC 8200 Fragment Header (8 bytes)
+            if (offset + 8 > total) return res;
+            const uint16_t off_flags = read_be16(pkt.data() + offset + 2);
+            res.is_fragmented = true;
+            res.is_non_initial_fragment = (off_flags & 0xFFF8u) != 0;
+            res.frag_id = read_be32(pkt.data() + offset + 4);
+            next_hdr = pkt[offset];
+            offset += 8;
+            // Stop at the Fragment Header boundary so initial and subsequent fragments
+            // always observe the identical `upper_proto` and `frag_id`.
+            break;
+        } else {
+            break;
+        }
+    }
+    res.valid = true;
+    res.upper_proto = next_hdr;
+    res.upper_offset = offset;
+    return res;
+}
+
+/// Checks RFC 1812 §4.3.2.7 and RFC 4443 §2.4 ICMP error suppression rules.
+bool should_suppress_icmp_error(std::span<const uint8_t> pkt,
+                                const ip_stack::IpAddr& src_ip,
+                                const ip_stack::IpAddr& dst_ip) noexcept {
+    if (!src_ip.valid() || !dst_ip.valid()) return true;
+    if (is_unspecified_addr(src_ip) || is_loopback_addr(src_ip) ||
+        is_multicast_or_broadcast_addr(src_ip)) {
+        return true;
+    }
+    if (is_multicast_or_broadcast_addr(dst_ip)) {
+        return true;
+    }
+
+    if (src_ip.is_v4()) {
+        if (pkt.size() < 20) return true;
+        const size_t ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
+        if (ihl < 20 || ihl > pkt.size()) return true;
+        const uint16_t flags_frag = read_be16(pkt.data() + 6);
+        // Suppress ICMP errors for non-initial fragments (fragment offset != 0).
+        if ((flags_frag & 0x1FFFu) != 0) return true;
+        const uint8_t proto = pkt[9];
+        if (proto == kProtoIcmpV4) {
+            if (ihl + 2 > pkt.size()) return true;
+            const uint8_t icmp_type = pkt[ihl];
+            // Only ICMPv4 query/informational types may trigger an ICMPv4 error;
+            // error and redirect types (3, 4, 5, 11, 12, etc.) must be suppressed.
+            const bool is_query = (icmp_type == 0 || icmp_type == 8 ||
+                                   (icmp_type >= 13 && icmp_type <= 18));
+            if (!is_query) return true;
+        }
+        return false;
+    }
+
+    const auto walk = walk_ipv6_extension_headers(pkt);
+    if (!walk.valid) return true;
+    if (walk.is_non_initial_fragment) return true;
+    if (walk.upper_proto == kProtoIcmpV6) {
+        if (walk.upper_offset + 2 > pkt.size()) return true;
+        const uint8_t icmp6_type = pkt[walk.upper_offset];
+        // RFC 4443 §2.1 & §2.4(e): types 0..127 are ICMPv6 errors; type 137 is Redirect.
+        if (icmp6_type < 128 || icmp6_type == 137) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+// --------------------------------------------------------------- PrefixTrie ---
+
+void PrefixTrie::insert(const ip_stack::IpCidr& raw_cidr, int32_t entry_index) {
+    if (!raw_cidr.network.valid()) return;
+    const ip_stack::IpCidr cidr = canonicalize_cidr(raw_cidr);
+    const int max_bits = cidr.network.is_v4() ? 32 : 128;
+    const int plen = std::clamp(cidr.prefix, 0, max_bits);
+
+    int32_t cur = 0;
+    for (int bit_idx = 0; bit_idx < plen; ++bit_idx) {
+        const uint8_t byte = cidr.network.bytes[static_cast<size_t>(bit_idx >> 3)];
+        const uint8_t bit = static_cast<uint8_t>((byte >> (7 - (bit_idx & 7))) & 1u);
+        int32_t next = nodes_[static_cast<size_t>(cur)].child[bit];
+        if (next < 0) {
+            next = static_cast<int32_t>(nodes_.size());
+            nodes_.push_back(Node{});
+            nodes_[static_cast<size_t>(cur)].child[bit] = next;
+        }
+        cur = next;
+    }
+    nodes_[static_cast<size_t>(cur)].entry_index = entry_index;
+}
+
+int32_t PrefixTrie::longest_prefix_match(const ip_stack::IpAddr& addr) const noexcept {
+    if (!addr.valid() || nodes_.empty()) return -1;
+    const int max_bits = addr.is_v4() ? 32 : 128;
+
+    int32_t cur = 0;
+    int32_t best = nodes_[0].entry_index;
+    for (int bit_idx = 0; bit_idx < max_bits; ++bit_idx) {
+        const uint8_t byte = addr.bytes[static_cast<size_t>(bit_idx >> 3)];
+        const uint8_t bit = static_cast<uint8_t>((byte >> (7 - (bit_idx & 7))) & 1u);
+        const int32_t next = nodes_[static_cast<size_t>(cur)].child[bit];
+        if (next < 0) break;
+        cur = next;
+        if (nodes_[static_cast<size_t>(cur)].entry_index >= 0) {
+            best = nodes_[static_cast<size_t>(cur)].entry_index;
+        }
+    }
+    return best;
+}
+
+// --------------------------------------------------- NeighborIngressPolicy ---
+
+bool NeighborIngressPolicy::allows_prefix_and_accepted(
+    const ip_stack::IpAddr& src_ip) const noexcept {
+    if (!src_ip.valid() || is_unspecified_addr(src_ip) ||
+        is_loopback_addr(src_ip) || is_multicast_or_broadcast_addr(src_ip) ||
+        is_link_local_v6(src_ip)) {
+        return false;
+    }
+    if (allow_in_prefixes.empty()) return false;
+    bool authorized_by_policy = false;
+    for (const auto& rule : allow_in_prefixes) {
+        if (rule.contains_addr(src_ip)) {
+            authorized_by_policy = true;
+            break;
+        }
+    }
+    if (!authorized_by_policy) return false;
+    return src_ip.is_v4() ? accepted_v4.contains(src_ip) : accepted_v6.contains(src_ip);
+}
+
+// ------------------------------------------------------------- FibSnapshot ---
+
+void FibSnapshot::add_route(FibRouteEntry entry) {
+    if (!entry.prefix.network.valid()) return;
+    entry.prefix = canonicalize_cidr(entry.prefix);
+    const int32_t idx = static_cast<int32_t>(entries_.size());
+    const bool is_v4 = entry.prefix.network.is_v4();
+    entries_.push_back(std::move(entry));
+    if (is_v4) {
+        v4_trie_.insert(entries_[static_cast<size_t>(idx)].prefix, idx);
+    } else {
+        v6_trie_.insert(entries_[static_cast<size_t>(idx)].prefix, idx);
+    }
+}
+
+void FibSnapshot::set_neighbor_ingress(std::string neighbor_name, NeighborIngressPolicy policy) {
+    neighbor_ingress_.insert_or_assign(std::move(neighbor_name), std::move(policy));
+}
+
+const FibRouteEntry* FibSnapshot::lookup(const ip_stack::IpAddr& dst) const noexcept {
+    if (!dst.valid()) return nullptr;
+    const int32_t idx = dst.is_v4() ? v4_trie_.longest_prefix_match(dst)
+                                    : v6_trie_.longest_prefix_match(dst);
+    if (idx < 0 || static_cast<size_t>(idx) >= entries_.size()) return nullptr;
+    return &entries_[static_cast<size_t>(idx)];
+}
+
+bool FibSnapshot::validate_ingress_source(const std::string& ingress_neighbor,
+                                          const ip_stack::IpAddr& src_ip) const noexcept {
+    const auto it = neighbor_ingress_.find(ingress_neighbor);
+    if (it == neighbor_ingress_.end()) return false;
+    if (!it->second.allows_prefix_and_accepted(src_ip)) return false;
+    if (it->second.strict_rpf) {
+        const FibRouteEntry* best = lookup(src_ip);
+        if (best == nullptr ||
+            best->disposition != FibDisposition::PeerLink ||
+            best->neighbor_name != ingress_neighbor) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ------------------------------------------------ Flow Hash & RFC 1624 TTL ---
+
+uint16_t ipv4_header_checksum(const uint8_t* hdr, size_t ihl_bytes) noexcept {
+    return finalize_checksum(ones_complement_sum_be(hdr, ihl_bytes));
+}
+
+void decrement_ipv4_ttl_rfc1624(uint8_t* ip_hdr) noexcept {
+    const uint8_t old_ttl = ip_hdr[8];
+    const uint8_t new_ttl = static_cast<uint8_t>(old_ttl - 1u);
+    const uint8_t proto = ip_hdr[9];
+
+    // RFC 1624 Eq. 3: HC' = ~(~HC + ~m + m')
+    const uint16_t hc = read_be16(ip_hdr + 10);
+    const uint16_t m = static_cast<uint16_t>((static_cast<uint16_t>(old_ttl) << 8) | proto);
+    const uint16_t m_prime = static_cast<uint16_t>((static_cast<uint16_t>(new_ttl) << 8) | proto);
+
+    uint32_t sum = static_cast<uint32_t>(static_cast<uint16_t>(~hc)) +
+                   static_cast<uint32_t>(static_cast<uint16_t>(~m)) +
+                   static_cast<uint32_t>(m_prime);
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    const uint16_t hc_prime = static_cast<uint16_t>(~sum & 0xFFFFu);
+    ip_hdr[8] = new_ttl;
+    write_be16(ip_hdr + 10, hc_prime);
+}
+
+uint32_t compute_flow_hash(std::span<const uint8_t> pkt) noexcept {
+    if (pkt.size() < 20) return 1u;
+    const uint8_t version = pkt[0] >> 4;
+    uint64_t h = 14695981039346656037ULL;
+
+    if (version == 4) {
+        const size_t ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
+        if (ihl < 20 || ihl > pkt.size()) return 1u;
+        const uint16_t total_len = read_be16(pkt.data() + 2);
+        if (total_len < ihl || total_len > pkt.size()) return 1u;
+
+        const uint8_t family_tag = 4;
+        h = fnv1a_mix(h, &family_tag, 1);
+        h = fnv1a_mix(h, pkt.data() + 12, 8);  // src(4) + dst(4)
+        const uint8_t proto = pkt[9];
+        h = fnv1a_mix(h, &proto, 1);
+
+        const uint16_t flags_frag = read_be16(pkt.data() + 6);
+        const bool is_frag = (flags_frag & 0x3FFFu) != 0;  // MF (0x2000) or offset (0x1FFF)
+        const uint8_t frag_tag = is_frag ? 1 : 0;
+        h = fnv1a_mix(h, &frag_tag, 1);
+
+        if (is_frag) {
+            const uint32_t frag_id = read_be16(pkt.data() + 4);
+            h = fnv1a_u32(h, frag_id);
+        } else if ((proto == kProtoTcp || proto == kProtoUdp) && ihl + 4 <= total_len) {
+            h = fnv1a_mix(h, pkt.data() + ihl, 4);  // sport(2) + dport(2)
+        } else {
+            h = fnv1a_u32(h, 0);
+        }
+        return finalize_flow_hash(h);
+    }
+
+    if (version == 6) {
+        if (pkt.size() < 40) return 1u;
+        const auto walk = walk_ipv6_extension_headers(pkt);
+        if (!walk.valid) return 1u;
+        const size_t total_len = 40 + static_cast<size_t>(read_be16(pkt.data() + 4));
+
+        const uint8_t family_tag = 6;
+        h = fnv1a_mix(h, &family_tag, 1);
+        h = fnv1a_mix(h, pkt.data() + 8, 32);  // src(16) + dst(16)
+        h = fnv1a_mix(h, &walk.upper_proto, 1);
+
+        const uint8_t frag_tag = walk.is_fragmented ? 1 : 0;
+        h = fnv1a_mix(h, &frag_tag, 1);
+
+        if (walk.is_fragmented) {
+            h = fnv1a_u32(h, walk.frag_id);
+        } else if ((walk.upper_proto == kProtoTcp || walk.upper_proto == kProtoUdp) &&
+                   walk.upper_offset + 4 <= total_len) {
+            h = fnv1a_mix(h, pkt.data() + walk.upper_offset, 4);
+        } else {
+            h = fnv1a_u32(h, 0);
+        }
+        return finalize_flow_hash(h);
+    }
+
+    return 1u;
+}
+
+// --------------------------------------------------------------- FibRouter ---
+
+FibRouter::FibRouter(double icmp_rate_per_sec, double icmp_burst)
+    : instance_id_(g_next_fib_router_id.fetch_add(1, std::memory_order_relaxed)),
+      ns_per_token_(icmp_rate_per_sec > 0.0
+                        ? static_cast<uint64_t>(1e9 / icmp_rate_per_sec)
+                        : UINT64_MAX),
+      max_burst_ns_((icmp_rate_per_sec > 0.0 && icmp_burst > 0.0)
+                        ? static_cast<uint64_t>((1e9 / icmp_rate_per_sec) * icmp_burst)
+                        : 0) {
+    auto initial = std::make_shared<FibSnapshot>();
+    initial->set_generation(1);
+    published_snapshot_ = initial;
+    published_gen_.store(1, std::memory_order_release);
+}
+
+FibRouter::~FibRouter() {
+    auto& slot = g_tls_fib_cache[instance_id_ & 15u];
+    if (slot.router_id == instance_id_ && slot.pin_depth == 0) {
+        slot.router_id = 0;
+        slot.generation = 0;
+        slot.snapshot.reset();
+    }
+}
+
+void FibRouter::publish_snapshot(std::shared_ptr<const FibSnapshot> snapshot) {
+    if (!snapshot) {
+        snapshot = std::make_shared<FibSnapshot>();
+    }
+    uint64_t new_gen = 0;
+    {
+        SpinLockGuard guard(snapshot_latch_);
+        new_gen = published_gen_.load(std::memory_order_relaxed) + 1;
+        auto mutable_copy = std::const_pointer_cast<FibSnapshot>(snapshot);
+        mutable_copy->set_generation(new_gen);
+        published_snapshot_ = std::move(snapshot);
+        published_gen_.store(new_gen, std::memory_order_release);
+    }
+}
+
+std::shared_ptr<const FibSnapshot> FibRouter::load_published_slow() const noexcept {
+    SpinLockGuard guard(snapshot_latch_);
+    return published_snapshot_;
+}
+
+std::shared_ptr<const FibSnapshot> FibRouter::current_snapshot() const noexcept {
+    const uint64_t gen = published_gen_.load(std::memory_order_acquire);
+    auto& slot = g_tls_fib_cache[instance_id_ & 15u];
+    if (slot.router_id == instance_id_ && slot.generation == gen && slot.snapshot) [[likely]] {
+        return slot.snapshot;
+    }
+    auto fresh = load_published_slow();
+    if (slot.pin_depth == 0 && fresh) {
+        slot.router_id = instance_id_;
+        slot.generation = fresh->generation();
+        slot.snapshot = fresh;
+    }
+    return fresh;
+}
+
+void FibRouter::set_tun_device(std::shared_ptr<TunDevice> tun) {
+    SpinLockGuard guard(device_latch_);
+    tun_device_ = std::move(tun);
+}
+
+void FibRouter::set_host_gateway_sink(HostGatewaySinkFn sink) {
+    SpinLockGuard guard(device_latch_);
+    host_gateway_sink_ = std::move(sink);
+}
+
+void FibRouter::on_peer_packet(const std::string& ingress_neighbor,
+                               std::span<const uint8_t> pkt) {
+    forward_internal(&ingress_neighbor, false, pkt);
+}
+
+void FibRouter::on_tun_packet(std::span<const uint8_t> pkt) {
+    forward_internal(nullptr, false, pkt);
+}
+
+void FibRouter::on_host_gateway_packet(std::span<const uint8_t> pkt) {
+    forward_internal(nullptr, true, pkt);
+}
+
+void FibRouter::forward_internal(const std::string* ingress_neighbor,
+                                 bool is_transit_from_gateway,
+                                 std::span<const uint8_t> pkt) {
+    // 1. Exact frame boundary & IPv4 header checksum validation.
+    if (pkt.size() < 20) {
+        malformed_drops_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint8_t version = pkt[0] >> 4;
+    size_t ipv4_ihl = 0;
+    if (version == 4) {
+        ipv4_ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
+        if (ipv4_ihl < 20 || ipv4_ihl > pkt.size()) {
+            malformed_drops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        const uint16_t total_len = read_be16(pkt.data() + 2);
+        if (total_len != pkt.size()) {
+            malformed_drops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (ipv4_header_checksum(pkt.data(), ipv4_ihl) != 0) {
+            malformed_drops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    } else if (version == 6) {
+        if (pkt.size() < 40) {
+            malformed_drops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        const uint16_t payload_len = read_be16(pkt.data() + 4);
+        if (40 + static_cast<size_t>(payload_len) != pkt.size()) {
+            malformed_drops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    } else {
+        malformed_drops_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    std::span<const uint8_t> trimmed = pkt;
+    ip_stack::IpAddr src_ip{};
+    ip_stack::IpAddr dst_ip{};
+    if (!ip_stack::trim_and_extract_ips(trimmed, src_ip, dst_ip) ||
+        trimmed.size() != pkt.size()) {
+        malformed_drops_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // 2. Lock-free thread-local generation-cached FibSnapshot pin (zero locks, zero refcount ops).
+    struct ScopedTlsSnapshot {
+        TlsFibCacheSlot* pinned_slot{nullptr};
+        std::shared_ptr<const FibSnapshot> fallback_owner;
+        const FibSnapshot* ptr{nullptr};
+
+        ~ScopedTlsSnapshot() {
+            if (pinned_slot != nullptr) {
+                --pinned_slot->pin_depth;
+            }
+        }
+    } snap_guard;
+
+    const uint64_t gen = published_gen_.load(std::memory_order_acquire);
+    auto& slot = g_tls_fib_cache[instance_id_ & 15u];
+    if (slot.router_id == instance_id_ && slot.generation == gen && slot.snapshot) [[likely]] {
+        ++slot.pin_depth;
+        snap_guard.pinned_slot = &slot;
+        snap_guard.ptr = slot.snapshot.get();
+    } else {
+        auto fresh = load_published_slow();
+        if (!fresh) {
+            fib_drops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (slot.pin_depth == 0) {
+            slot.router_id = instance_id_;
+            slot.generation = fresh->generation();
+            slot.snapshot = std::move(fresh);
+            ++slot.pin_depth;
+            snap_guard.pinned_slot = &slot;
+            snap_guard.ptr = slot.snapshot.get();
+        } else {
+            snap_guard.ptr = fresh.get();
+            snap_guard.fallback_owner = std::move(fresh);
+        }
+    }
+    const FibSnapshot& snap = *snap_guard.ptr;
+
+    // 3. Per-neighbor ingress source policy & optional strict RPF check.
+    if (ingress_neighbor != nullptr) {
+        if (!snap.validate_ingress_source(*ingress_neighbor, src_ip)) {
+            rpf_drops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+
+    // 4. Destination LPM lookup.
+    const FibRouteEntry* route = snap.lookup(dst_ip);
+    if (route == nullptr || route->disposition == FibDisposition::Drop) {
+        fib_drops_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // 5. Transit vs host-bound TTL / Hop Limit handling:
+    //    - Packets destined for `LocalTun` are delivered without a second router decrement
+    //      (rejecting only invalid zero TTL/HopLimit).
+    //    - Transit packets (`peer -> peer`, `peer -> HostGateway`, `HostGateway -> peer`)
+    //      decrement IPv4 TTL / IPv6 Hop Limit once and return ICMP Time Exceeded when `<= 1`.
+    const uint8_t hop_limit = (version == 4) ? pkt[8] : pkt[7];
+    const bool is_transit =
+        (route->disposition != FibDisposition::LocalTun) &&
+        (ingress_neighbor != nullptr || is_transit_from_gateway);
+
+    if (hop_limit == 0 || (is_transit && hop_limit <= 1)) {
+        ttl_expired_drops_.fetch_add(1, std::memory_order_relaxed);
+        maybe_send_icmp_time_exceeded(snap, pkt, src_ip, dst_ip);
+        return;
+    }
+
+    // Copy packet bytes into owned storage before mutating or handing to asynchronous queues.
+    std::vector<uint8_t> owned(pkt.begin(), pkt.end());
+    if (is_transit) {
+        if (version == 4) {
+            decrement_ipv4_ttl_rfc1624(owned.data());
+        } else {
+            owned[7] = static_cast<uint8_t>(owned[7] - 1u);
+        }
+    }
+
+    (void)emit_egress(snap, *route, pkt, std::move(owned), src_ip, dst_ip);
+}
+
+bool FibRouter::emit_egress(const FibSnapshot& snap,
+                            const FibRouteEntry& route,
+                            std::span<const uint8_t> orig_validated_pkt,
+                            std::vector<uint8_t>&& working_pkt,
+                            const ip_stack::IpAddr& src_ip,
+                            const ip_stack::IpAddr& dst_ip) {
+    (void)orig_validated_pkt;
+    uint16_t egress_mtu = 1360;
+    std::function<bool(std::span<const uint8_t>)> send_one;
+    std::atomic<uint64_t>* ok_counter = nullptr;
+
+    if (route.disposition == FibDisposition::PeerLink) {
+        if (!route.peer_link ||
+            (route.link_retired && route.link_retired->load(std::memory_order_acquire))) {
+            link_unavailable_drops_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const LinkMetrics lm = route.peer_link->metrics();
+        if (!lm.data_ready) {
+            link_unavailable_drops_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        egress_mtu = route.peer_link->effective_mtu();
+        if (egress_mtu == 0) egress_mtu = 1360;
+        PeerLink* link_raw = route.peer_link.get();
+        send_one = [link_raw](std::span<const uint8_t> frame) {
+            const uint32_t fh = compute_flow_hash(frame);
+            return link_raw->send_ip_packet(frame, fh);
+        };
+        ok_counter = &forwarded_to_peer_;
+    } else if (route.disposition == FibDisposition::LocalTun) {
+        std::shared_ptr<TunDevice> tun;
+        {
+            SpinLockGuard guard(device_latch_);
+            tun = tun_device_;
+        }
+        if (!tun) {
+            fib_drops_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        egress_mtu = tun->mtu();
+        if (egress_mtu == 0) egress_mtu = 1360;
+        send_one = [tun](std::span<const uint8_t> frame) {
+            return tun->write_packet(frame);
+        };
+        ok_counter = &delivered_to_tun_;
+    } else if (route.disposition == FibDisposition::HostGateway) {
+        HostGatewaySinkFn gw_sink;
+        std::shared_ptr<TunDevice> tun;
+        {
+            SpinLockGuard guard(device_latch_);
+            gw_sink = host_gateway_sink_;
+            tun = tun_device_;
+        }
+        if (gw_sink) {
+            egress_mtu = tun ? tun->mtu() : 1500;
+            if (egress_mtu == 0) egress_mtu = 1500;
+            const auto gw = route.gateway;
+            send_one = [gw_sink, gw](std::span<const uint8_t> frame) {
+                return gw_sink(frame, gw);
+            };
+        } else if (tun) {
+            egress_mtu = tun->mtu();
+            if (egress_mtu == 0) egress_mtu = 1360;
+            send_one = [tun](std::span<const uint8_t> frame) {
+                return tun->write_packet(frame);
+            };
+        } else {
+            fib_drops_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        ok_counter = &delivered_to_gateway_;
+    } else {
+        fib_drops_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    if (working_pkt.size() <= egress_mtu) {
+        if (send_one(working_pkt)) {
+            ok_counter->fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
+    // Packet exceeds `egress_mtu`:
+    // - IPv6: never fragment at transit routers (RFC 8200); return ICMPv6 Packet Too Big.
+    // - IPv4 with DF set: return ICMPv4 Fragmentation Needed (Type 3, Code 4).
+    // - IPv4 with DF clear: fragment in user space per RFC 791.
+    if (src_ip.is_v6()) {
+        mtu_drops_.fetch_add(1, std::memory_order_relaxed);
+        maybe_send_icmp_mtu_exceeded(snap, working_pkt, src_ip, dst_ip, egress_mtu);
+        return false;
+    }
+
+    const bool df_set = (working_pkt[6] & 0x40u) != 0;
+    if (df_set) {
+        mtu_drops_.fetch_add(1, std::memory_order_relaxed);
+        maybe_send_icmp_mtu_exceeded(snap, working_pkt, src_ip, dst_ip, egress_mtu);
+        return false;
+    }
+
+    if (fragment_and_emit_ipv4(route, working_pkt, egress_mtu, send_one)) {
+        ok_counter->fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    mtu_drops_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool FibRouter::fragment_and_emit_ipv4(
+    const FibRouteEntry& route,
+    const std::vector<uint8_t>& pkt,
+    uint16_t egress_mtu,
+    const std::function<bool(std::span<const uint8_t>)>& send_fn) {
+    (void)route;
+    if (pkt.size() < 20) return false;
+    const size_t ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
+    if (ihl < 20 || ihl > pkt.size()) return false;
+
+    const size_t payload_len = pkt.size() - ihl;
+    const uint16_t orig_flags_frag = read_be16(pkt.data() + 6);
+    const bool orig_mf = (orig_flags_frag & 0x2000u) != 0;
+    const uint16_t orig_offset_units = static_cast<uint16_t>(orig_flags_frag & 0x1FFFu);
+
+    // Extract RFC 791 copied options (`(opt_type & 0x80) != 0`) for subsequent fragments.
+    std::vector<uint8_t> copied_opts;
+    if (ihl > 20) {
+        size_t pos = 20;
+        while (pos < ihl) {
+            const uint8_t opt_type = pkt[pos];
+            if (opt_type == 0) break;  // EOL
+            if (opt_type == 1) {       // NOP (copy flag == 0)
+                ++pos;
+                continue;
+            }
+            if (pos + 1 >= ihl) return false;
+            const uint8_t opt_len = pkt[pos + 1];
+            if (opt_len < 2 || pos + opt_len > ihl) return false;
+            if ((opt_type & 0x80u) != 0) {
+                copied_opts.insert(copied_opts.end(),
+                                   pkt.begin() + static_cast<std::ptrdiff_t>(pos),
+                                   pkt.begin() + static_cast<std::ptrdiff_t>(pos + opt_len));
+            }
+            pos += opt_len;
+        }
+        while ((copied_opts.size() % 4) != 0) {
+            copied_opts.push_back(0);  // EOL padding
+        }
+        if (20 + copied_opts.size() > 60) return false;
+    }
+
+    const size_t hdr0_len = ihl;
+    const size_t hdrN_len = 20 + copied_opts.size();
+    if (egress_mtu < hdr0_len + 8 || egress_mtu < hdrN_len + 8) {
+        return false;
+    }
+
+    size_t cur_off = 0;
+    size_t frag_idx = 0;
+    bool all_ok = true;
+
+    while (cur_off < payload_len) {
+        const size_t hdr_len = (frag_idx == 0) ? hdr0_len : hdrN_len;
+        const size_t max_chunk = static_cast<size_t>(egress_mtu) - hdr_len;
+        const size_t rem = payload_len - cur_off;
+
+        size_t chunk_len = 0;
+        bool is_last_subfrag = false;
+        if (rem <= max_chunk) {
+            chunk_len = rem;
+            is_last_subfrag = true;
+        } else {
+            chunk_len = max_chunk & ~size_t(7);
+            if (chunk_len == 0) return false;
+            is_last_subfrag = false;
+        }
+
+        const uint32_t new_offset_units =
+            static_cast<uint32_t>(orig_offset_units) + static_cast<uint32_t>(cur_off / 8);
+        if (new_offset_units > 0x1FFFu) return false;
+
+        const bool new_mf = !is_last_subfrag || orig_mf;
+        const uint16_t new_flags_frag =
+            static_cast<uint16_t>((new_mf ? 0x2000u : 0u) | (new_offset_units & 0x1FFFu));
+        const uint16_t frag_total_len = static_cast<uint16_t>(hdr_len + chunk_len);
+
+        std::vector<uint8_t> frag;
+        frag.reserve(frag_total_len);
+        if (frag_idx == 0) {
+            frag.insert(frag.end(), pkt.begin(),
+                        pkt.begin() + static_cast<std::ptrdiff_t>(hdr0_len));
+        } else {
+            frag.insert(frag.end(), pkt.begin(), pkt.begin() + 20);
+            if (!copied_opts.empty()) {
+                frag.insert(frag.end(), copied_opts.begin(), copied_opts.end());
+            }
+        }
+        frag[0] = static_cast<uint8_t>(0x40u | ((hdr_len / 4) & 0x0Fu));
+        write_be16(frag.data() + 2, frag_total_len);
+        write_be16(frag.data() + 6, new_flags_frag);
+        frag[10] = 0;
+        frag[11] = 0;
+        const uint16_t csum = ipv4_header_checksum(frag.data(), hdr_len);
+        write_be16(frag.data() + 10, csum);
+
+        const auto pay_begin = pkt.begin() + static_cast<std::ptrdiff_t>(ihl + cur_off);
+        frag.insert(frag.end(), pay_begin, pay_begin + static_cast<std::ptrdiff_t>(chunk_len));
+
+        if (send_fn(frag)) {
+            ipv4_fragments_sent_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            all_ok = false;
+        }
+        cur_off += chunk_len;
+        ++frag_idx;
+    }
+    return all_ok;
+}
+
+bool FibRouter::consume_icmp_token() noexcept {
+    if (ns_per_token_ == UINT64_MAX || max_burst_ns_ == 0) return false;
+    const uint64_t now = monotonic_now_ns();
+    uint64_t cur = bucket_zero_ns_.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint64_t floor_ns = (now > max_burst_ns_) ? (now - max_burst_ns_) : 0;
+        const uint64_t base = std::max(cur, floor_ns);
+        const uint64_t next = base + ns_per_token_;
+        if (next > now + ns_per_token_) {
+            return false;
+        }
+        if (bucket_zero_ns_.compare_exchange_weak(cur, next,
+                                                  std::memory_order_relaxed,
+                                                  std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+void FibRouter::dispatch_generated_icmp(
+    const FibSnapshot& snap,
+    const ip_stack::IpAddr& target_ip,
+    const std::function<std::vector<uint8_t>(uint16_t)>& build_fn) {
+    const FibRouteEntry* back_route = snap.lookup(target_ip);
+    if (back_route == nullptr || back_route->disposition == FibDisposition::Drop) {
+        return;
+    }
+    if (!consume_icmp_token()) {
+        icmp_rate_limited_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    if (back_route->disposition == FibDisposition::PeerLink) {
+        if (!back_route->peer_link ||
+            (back_route->link_retired &&
+             back_route->link_retired->load(std::memory_order_acquire)) ||
+            !back_route->peer_link->metrics().data_ready) {
+            return;
+        }
+        uint16_t out_mtu = back_route->peer_link->effective_mtu();
+        if (out_mtu == 0) out_mtu = 1280;
+        auto icmp_pkt = build_fn(out_mtu);
+        if (icmp_pkt.empty()) return;
+        const uint32_t fh = compute_flow_hash(icmp_pkt);
+        if (back_route->peer_link->send_ip_packet(icmp_pkt, fh)) {
+            icmp_errors_sent_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+
+    std::shared_ptr<TunDevice> tun;
+    HostGatewaySinkFn gw_sink;
+    {
+        SpinLockGuard guard(device_latch_);
+        tun = tun_device_;
+        gw_sink = host_gateway_sink_;
+    }
+    if (back_route->disposition == FibDisposition::HostGateway && gw_sink) {
+        const uint16_t out_mtu = tun ? tun->mtu() : 1500;
+        auto icmp_pkt = build_fn(out_mtu == 0 ? 1500 : out_mtu);
+        if (!icmp_pkt.empty() && gw_sink(icmp_pkt, back_route->gateway)) {
+            icmp_errors_sent_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    if (tun) {
+        const uint16_t out_mtu = tun->mtu() == 0 ? 1360 : tun->mtu();
+        auto icmp_pkt = build_fn(out_mtu);
+        if (!icmp_pkt.empty() && tun->write_packet(icmp_pkt)) {
+            icmp_errors_sent_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void FibRouter::maybe_send_icmp_time_exceeded(const FibSnapshot& snap,
+                                              std::span<const uint8_t> offending_pkt,
+                                              const ip_stack::IpAddr& offending_src,
+                                              const ip_stack::IpAddr& offending_dst) {
+    if (should_suppress_icmp_error(offending_pkt, offending_src, offending_dst)) {
+        return;
+    }
+    if (offending_src.is_v4()) {
+        if (!snap.icmp_source_v4().has_value()) return;
+        const ip_stack::IpAddr icmp_src = *snap.icmp_source_v4();
+        dispatch_generated_icmp(snap, offending_src, [&](uint16_t out_mtu) {
+            const size_t cap = std::min<size_t>(576, out_mtu);
+            if (cap <= 28) return std::vector<uint8_t>{};
+            const size_t quote_len = std::min(offending_pkt.size(), cap - 28);
+            const uint16_t total_len = static_cast<uint16_t>(28 + quote_len);
+            const uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+
+            std::vector<uint8_t> out(total_len, 0);
+            out[0] = 0x45;
+            write_be16(out.data() + 2, total_len);
+            write_be16(out.data() + 4, ip_id);
+            out[8] = 64;
+            out[9] = kProtoIcmpV4;
+            std::memcpy(out.data() + 12, icmp_src.bytes.data(), 4);
+            std::memcpy(out.data() + 16, offending_src.bytes.data(), 4);
+            write_be16(out.data() + 10, ipv4_header_checksum(out.data(), 20));
+
+            out[20] = 11;  // Time Exceeded
+            out[21] = 0;   // TTL expired in transit
+            std::memcpy(out.data() + 28, offending_pkt.data(), quote_len);
+            const uint16_t icmp_csum =
+                finalize_checksum(ones_complement_sum_be(out.data() + 20, 8 + quote_len));
+            write_be16(out.data() + 22, icmp_csum);
+            return out;
+        });
+        return;
+    }
+
+    if (!snap.icmp_source_v6().has_value()) return;
+    const ip_stack::IpAddr icmp_src = *snap.icmp_source_v6();
+    dispatch_generated_icmp(snap, offending_src, [&](uint16_t out_mtu) {
+        const size_t cap = std::min<size_t>(1280, out_mtu);
+        if (cap <= 48) return std::vector<uint8_t>{};
+        const size_t quote_len = std::min(offending_pkt.size(), cap - 48);
+        const uint16_t pay_len = static_cast<uint16_t>(8 + quote_len);
+
+        std::vector<uint8_t> out(40 + pay_len, 0);
+        out[0] = 0x60;
+        write_be16(out.data() + 4, pay_len);
+        out[6] = kProtoIcmpV6;
+        out[7] = 64;
+        std::memcpy(out.data() + 8, icmp_src.bytes.data(), 16);
+        std::memcpy(out.data() + 24, offending_src.bytes.data(), 16);
+
+        out[40] = 3;  // ICMPv6 Time Exceeded
+        out[41] = 0;  // Hop limit exceeded in transit
+        std::memcpy(out.data() + 48, offending_pkt.data(), quote_len);
+        const uint16_t csum =
+            compute_icmpv6_checksum(icmp_src, offending_src, out.data() + 40, pay_len);
+        write_be16(out.data() + 42, csum);
+        return out;
+    });
+}
+
+void FibRouter::maybe_send_icmp_mtu_exceeded(const FibSnapshot& snap,
+                                             std::span<const uint8_t> offending_pkt,
+                                             const ip_stack::IpAddr& offending_src,
+                                             const ip_stack::IpAddr& offending_dst,
+                                             uint16_t next_hop_mtu) {
+    if (should_suppress_icmp_error(offending_pkt, offending_src, offending_dst)) {
+        return;
+    }
+    if (offending_src.is_v4()) {
+        if (!snap.icmp_source_v4().has_value()) return;
+        const ip_stack::IpAddr icmp_src = *snap.icmp_source_v4();
+        dispatch_generated_icmp(snap, offending_src, [&](uint16_t out_mtu) {
+            const size_t cap = std::min<size_t>(576, out_mtu);
+            if (cap <= 28) return std::vector<uint8_t>{};
+            const size_t quote_len = std::min(offending_pkt.size(), cap - 28);
+            const uint16_t total_len = static_cast<uint16_t>(28 + quote_len);
+            const uint16_t ip_id = next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+
+            std::vector<uint8_t> out(total_len, 0);
+            out[0] = 0x45;
+            write_be16(out.data() + 2, total_len);
+            write_be16(out.data() + 4, ip_id);
+            out[8] = 64;
+            out[9] = kProtoIcmpV4;
+            std::memcpy(out.data() + 12, icmp_src.bytes.data(), 4);
+            std::memcpy(out.data() + 16, offending_src.bytes.data(), 4);
+            write_be16(out.data() + 10, ipv4_header_checksum(out.data(), 20));
+
+            out[20] = 3;  // Destination Unreachable
+            out[21] = 4;  // Fragmentation Needed and DF Set
+            write_be16(out.data() + 26, next_hop_mtu);
+            std::memcpy(out.data() + 28, offending_pkt.data(), quote_len);
+            const uint16_t icmp_csum =
+                finalize_checksum(ones_complement_sum_be(out.data() + 20, 8 + quote_len));
+            write_be16(out.data() + 22, icmp_csum);
+            return out;
+        });
+        return;
+    }
+
+    if (!snap.icmp_source_v6().has_value()) return;
+    const ip_stack::IpAddr icmp_src = *snap.icmp_source_v6();
+    dispatch_generated_icmp(snap, offending_src, [&](uint16_t out_mtu) {
+        const size_t cap = std::min<size_t>(1280, out_mtu);
+        if (cap <= 48) return std::vector<uint8_t>{};
+        const size_t quote_len = std::min(offending_pkt.size(), cap - 48);
+        const uint16_t pay_len = static_cast<uint16_t>(8 + quote_len);
+
+        std::vector<uint8_t> out(40 + pay_len, 0);
+        out[0] = 0x60;
+        write_be16(out.data() + 4, pay_len);
+        out[6] = kProtoIcmpV6;
+        out[7] = 64;
+        std::memcpy(out.data() + 8, icmp_src.bytes.data(), 16);
+        std::memcpy(out.data() + 24, offending_src.bytes.data(), 16);
+
+        out[40] = 2;  // ICMPv6 Packet Too Big
+        out[41] = 0;
+        write_be32(out.data() + 44, static_cast<uint32_t>(next_hop_mtu));
+        std::memcpy(out.data() + 48, offending_pkt.data(), quote_len);
+        const uint16_t csum =
+            compute_icmpv6_checksum(icmp_src, offending_src, out.data() + 40, pay_len);
+        write_be16(out.data() + 42, csum);
+        return out;
+    });
+}
+
+FibStatsSnapshot FibRouter::stats() const noexcept {
+    FibStatsSnapshot s;
+    s.forwarded_to_peer = forwarded_to_peer_.load(std::memory_order_relaxed);
+    s.delivered_to_tun = delivered_to_tun_.load(std::memory_order_relaxed);
+    s.delivered_to_gateway = delivered_to_gateway_.load(std::memory_order_relaxed);
+    s.ipv4_fragments_sent = ipv4_fragments_sent_.load(std::memory_order_relaxed);
+    s.malformed_drops = malformed_drops_.load(std::memory_order_relaxed);
+    s.rpf_drops = rpf_drops_.load(std::memory_order_relaxed);
+    s.fib_drops = fib_drops_.load(std::memory_order_relaxed);
+    s.ttl_expired_drops = ttl_expired_drops_.load(std::memory_order_relaxed);
+    s.mtu_drops = mtu_drops_.load(std::memory_order_relaxed);
+    s.link_unavailable_drops = link_unavailable_drops_.load(std::memory_order_relaxed);
+    s.icmp_errors_sent = icmp_errors_sent_.load(std::memory_order_relaxed);
+    s.icmp_rate_limited = icmp_rate_limited_.load(std::memory_order_relaxed);
+    return s;
+}
+
+}  // namespace kerlico::bgp

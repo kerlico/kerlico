@@ -1,11 +1,13 @@
 #pragma once
 
 /// The server process: loads a ServerConfig, owns the shared standalone
-/// DnsResolver (+ optional DnsListener), Outbound, Stats, and optional gRPC
-/// management API, and runs one inbound node per config entry.
+/// DnsResolver (+ optional DnsListener), Outbound, Stats, authenticated peer
+/// links, optional MP-BGP OverlayRouter, and optional gRPC management API, and
+/// runs one inbound node per config entry.
 
 #include "api.hpp"
 #include "config.hpp"
+#include "kerlico/bgp/bgp.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/module/module.hpp"
 #include "kerlico/outbound/outbound.hpp"
@@ -27,6 +29,10 @@ public:
     explicit Server(const ModuleRegistry& modules);
     ~Server();
 
+    /// Optional overrides (such as `MemoryTunDevice` and `MockRouteBackend`) for
+    /// unprivileged multi-router integration testing. Must be set before `start()`.
+    void set_overlay_options(bgp::OverlayRouter::Options options);
+
     // Registers dynamic user management hooks for a started node.
     void register_user_ops(
         const std::string& node_tag,
@@ -39,27 +45,37 @@ public:
     // Installs the landing registry from config.
     void install_landings(const ServerConfig& config, std::string& error);
 
-    // Installs standalone DNS resolver (+ optional listener), gRPC API, and
-    // per-node routes, then runs every node.
+    // Installs standalone DNS resolver (+ optional listener), per-node routes,
+    // inbound nodes, peer links, MP-BGP overlay router, and gRPC API.
     bool start(const ServerConfig& config, std::string& error);
 
-    // Checks shared configuration and compiled roles without invoking factories.
+    // Deterministically tears down API, BGP router, peer links, inbound nodes, and DNS listener.
+    void stop();
+
+    // Checks shared configuration, link validators, BGP rules, and compiled roles
+    // without invoking runtime factories.
     static std::optional<ServerConfig> check_config(const std::string& text,
                                                      const ModuleRegistry& modules,
                                                      std::string& error);
 
-    // Parses config text, installs DNS & landings, and starts all nodes.
+    // Parses config text, installs DNS & landings, and starts all nodes, links, and BGP.
     bool run(const std::string& config_text, std::string& error);
 
-    // Periodic housekeeping: prunes expired DNS cache and UDP sticky session entries.
+    // Periodic housekeeping: prunes expired DNS cache / UDP sticky sessions and refreshes
+    // protected underlay endpoint IPs for KernelRouteSync after DNS TTL changes.
     void maintenance_tick();
 
     Stats& stats() { return stats_; }
     Outbound& outbound() { return outbound_; }
     std::shared_ptr<DnsResolver> dns() const { return outbound_.dns(); }
+    bgp::OverlayRouter* overlay_router() noexcept { return overlay_router_.get(); }
+    const bgp::OverlayRouter* overlay_router() const noexcept { return overlay_router_.get(); }
+    std::shared_ptr<PeerLink> peer_link(const std::string& name) const;
     uint16_t api_bound_port() const { return api_server_ ? api_server_->bound_port() : 0; }
 
 private:
+    std::vector<ip_stack::IpAddr> collect_protected_underlay_endpoints() const;
+
     struct NodeUserOps {
         std::function<bool(const std::string& email, const Settings& settings)> add;
         std::function<bool(const std::string& email)> remove;
@@ -70,9 +86,13 @@ private:
     std::unique_ptr<DnsListener> dns_listener_;
     std::unique_ptr<GrpcApiServer> api_server_;
     const ModuleRegistry& modules_;
+    bgp::OverlayRouter::Options overlay_options_{};
+    std::vector<std::string> underlay_endpoint_hosts_;
     std::mutex user_ops_mutex_;
     std::map<std::string, NodeUserOps> user_ops_;
     std::vector<std::unique_ptr<InboundNode>> nodes_;
+    std::map<std::string, std::shared_ptr<PeerLink>> links_;
+    std::unique_ptr<bgp::OverlayRouter> overlay_router_;
 };
 
 }  // namespace kerlico

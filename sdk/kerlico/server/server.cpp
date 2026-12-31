@@ -2,6 +2,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <set>
+
 namespace kerlico {
 
 namespace {
@@ -58,12 +61,232 @@ const ProtocolModule* find_landing(const ModuleRegistry& modules, const std::str
     return nullptr;
 }
 
+const ProtocolModule* find_link(const ModuleRegistry& modules, const std::string& alias,
+                                std::string& error) {
+    const auto* module = modules.find(alias);
+    if (module && module->make_link) return module;
+    error = "link protocol not compiled: " + alias;
+    return nullptr;
+}
+
+LinkSpec make_link_spec_from_config(const LinkConfig& link) {
+    LinkSpec spec;
+    spec.name = link.name;
+    spec.protocol = link.protocol;
+    spec.mode = link.mode;
+    spec.address = link.address;
+    spec.listen = link.listen;
+    spec.port = link.port;
+    spec.via = link.via;
+    spec.streams = link.streams;
+    spec.streams_explicit = link.streams_explicit;
+    spec.mtu = link.mtu;
+    spec.probe_interval_ms = link.probe_interval_ms;
+    spec.probe_timeout_ms = link.probe_timeout_ms;
+    spec.fast_failover_ms = link.fast_failover_ms;
+    spec.fast_failover_explicit = link.fast_failover_explicit;
+    spec.settings = parse_object(link.settings_json);
+    return spec;
+}
+
+bool convert_prefix_rules(const std::vector<BgpPrefixRuleConfig>& in,
+                          std::vector<bgp::PrefixRule>& out,
+                          std::string& error) {
+    out.clear();
+    out.reserve(in.size());
+    for (const auto& r : in) {
+        std::string why;
+        auto cidr = bgp::parse_strict_cidr(r.cidr, &why);
+        if (!cidr.has_value()) {
+            error = why;
+            return false;
+        }
+        out.emplace_back(*cidr, r.max_length);
+    }
+    return true;
+}
+
+std::optional<bgp::RouterConfig> build_bgp_router_config(
+    const BgpServerConfig& src,
+    const std::map<std::string, LinkDefaults>& link_defaults,
+    std::string& error) {
+    bgp::RouterConfig cfg;
+    cfg.asn = src.asn;
+    auto rid = ip_stack::IpAddr::parse(src.router_id);
+    if (!rid.has_value()) {
+        error = "bad bgp routerId";
+        return std::nullopt;
+    }
+    cfg.router_id = *rid;
+
+    cfg.tun.enabled = src.tun.enabled;
+    cfg.tun.name = src.tun.name;
+    cfg.tun.mtu = src.tun.mtu;
+    for (const auto& addr_text : src.tun.addresses) {
+        std::string why;
+        auto parsed = bgp::parse_interface_cidr(addr_text, &why);
+        if (!parsed.has_value()) {
+            error = why;
+            return std::nullopt;
+        }
+        cfg.tun.addresses.push_back(*parsed);
+    }
+
+    for (const auto& net_text : src.networks) {
+        std::string why;
+        auto parsed = bgp::parse_strict_cidr(net_text, &why);
+        if (!parsed.has_value()) {
+            error = why;
+            return std::nullopt;
+        }
+        cfg.networks.push_back(*parsed);
+    }
+
+    cfg.listen = src.listen;
+    cfg.listen_port = src.listen_port;
+
+    for (const auto& nb : src.neighbors) {
+        bgp::LinkNeighborConfig dst;
+        dst.link = nb.link;
+        dst.remote_asn = nb.remote_asn;
+
+        LinkDefaults defs{};
+        auto dit = link_defaults.find(nb.link);
+        if (dit != link_defaults.end()) defs = dit->second;
+
+        const bool explicit_ka = (nb.keepalive_sec > 0);
+        const bool explicit_ht = (nb.hold_time_sec > 0);
+        dst.timers_explicit = explicit_ka || explicit_ht;
+        if (explicit_ka && explicit_ht) {
+            dst.keepalive_sec = nb.keepalive_sec;
+            dst.hold_time_sec = nb.hold_time_sec;
+        } else if (explicit_ka) {
+            dst.keepalive_sec = nb.keepalive_sec;
+            const uint32_t ht = std::min<uint32_t>(65535u, uint32_t(nb.keepalive_sec) * 3u);
+            dst.hold_time_sec = static_cast<uint16_t>(std::max<uint32_t>(ht, nb.keepalive_sec + 1u));
+        } else if (explicit_ht) {
+            dst.hold_time_sec = nb.hold_time_sec;
+            dst.keepalive_sec = std::max<uint16_t>(1, static_cast<uint16_t>(nb.hold_time_sec / 3));
+        } else {
+            dst.keepalive_sec = defs.bgp_keepalive_sec;
+            dst.hold_time_sec = defs.bgp_hold_time_sec;
+        }
+
+        if (!convert_prefix_rules(nb.allow_in_prefixes, dst.allow_in_prefixes, error) ||
+            !convert_prefix_rules(nb.allow_out_prefixes, dst.allow_out_prefixes, error)) {
+            return std::nullopt;
+        }
+        dst.max_prefixes = nb.max_prefixes;
+        dst.local_pref = nb.local_pref;
+        dst.route_reflector_client = nb.route_reflector_client;
+        dst.aigp = nb.aigp;
+        dst.telemetry_routing = nb.telemetry_routing;
+        dst.strict_rpf = nb.strict_rpf;
+        dst.link_cost_us = nb.link_cost_us;
+        if (nb.next_hop_v4.has_value()) dst.next_hop_v4 = ip_stack::IpAddr::parse(*nb.next_hop_v4);
+        if (nb.next_hop_v6.has_value()) dst.next_hop_v6 = ip_stack::IpAddr::parse(*nb.next_hop_v6);
+        cfg.neighbors.push_back(std::move(dst));
+    }
+
+    for (const auto& ext : src.external_neighbors) {
+        bgp::ExternalNeighborConfig dst;
+        dst.address = ext.address;
+        dst.port = ext.port;
+        dst.passive = ext.passive;
+        dst.remote_asn = ext.remote_asn;
+        dst.keepalive_sec = ext.keepalive_sec;
+        dst.hold_time_sec = ext.hold_time_sec;
+        dst.timers_explicit = true;
+        if (!convert_prefix_rules(ext.allow_in_prefixes, dst.allow_in_prefixes, error) ||
+            !convert_prefix_rules(ext.allow_out_prefixes, dst.allow_out_prefixes, error)) {
+            return std::nullopt;
+        }
+        dst.max_prefixes = ext.max_prefixes;
+        dst.local_pref = ext.local_pref;
+        dst.route_reflector_client = ext.route_reflector_client;
+        dst.aigp = ext.aigp;
+        dst.telemetry_routing = ext.telemetry_routing;
+        dst.strict_rpf = ext.strict_rpf;
+        dst.link_cost_us = ext.link_cost_us;
+        if (ext.next_hop_v4.has_value()) dst.next_hop_v4 = ip_stack::IpAddr::parse(*ext.next_hop_v4);
+        if (ext.next_hop_v6.has_value()) dst.next_hop_v6 = ip_stack::IpAddr::parse(*ext.next_hop_v6);
+        cfg.external_neighbors.push_back(std::move(dst));
+    }
+
+    if (!bgp::validate_router_config(cfg, error)) {
+        return std::nullopt;
+    }
+    return cfg;
+}
+
+bool validate_links_and_bgp(const ServerConfig& config,
+                            const ModuleRegistry& modules,
+                            std::map<std::string, LinkDefaults>& defaults_out,
+                            std::optional<bgp::RouterConfig>& bgp_out,
+                            std::string& error) {
+    defaults_out.clear();
+    bgp_out.reset();
+    for (const auto& link : config.links) {
+        const auto* module = find_link(modules, link.protocol, error);
+        if (!module) return false;
+        LinkSpec spec = make_link_spec_from_config(link);
+        LinkDefaults defs{};
+        if (module->validate_link) {
+            std::string why;
+            if (!module->validate_link(spec, &defs, why)) {
+                error = "link " + link.name + " invalid";
+                if (!why.empty()) error += ": " + why;
+                return false;
+            }
+        }
+        if (link.streams_explicit && link.streams == 0) {
+            defs.bgp_keepalive_sec = 60;
+            defs.bgp_hold_time_sec = 180;
+        }
+        defaults_out[link.name] = defs;
+    }
+    if (config.bgp.has_value()) {
+        bgp_out = build_bgp_router_config(*config.bgp, defaults_out, error);
+        if (!bgp_out.has_value()) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 Server::Server(const ModuleRegistry& modules) : modules_(modules) {}
-Server::~Server() {
-    // Drain API callbacks while the node handlers and their mutex still exist.
+Server::~Server() { stop(); }
+
+void Server::set_overlay_options(bgp::OverlayRouter::Options options) {
+    overlay_options_ = std::move(options);
+}
+
+void Server::stop() {
+    // 1. Drain API callbacks while handlers still exist.
     api_server_.reset();
+    // 2. Withdraw BGP exports, fence routing callbacks, remove owned routes, and release TUN
+    //    before stopping link workers.
+    if (overlay_router_) {
+        overlay_router_->stop();
+        overlay_router_.reset();
+    }
+    // 3. Stop and join peer link streams and workers.
+    for (auto& [name, link] : links_) {
+        if (link) link->stop();
+    }
+    links_.clear();
+    // 4. Stop inbound proxy nodes and DNS listener.
+    nodes_.clear();
+    {
+        std::lock_guard<std::mutex> lock(user_ops_mutex_);
+        user_ops_.clear();
+    }
+    dns_listener_.reset();
+}
+
+std::shared_ptr<PeerLink> Server::peer_link(const std::string& name) const {
+    auto it = links_.find(name);
+    return it != links_.end() ? it->second : nullptr;
 }
 
 void Server::register_user_ops(
@@ -132,7 +355,46 @@ void Server::install_landings(const ServerConfig& config, std::string& error) {
     }
 }
 
+std::vector<ip_stack::IpAddr> Server::collect_protected_underlay_endpoints() const {
+    std::vector<ip_stack::IpAddr> out = overlay_options_.protected_endpoints;
+    auto push_unique = [&](const ip_stack::IpAddr& ip) {
+        if (!ip.valid() || bgp::is_loopback_addr(ip) || bgp::is_unspecified_addr(ip)) return;
+        if (std::find(out.begin(), out.end(), ip) == out.end()) {
+            out.push_back(ip);
+        }
+    };
+
+    auto resolver = outbound_.dns();
+    for (const auto& host : underlay_endpoint_hosts_) {
+        if (auto literal = ip_stack::IpAddr::parse(host)) {
+            push_unique(*literal);
+            continue;
+        }
+        if (resolver) {
+            ResolvedAddresses resolved = resolver->resolve(host);
+            for (const auto& v4 : resolved.v4) {
+                if (auto ip = ip_stack::IpAddr::parse(v4)) push_unique(*ip);
+            }
+            for (const auto& v6 : resolved.v6) {
+                if (auto ip = ip_stack::IpAddr::parse(v6)) push_unique(*ip);
+            }
+        }
+    }
+    return out;
+}
+
 bool Server::start(const ServerConfig& config, std::string& error) {
+    std::map<std::string, LinkDefaults> link_defaults;
+    std::optional<bgp::RouterConfig> bgp_cfg;
+    if (!validate_links_and_bgp(config, modules_, link_defaults, bgp_cfg, error)) {
+        return false;
+    }
+
+    auto fail = [&]() -> bool {
+        stop();
+        return false;
+    };
+
     // 1. Ensure standalone DNS module is installed (reusing the instance created
     //    during install_landings if already configured).
     auto resolver = outbound_.dns();
@@ -146,7 +408,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         if (!listener->start(*config.dns.listen, lport)) {
             error = "dns listener failed to bind " + *config.dns.listen + ":" +
                     std::to_string(lport);
-            return false;
+            return fail();
         }
         dns_listener_ = std::move(listener);
     }
@@ -173,7 +435,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
     // 3. Start inbound nodes.
     for (const auto& node : config.nodes) {
         const auto* module = find_inbound(modules_, node.protocol, error);
-        if (!module) return false;
+        if (!module) return fail();
         InboundSpec spec;
         spec.tag = node.tag;
         spec.protocol = node.protocol;
@@ -186,14 +448,97 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         if (!started) {
             error = "node " + node.tag + " failed to start";
             if (!why.empty()) error += ": " + why;
-            return false;
+            return fail();
         }
         UserOps ops = started->user_ops();
-        if (ops.add || ops.remove) register_user_ops(node.tag, std::move(ops.add), std::move(ops.remove));
+        if (ops.add || ops.remove) {
+            register_user_ops(node.tag, std::move(ops.add), std::move(ops.remove));
+        }
         nodes_.push_back(std::move(started));
     }
 
-    // 4. Start optional gRPC management API over HTTP/2.
+    // 4. Start authenticated peer links (after landings and DNS are installed).
+    for (const auto& link : config.links) {
+        const auto* module = find_link(modules_, link.protocol, error);
+        if (!module) return fail();
+        LinkSpec spec = make_link_spec_from_config(link);
+        const LinkDefaults defs = link_defaults[link.name];
+        const uint8_t effective_streams = link.streams_explicit ? link.streams : defs.streams;
+        if (spec.mode == LinkMode::Dial) {
+            if (link.via.has_value()) {
+                const std::string via_ref = *link.via;
+                const Destination dst{link.address, link.port, Transport::Tcp};
+                spec.dial = [this, via_ref, dst](const std::string& pinned, std::string& derr) {
+                    return outbound_.dial_landing_stream(via_ref, dst, pinned, derr);
+                };
+            } else {
+                const std::string host = link.address;
+                const uint16_t port = link.port;
+                const bool low_lowat = (effective_streams == 0);
+                spec.dial = [this, host, port, low_lowat](const std::string&, std::string& derr) {
+                    return outbound_.dial_direct_tcp_stream(host, port, low_lowat, derr);
+                };
+            }
+        }
+        std::string why;
+        auto started = module->make_link(spec, stats_, why);
+        if (!started) {
+            error = "link " + link.name + " failed to start";
+            if (!why.empty()) error += ": " + why;
+            return fail();
+        }
+        links_[link.name] = std::shared_ptr<PeerLink>(std::move(started));
+    }
+
+    // 5. Start optional MP-BGP OverlayRouter and attach configured neighbor links.
+    if (bgp_cfg.has_value()) {
+        underlay_endpoint_hosts_.clear();
+        for (const auto& link : config.links) {
+            if (link.mode == LinkMode::Dial && !link.via.has_value() && !link.address.empty()) {
+                underlay_endpoint_hosts_.push_back(link.address);
+            }
+        }
+        for (const auto& ep : config.landing_endpoints) {
+            if (!ep.address.empty()) underlay_endpoint_hosts_.push_back(ep.address);
+        }
+        for (const auto& ds : config.dns.servers) {
+            if (ds.outbound != "landing" && ds.outbound.rfind("landing:", 0) != 0 &&
+                !ds.address.empty()) {
+                underlay_endpoint_hosts_.push_back(ds.address);
+            }
+        }
+        for (const auto& ext : bgp_cfg->external_neighbors) {
+            if (!ext.address.empty()) underlay_endpoint_hosts_.push_back(ext.address);
+        }
+
+        bgp::OverlayRouter::Options opts = overlay_options_;
+        opts.protected_endpoints = collect_protected_underlay_endpoints();
+
+        auto router = std::make_unique<bgp::OverlayRouter>(*bgp_cfg, std::move(opts));
+        for (const auto& nb : bgp_cfg->neighbors) {
+            auto lit = links_.find(nb.link);
+            if (lit == links_.end() || !lit->second) {
+                error = "bgp neighbor references missing link " + nb.link;
+                return fail();
+            }
+            lit->second->set_telemetry_enabled(nb.aigp && nb.telemetry_routing);
+            std::string why;
+            if (!router->add_peer_link(nb.link, lit->second, why)) {
+                error = "bgp failed to attach link " + nb.link;
+                if (!why.empty()) error += ": " + why;
+                return fail();
+            }
+        }
+        std::string why;
+        if (!router->start(why)) {
+            error = "bgp router failed to start";
+            if (!why.empty()) error += ": " + why;
+            return fail();
+        }
+        overlay_router_ = std::move(router);
+    }
+
+    // 6. Start optional gRPC management API over HTTP/2.
     if (config.api.has_value()) {
         auto api = std::make_unique<GrpcApiServer>(
             stats_,
@@ -206,7 +551,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         if (!api->start(config.api->listen, config.api->port)) {
             error = "api failed to bind " + config.api->listen + ":" +
                     std::to_string(config.api->port);
-            return false;
+            return fail();
         }
         api_server_ = std::move(api);
     }
@@ -233,6 +578,11 @@ std::optional<ServerConfig> Server::check_config(const std::string& text,
     for (const auto& node : config->nodes) {
         if (!find_inbound(modules, node.protocol, error)) return std::nullopt;
     }
+    std::map<std::string, LinkDefaults> link_defaults;
+    std::optional<bgp::RouterConfig> bgp_cfg;
+    if (!validate_links_and_bgp(*config, modules, link_defaults, bgp_cfg, error)) {
+        return std::nullopt;
+    }
     return config;
 }
 
@@ -248,6 +598,9 @@ bool Server::run(const std::string& config_text, std::string& error) {
 
 void Server::maintenance_tick() {
     (void)outbound_.prune_expired();
+    if (overlay_router_ && !underlay_endpoint_hosts_.empty()) {
+        (void)overlay_router_->set_protected_endpoints(collect_protected_underlay_endpoints());
+    }
 }
 
 }  // namespace kerlico

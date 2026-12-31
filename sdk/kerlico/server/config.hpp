@@ -1,13 +1,16 @@
 #pragma once
 
-/// Server JSON configuration: DNS, nodes, landings, policies. See
-/// docs/architecture.md §3 for the multi-landing model and §4.0 for node granularity.
+/// Server JSON configuration: DNS, nodes, landings, policies, peer links, and
+/// MP-BGP routing. See docs/architecture.md §3 for the multi-landing model and
+/// §4.0 for node granularity.
 
+#include "api.hpp"
 #include "kerlico/core/domain.hpp"
 #include "kerlico/dns/dns.hpp"
+#include "kerlico/module/module.hpp"
 #include "kerlico/outbound/outbound.hpp"
-#include "api.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -44,6 +47,85 @@ struct LandingPolicyConfig {
     std::vector<std::string> targets;
 };
 
+struct LinkConfig {
+    std::string name;
+    std::string protocol;
+    LinkMode mode{LinkMode::Dial};
+    uint16_t port{};
+    std::string address;
+    std::string listen;
+    std::optional<std::string> via;
+    uint8_t streams{0};
+    bool streams_explicit{false};
+    uint16_t mtu{1360};
+    uint32_t probe_interval_ms{0};
+    uint32_t probe_timeout_ms{0};
+    uint32_t fast_failover_ms{0};
+    bool fast_failover_explicit{false};
+    std::string settings_json{"{}"};
+};
+
+struct BgpPrefixRuleConfig {
+    std::string cidr;
+    uint8_t max_length{0};
+};
+
+struct BgpTunServerConfig {
+    bool enabled{false};
+    std::string name;
+    std::vector<std::string> addresses;
+    uint16_t mtu{1360};
+};
+
+struct BgpNeighborServerConfig {
+    std::string link;
+    uint32_t remote_asn{};
+    std::vector<BgpPrefixRuleConfig> allow_in_prefixes;
+    std::vector<BgpPrefixRuleConfig> allow_out_prefixes;
+    uint16_t keepalive_sec{0};  // 0 when omitted (filled from LinkDefaults)
+    uint16_t hold_time_sec{0};  // 0 when omitted (filled from LinkDefaults)
+    uint32_t max_prefixes{2000};
+    uint32_t local_pref{100};
+    bool route_reflector_client{false};
+    bool aigp{false};
+    bool telemetry_routing{false};
+    bool strict_rpf{false};
+    uint32_t link_cost_us{1000};
+    std::optional<std::string> next_hop_v4;
+    std::optional<std::string> next_hop_v6;
+};
+
+struct BgpExternalNeighborServerConfig {
+    std::string address;
+    uint16_t port{179};
+    bool passive{false};
+    uint32_t remote_asn{};
+    std::vector<BgpPrefixRuleConfig> allow_in_prefixes;
+    std::vector<BgpPrefixRuleConfig> allow_out_prefixes;
+    uint16_t keepalive_sec{60};
+    uint16_t hold_time_sec{180};
+    uint32_t max_prefixes{2000};
+    uint32_t local_pref{100};
+    bool route_reflector_client{false};
+    bool aigp{false};
+    bool telemetry_routing{false};
+    bool strict_rpf{false};
+    uint32_t link_cost_us{1000};
+    std::optional<std::string> next_hop_v4;
+    std::optional<std::string> next_hop_v6;
+};
+
+struct BgpServerConfig {
+    uint32_t asn{};
+    std::string router_id;
+    BgpTunServerConfig tun;
+    std::vector<std::string> networks;
+    std::vector<BgpNeighborServerConfig> neighbors;
+    std::optional<std::string> listen;
+    uint16_t listen_port{179};
+    std::vector<BgpExternalNeighborServerConfig> external_neighbors;
+};
+
 struct ServerConfig {
     DnsConfig dns;  // standalone DNS config; default-initialized so nodes always invoke DNS
     std::optional<ApiConfig> api;
@@ -51,11 +133,13 @@ struct ServerConfig {
     std::vector<LandingEndpointConfig> landing_endpoints;
     std::vector<LandingPolicyConfig> landing_policies;
     std::optional<std::string> default_landing_policy;
+    std::vector<LinkConfig> links;
+    std::optional<BgpServerConfig> bgp;
 
     // Parses and validates. Returns nullopt with `error` filled on failure:
-    // unknown names, duplicate names, empty policy targets, and nodes whose
-    // landing references are not in their landing_access are all rejected
-    // at startup (never silently falling back).
+    // unknown names, duplicate names, empty policy targets, invalid link/BGP
+    // definitions, and nodes whose landing references are not in their
+    // landing_access are all rejected at startup (never silently falling back).
     static std::optional<ServerConfig> parse(const std::string& text,
                                               std::string& error);
 };
