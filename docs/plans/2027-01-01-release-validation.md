@@ -29,7 +29,7 @@ A release uses only merged commit IDs. Keep the protocol pins in a separate comm
 ## Steps
 
 - [x] Review the management API, configuration, routing and protocol lifetimes. Exercise full and single-module targets against one SDK.
-- [ ] Publish the first set of tags and verify the downloads.
+- [x] Publish the first set of tags and verify the downloads.
 - [ ] Review the first release, improve remaining ownership and failure paths, and repeat the tests.
 - [ ] Publish and verify the second set of tags.
 
@@ -47,5 +47,7 @@ ctest --test-dir build --output-on-failure --no-tests=error
 On Linux, check out the published main tag and its submodules. Run `bash scripts/check_release.sh "$(git describe --tags --exact-match)"`. All checksums, versions, module lists and example configurations must match. The [workflow](../../.github/workflows/release-smoke.yml) runs these checks on x86-64 and ARM64.
 
 ## Outcome
+
+[Kerlico v2.13.0](https://github.com/kerlico/kerlico/releases/tag/v2.13.0) and the nine protocol releases passed [native Linux checks](https://github.com/kerlico/kerlico/actions/runs/53038046652) on x86-64 and ARM64. The workflow checked 20 binaries and ran 36 example configurations. The macOS arm64 Release build passed 67 tests with the additional single-module targets and 39 across independent builds. The C++ builds with AddressSanitizer and UndefinedBehaviorSanitizer, and separately ThreadSanitizer, each passed 49 tests.
 
 See [published releases](https://github.com/kerlico/kerlico/releases) for the final revisions, test results and asset checksums.
