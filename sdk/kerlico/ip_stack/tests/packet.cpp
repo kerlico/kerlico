@@ -614,6 +614,14 @@ static void check_blind_rst_protection() {
         threw = true;
     }
     assert(threw);
+    // A second close notification may still be in flight when the forwarder
+    // retires the stream. The host keeps other peers and ordinary data.
+    assert(stack.consume_if_tracked(0, exact_rst.data(), exact_rst.size()));
+    assert(!stack.consume_if_tracked(1, exact_rst.data(), exact_rst.size()));
+    assert(!stack.consume_if_tracked(0, data_pkt.data(), data_pkt.size()));
+    assert(stack.active_tcp_count() == 0);
+    stack.tick_at(std::chrono::steady_clock::now() + std::chrono::seconds(3));
+    assert(!stack.consume_if_tracked(0, exact_rst.data(), exact_rst.size()));
     stack.close_all();
 }
 
@@ -628,6 +636,7 @@ static void check_established_reacks_retransmitted_synack() {
     uint16_t client_port = 0;
     uint32_t client_iss = 0;
     std::vector<ParsedOutTcp> acks;
+    std::thread handshake;
 
     UserSpaceStack* stack_ptr = nullptr;
     UserSpaceStack stack(
@@ -638,6 +647,7 @@ static void check_established_reacks_retransmitted_synack() {
             if ((t.flags & 0x02u) && !(t.flags & 0x10u)) {
                 {
                     std::lock_guard lock(mu);
+                    if (client_port != 0) return;  // Only the first SYN starts a reply worker.
                     client_port = t.sport;
                     client_iss = t.seq;
                 }
@@ -646,9 +656,9 @@ static void check_established_reacks_retransmitted_synack() {
                     remote_ip, kRemotePort, local_ip, t.sport,
                     /*seq=*/9500, /*ack=*/t.seq + 1, /*flags=*/0x12,
                     /*window=*/65535, opts, nullptr, 0);
-                std::thread([stack_ptr, pkt = std::move(synack)]() {
+                handshake = std::thread([stack_ptr, pkt = std::move(synack)] {
                     stack_ptr->receive_ip_packet(0, pkt.data(), pkt.size());
-                }).detach();
+                });
                 return;
             }
             if ((t.flags & 0x10u) && t.payload_len == 0 && !(t.flags & 0x04u)) {
@@ -661,6 +671,9 @@ static void check_established_reacks_retransmitted_synack() {
 
     auto conn = stack.dial_tcp(local_ip, remote_ip, kRemotePort, 3000);
     assert(conn != nullptr);
+    // The connect waiter can wake before the packet sink receives the ACK.
+    // Join the simulated peer before inspecting or clearing the capture.
+    handshake.join();
     {
         std::lock_guard lock(mu);
         assert(acks.size() == 1);

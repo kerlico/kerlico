@@ -642,7 +642,17 @@ bool UserSpaceStack::consume_if_tracked(uint64_t peer_id, const uint8_t* data, s
             std::lock_guard<std::mutex> lock(core->mutex);
             if (core->is_closed()) return false;
             auto it = core->tcp_conns.find(tuple);
-            if (it == core->tcp_conns.end()) return false;
+            if (it == core->tcp_conns.end()) {
+                // A forwarded connection may retire before the peer's final
+                // reset arrives. Only that tuple's resets belong to the stack
+                // during the existing reuse delay. Other traffic goes to TUN.
+                const auto flags = ip->l4[13];
+                if (peer_id != 0 || (flags != kTcpRst && flags != (kTcpRst | kTcpAck))) {
+                    return false;
+                }
+                core->prune_recent_client_tcp_locked(std::chrono::steady_clock::now());
+                return core->is_recent_client_tcp_locked(tuple);
+            }
             conn = it->second;
         }
         auto seg = parse_tcp_segment(ip->src, ip->dst, ip->l4, ip->l4_len);

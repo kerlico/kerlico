@@ -246,7 +246,7 @@ flowchart TB
 
 顶层 `forwards` 条目包含 `tag`、`listen`、`ports`（单个端口、数组或 `start-end` 范围）、`transport`（`tcp`、`udp` 或 `both`）、`target`，以及可选的 `targetPort` 和 `targetPortMode`（`offset` 或 `fixed`）。最多绑定 16,384 个套接字。源地址取自 `bgp.tun.addresses` 或位于 `bgp.networks` 内的 `bgp.routerId`。远端主机从常规接口接收路由数据包。
 
-管理器可调高 `RLIMIT_NOFILE` 软限制。所有监听器共用一个 `kqueue` 或 `epoll` 事件循环。`IpStackRelayReactor` 接管已接受的 TCP 套接字。`TunnelStream::set_datagram_sink` 交付 UDP 回包，无需为每个会话创建线程。`UserSpaceStack::consume_if_tracked` 根据五元组识别回程流量。
+管理器可调高 `RLIMIT_NOFILE` 软限制。所有监听器共用一个 `kqueue` 或 `epoll` 事件循环。`IpStackRelayReactor` 接管已接受的 TCP 套接字。`TunnelStream::set_datagram_sink` 交付 UDP 回包，无需为每个会话创建线程。`UserSpaceStack::consume_if_tracked` 根据五元组识别回程流量。转发连接关闭后，IP 栈在 2 秒的端口复用等待期内仍会接收与原五元组完全匹配的 TCP 重置报文。最近关闭记录最多保留 2,048 条。其他未跟踪流量仍交给主机。
 
 端口转发按规则缓存正向解析结果 30 秒。经过 24 秒后，UDP 可以继续使用缓存并发起后台刷新。首次解析失败时，转发器丢弃等待中的数据报并在 1 秒后允许重试。已有地址的后台刷新失败时，保留地址并将下次刷新推迟 1 秒。DNS 回调异常与空应答走相同的清理流程。TCP 连接只有在隧道接管成功后才移交套接字，其他路径均关闭连接。
 
