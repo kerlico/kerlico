@@ -1,84 +1,76 @@
 # Kerlico
 
-A multi-protocol proxy **server**, written in C++20. It builds one executable, `kerlico-server`. Clients are any standard external implementation (Xray, sing-box, Hysteria 2, shadowsocks-rust, mita / mihomo, WireGuard, OpenVPN, …), and Kerlico servers can interconnect as multi-AS (Tier 1 / Tier 2 / downstream) Layer-3 autonomous systems routed over MP-BGP.
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-This is the main repository. It holds the SDK every protocol builds against and the integration tests. Each protocol lives in its own repository and is included here as a git submodule.
-
-```mermaid
-flowchart LR
-    subgraph MAIN["kerlico/kerlico"]
-        SDK["sdk/<br/>core · dns · outbound · ip_stack<br/>module contract · bgp · server"]
-        BIN["kerlico-server"]
-    end
-    subgraph P["protocol repositories (protocols/*)"]
-        socks & shadowsocks & anytls & mieru & hysteria2 & vless & wireguard & openvpn & nitrogen
-    end
-    P -->|"build against"| SDK
-    BIN --> SDK
-    BIN -->|"links every module"| P
-```
+Kerlico is a C++20 proxy server. A single `kerlico-server` process can run multiple inbound nodes with independent credentials, routes and default exits. It works with external clients including Xray, sing-box, Hysteria 2, shadowsocks-rust, mita, mihomo, WireGuard and OpenVPN. Servers can also exchange IPv4 and IPv6 routes over MP-BGP across autonomous systems.
 
 ## Protocols
 
-| Repository | Server inbound | Landing | Peer link |
-|---|---|---|---|
-| [`socks`](https://github.com/kerlico/socks) | SOCKS5 `noauth` / `password`, CONNECT + UDP ASSOCIATE | yes | no |
-| [`shadowsocks`](https://github.com/kerlico/shadowsocks) | `ss2022` (SIP022 2022-blake3-*) and classic AEAD `ss`, TCP + UDP | yes | no |
-| [`vless`](https://github.com/kerlico/vless) | `vless + tcp + XTLS-Vision + REALITY`, `vless + xhttp + REALITY`, `VLESS Encryption` (`mlkem768x25519plus`, raw TCP / `h2c` XHTTP / layered REALITY), CommandMux / XUDP | yes | no |
-| [`anytls`](https://github.com/kerlico/anytls) | `AnyTLS + TLS`, `AnyTLS + ShadowTLS v1/v2/v3`, UoT v1/v2 | yes | no |
-| [`mieru`](https://github.com/kerlico/mieru) | mieru over TCP / UDP, interoperable with official `mita` | yes | no |
-| [`hysteria2`](https://github.com/kerlico/hysteria2) | Hysteria 2 (QUIC/HTTP3, UDP datagrams, Salamander) | yes | no |
-| [`wireguard`](https://github.com/kerlico/wireguard) | WireGuard Noise_IKpsk2 + user-space IPv4/IPv6 stack | yes | no |
-| [`openvpn`](https://github.com/kerlico/openvpn) | `openvpn + tcp` (TLS-Crypt, AEAD data channel) | no | no |
-| [`nitrogen`](https://github.com/kerlico/nitrogen) | no (top-level `links` TCP responder) | no (top-level `links` dialer, direct or `via` landing) | yes (low-entropy polymorphic TCP carrier) |
+| Repository | Supported transport and features | Inbound | Landing | Peer link |
+| --- | --- | --- | --- | --- |
+| [SOCKS5](https://github.com/kerlico/socks) | `noauth` or `password`, CONNECT and UDP ASSOCIATE | Yes | Yes | No |
+| [Shadowsocks](https://github.com/kerlico/shadowsocks) | SIP022 `2022-blake3-*` and classic AEAD over TCP and UDP | Yes | Yes | No |
+| [VLESS](https://github.com/kerlico/vless) | TCP with XTLS-Vision and REALITY, XHTTP with REALITY, VLESS Encryption (`mlkem768x25519plus` over raw TCP, `h2c` XHTTP or inside REALITY), CommandMux and XUDP | Yes | Yes | No |
+| [AnyTLS](https://github.com/kerlico/anytls) | TLS, ShadowTLS v1/v2/v3 and UoT v1/v2 | Yes | Yes | No |
+| [mieru](https://github.com/kerlico/mieru) | TCP and UDP, interoperable with `mita` | Yes | Yes | No |
+| [Hysteria 2](https://github.com/kerlico/hysteria2) | QUIC, HTTP/3, UDP datagrams and Salamander | Yes | Yes | No |
+| [WireGuard](https://github.com/kerlico/wireguard) | `Noise_IKpsk2` and a user-space IPv4/IPv6 stack | Yes | Yes | No |
+| [OpenVPN](https://github.com/kerlico/openvpn) | OpenVPN 2.x over TCP with mutual TLS and an AEAD data channel | Yes | No | No |
+| [Nitrogen](https://github.com/kerlico/nitrogen) | Authenticated TCP links, direct or through a landing selected with `via` | No | No | Yes |
 
-Landings are named endpoints with ordered failover policies (`landingPolicies`), plus node-level `landingAccess` isolation. Peer links (`links`) carry L3 IPv4/IPv6 packets and multiplexed control channels for the SDK's protocol-agnostic MP-BGP router (`bgp`).
+A landing is a named upstream proxy. A node's `landingAccess` limits which endpoints it can use. Each `landingPolicies` entry specifies an ordered failover sequence. Peer links (`links`) carry IP packets and control channels for the SDK's MP-BGP router (`bgp`).
 
-## Build
+## Build and check the server
 
-Use CMake 3.22 or newer, a C compiler, a C++20 compiler, Git, zlib development files and the `openssl` CLI. The SDK builds the vendored BoringSSL during configuration. Its CMake requirement sets the minimum for clean builds.
+Install Git, CMake 3.22 or newer, C and C++20 compilers, zlib development files and the `openssl` CLI. CMake builds the bundled BoringSSL during configuration.
 
 ```bash
 git clone --recurse-submodules https://github.com/kerlico/kerlico.git
 cd kerlico
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j8
-ctest --test-dir build --output-on-failure
-./build/kerlico-server -v
+ctest --test-dir build --output-on-failure --no-tests=error
+./build/kerlico-server --version
 ./build/kerlico-server -t -c protocols/socks/examples/config.json
-./build/kerlico-server -c config.json      # supply your deployment config
 ```
 
-After switching revisions in an existing clone, run `git submodule update --init --recursive` to check out the protocol commits pinned by that revision. Pass `-DKERLICO_WITH_OPENVPN=OFF` at configure time to omit OpenVPN, for example. Use `-v` to list the linked modules. The `-t` check parses the shared configuration and verifies that every inbound, landing, and peer link alias supports its configured role in this binary. It opens no listeners and makes no outbound connections. Protocol settings, certificate files and bind availability still require startup checks.
+After switching revisions, run `git submodule update --init --recursive`. To omit a protocol, set its CMake option at configuration time, for example `-DKERLICO_WITH_OPENVPN=OFF`. Check `--version` for the list of registered modules.
+
+`-t` validates the shared configuration and checks the roles of the configured aliases. It opens no listeners or outbound connections. Startup still checks protocol settings, certificate files and address availability. Supply your own configuration to start the server.
+
+```bash
+./build/kerlico-server -c config.json
+```
 
 ## Build one protocol
 
-From the main repository root, build a single-protocol server against the SDK in the same checkout. Use this form to test SDK changes before they reach `main`.
+```mermaid
+flowchart LR
+    Full["kerlico-server"] --> Modules["Pinned modules in protocols/"]
+    Single["kerlico-socks-server"] --> Socks["SOCKS5 module"]
+    Modules --> SDK["Shared SDK"]
+    Socks --> SDK
+```
+
+The main repository owns the SDK and integration tests. Each protocol has its own repository and builds against the same SDK. To test a local SDK change with SOCKS5, run these commands from the main checkout.
 
 ```bash
 git submodule update --init --recursive -- protocols/socks
 cmake -S protocols/socks -B build-socks -DKERLICO_SDK_DIR="$PWD"
 cmake --build build-socks -j8
-ctest --test-dir build-socks --output-on-failure
-./build-socks/kerlico-socks-server -v
+ctest --test-dir build-socks --output-on-failure --no-tests=error
+./build-socks/kerlico-socks-server --version
 ```
 
-Standalone binaries report the SDK version by default. For a protocol release, add `-DKERLICO_SERVER_VERSION=1.2.3` to the standalone configure command, using the protocol's numeric version without the tag's `v` prefix. The full server always reports the SDK version.
+In a standalone checkout, set `KERLICO_SDK_DIR` to the absolute path of the main checkout or its `sdk/` directory. Otherwise CMake fetches the SDK from `kerlico/kerlico` without protocol submodules. Use `-DKERLICO_SDK_REF=<ref>` for a branch or tag (default `main`). Use a fresh build directory when changing SDK sources.
 
-In a separate protocol checkout, set `KERLICO_SDK_DIR` to the absolute path of a Kerlico checkout or its `sdk/` directory. If unset, CMake fetches `kerlico/kerlico` without protocol submodules. The default ref is `main`. Select a branch or tag containing the SDK with `-DKERLICO_SDK_REF=<ref>`. Use a fresh build directory when switching SDK sources.
+Both binaries report the SDK version by default. For a standalone protocol release, pass `-DKERLICO_SERVER_VERSION=1.2.3` without the tag's `v` prefix. The full server always reports the SDK version.
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md): the overall design, covering nodes, exits, multi-landing, peer links, MP-BGP routing, DNS, the API, and repository layout.
-- [docs/optimization.md](docs/optimization.md): data-plane techniques, pitfalls and measured baselines.
-- [docs/standards.md](docs/standards.md): repository layout and documentation rules for every Kerlico repository.
-- [docs/plans/](docs/plans/) and [docs/adr/](docs/adr/): work plans and architecture decisions.
+See the [documentation index](docs/README.md) for [architecture](docs/architecture.md), [optimization](docs/optimization.md), [repository standards](docs/standards.md), protocol designs, plans and decisions.
 
-## Branches
-
-- `main`: the C++20 server.
-- `archive/rust`: the old Rust implementation (frozen).
-- `archive/unsupported-combinations`: earlier history from before the protocol set was trimmed (frozen).
+Development targets `main`. The Rust implementation in `archive/rust` and earlier protocol combinations in `archive/unsupported-combinations` are frozen.
 
 ## License
 

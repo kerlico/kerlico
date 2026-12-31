@@ -1,121 +1,103 @@
-# Kerlico Repository and Documentation Standard
+# Kerlico repository standard
 
-This standard applies to every repository in the `kerlico` organization: the main repository `kerlico/kerlico` and each protocol repository `kerlico/<name>`. When a repository's own `AGENTS.md` disagrees with this file, this file wins. Fix the repository.
+[English](standards.md) · [简体中文](zh/standards.md)
+
+This standard governs `kerlico/kerlico` and every `kerlico/<name>` protocol repository. If a local `AGENTS.md` conflicts with it, follow this standard and correct the local guide.
 
 ## 1. Repository layout
 
 ```mermaid
 flowchart TB
-    subgraph MAIN["kerlico/kerlico (main)"]
-        M1["AGENTS.md / CLAUDE.md / README.md / LICENSE"]
-        M2["CMakeLists.txt<br/>full kerlico-server"]
-        M3["sdk/<br/>framework + module contract"]
-        M4["tests/<br/>integration tests"]
-        M5["docs/<br/>architecture / optimization / standards / plans / adr"]
-        M6["protocols/&lt;name&gt;<br/>git submodules"]
-    end
-    subgraph PROTO["kerlico/&lt;name&gt; (one per protocol)"]
-        P1["AGENTS.md / CLAUDE.md / README.md / LICENSE"]
-        P2["CMakeLists.txt<br/>standalone or submodule"]
-        P3["cmake/KerlicoSdk.cmake"]
-        P4["src/ + src/module.cpp"]
-        P5["tests/"]
-        P6["examples/config.json"]
-        P7["docs/design.md + docs/plans/"]
-        P8["third_party/ (private deps only)"]
-    end
-    M6 -. "pins a commit of" .-> PROTO
-    PROTO -->|"builds against"| M3
+    Full["kerlico-server"] --> SDK["sdk/"]
+    Full --> Pinned["protocols/&lt;name&gt;"]
+    Pinned -.->|"pins a commit"| Protocol["kerlico/&lt;name&gt;"]
+    Protocol --> Module["src/module.cpp"]
+    Module --> SDK
+    Test["Integration tests"] --> Full
+    Standalone["Protocol tests"] --> Module
 ```
 
-### 1.1 Files every repository has
+Every protocol builds independently against the SDK and as a pinned module of the full server.
 
-| File | Purpose |
-|---|---|
-| `AGENTS.md` | The rules for agents and contributors: what the repository owns, which document to read first, the change rules, and the exact verification command. Keep it short, at most about 80 lines. |
-| `CLAUDE.md` | Exactly `Follow AGENTS.md.` plus any branch restrictions. Rules live only in `AGENTS.md`. |
-| `README.md` | What it is, a feature summary, the build/test/run commands, and a link to the design document. No design detail. |
-| `LICENSE` | MIT + NO CLAUDE License (MITNC-1.0), identical in every repository. |
-| `docs/` | Design and plans. See §2. |
-| `.gitignore` | At least `build/`, `.DS_Store`, `*.log`, `.env`, `.env.*`. |
+### 1.1 All repositories
 
-### 1.2 Main repository only
+| Path | Responsibility |
+| --- | --- |
+| `AGENTS.md` | Ownership, reading order, change rules and exact verification commands in about 80 lines or fewer. |
+| `CLAUDE.md` | Only `Follow AGENTS.md.` and any branch restrictions. |
+| `README.md` and `README.zh-CN.md` | Scope, features, build, test, run and links to the design. |
+| `LICENSE` | Identical MIT + NO CLAUDE License (MITNC-1.0) in all repositories. |
+| `docs/` | Design, translations and work plans. |
+| `.gitignore` | Ignore at least `build/`, `.DS_Store`, `*.log`, `.env` and `.env.*`. |
 
-- `sdk/`: everything protocols share (§5 of `docs/architecture.md`). No SDK file names a specific protocol.
-- `protocols/<name>`: one git submodule per protocol. The main repository never edits files inside a submodule; changes land in the protocol repository first, then the main repository bumps the submodule pointer.
-- `tests/`: integration tests that need the assembled server.
-- `docs/architecture.md`: the single overall design. `docs/optimization.md`: the data-plane optimization guide. `docs/standards.md`: this file.
+### 1.2 Main repository
 
-### 1.3 Protocol repositories only
+- `sdk/` owns the framework, server and build helpers. Keep the SDK independent of protocol names. See [architecture](architecture.md).
+- `protocols/<name>` pins a commit. Never edit a protocol in the main checkout. Merge any required SDK change first, then the protocol change, then update the pointer.
+- `tests/` contains integration tests for the assembled server.
 
-- `src/module.cpp` is the only entry point: it defines `kerlico::modules::<name>()` and nothing else is called from outside.
-- `cmake/KerlicoSdk.cmake` is a byte-identical copy of `sdk/cmake/KerlicoSdk.cmake` from the main repository.
-- `third_party/` holds only libraries no other repository needs (for example `lsquic` in `hysteria2`). Anything two protocols need belongs in `sdk/third_party/` (for example `kerlico-blake3` and `kerlico-lshpack`).
-- A repository builds and passes its tests standalone, and again as a submodule of the main repository. Test pending SDK changes with `-DKERLICO_SDK_DIR=<path-to-checkout>`. For remote builds, select a branch or tag containing the SDK with `KERLICO_SDK_REF` (default `main`).
+### 1.3 Protocol repositories
+
+- `src/module.cpp` defines the only entry point, `kerlico::modules::<name>()`, and owns protocol-specific JSON parsing. Register the module with `kerlico_add_protocol()`.
+- Keep `cmake/KerlicoSdk.cmake` byte-identical to `sdk/cmake/KerlicoSdk.cmake` in the main repository.
+- Reserve `third_party/` for private dependencies such as `lsquic` in Hysteria 2. If two modules need a library, share it through `sdk/third_party/`, as with `kerlico-blake3` and `kerlico-lshpack`.
+- Build and test both standalone and in the main server. Use `-DKERLICO_SDK_DIR=<path-to-checkout>` to test a local SDK, or `KERLICO_SDK_REF` to select a remote branch or tag (default `main`).
 
 ## 2. Documentation
 
-### 2.1 Language and tone
+### 2.1 Language and scope
 
-- **All documentation is in English**: Markdown files, code comments, commit messages, PR descriptions, and log and error strings.
-- Write plain, precise engineering English. Lead with the fact, then the reason. No marketing words ("blazing", "ultimate"), and no emoji.
-- Put identifiers, paths, flags, syscalls and config keys in backticks.
-- Give numbers with units and conditions: `943.7 Mbit/s, 4 streams, MTU 1500, Linux 7.1.6`.
+- English is canonical. Pair `README.md` with `README.zh-CN.md` and each long-lived `docs/<path>` with `docs/zh/<path>`. Include indexes, designs, standards, optimization guidance and decision records. Keep `docs/plans/`, agent instructions, code comments, diagnostics, logs, commit messages and PR descriptions in English.
+- Start from the English pages. Read Chinese mirrors when synchronizing a change or explicitly working on Chinese documentation. Update both editions together. Preserve conditions, limits, measured results, identifiers, commands and diagram structure. Translate labels where useful. Link between editions except in immutable records.
+- Apply `dsh-prose-standard` and `dsh-trim-cot-leakage` as described in `AGENTS.md`. Lead with the fact. Keep rationale that affects decisions. Omit promotional claims, emoji and drafting history.
+- Put identifiers, paths, flags, syscalls and configuration keys in backticks. State units and conditions with measurements, for example `943.7 Mbit/s, 4 streams, MTU 1500, Linux 7.1.6`.
+- From the main repository, run `python3 scripts/check_docs.py` for the main pages or `python3 scripts/check_docs.py --workspace ..` for sibling checkouts. Review translations and rendered diagrams alongside these structural checks.
 
-### 2.2 Diagrams: use mermaid
+### 2.2 Mermaid diagrams
 
-Every design document explains structure and flow with mermaid diagrams, not ASCII art or images.
+Use Mermaid for structure and flow in design documents. Follow each diagram with the conclusion readers should draw. Keep one idea and roughly 15 nodes per diagram. Update the diagram with the code.
 
-| Explaining | Diagram |
-|---|---|
-| components and dependencies | `flowchart` (arrows point at what is depended on) |
-| a handshake, request or failover sequence | `sequenceDiagram` |
-| connection or session lifecycle | `stateDiagram-v2` |
-| wire layout of a frame | `packet-beta` where supported, else a table |
-| on-disk or config structure | `classDiagram` or a table |
+| Subject | Format |
+| --- | --- |
+| Components and dependencies | `flowchart` with arrows pointing to dependencies |
+| Handshake, request or failover | `sequenceDiagram` |
+| Connection or session states | `stateDiagram-v2` |
+| Frame fields | `packet-beta` where supported or a table |
+| Storage or configuration | `classDiagram` or a table |
 
-Rules:
+Quote labels containing punctuation, for example `A["recv() + decrypt"]`. Use `<br/>` for line breaks and `#lt;` and `#gt;` for literal angle brackets.
 
-- Quote labels that contain punctuation: `A["recv() + decrypt"]`. Use `<br/>` for line breaks. Write `<` and `>` as `#lt;` / `#gt;` inside labels.
-- One idea per diagram, at most about 15 nodes. Split larger diagrams.
-- Every diagram is followed by text that states what matters. A diagram never replaces the sentence.
-- A diagram must match the code. When the code changes, update the diagram in the same change.
-
-### 2.3 Which document owns what
+### 2.3 Document ownership
 
 ```mermaid
 flowchart LR
-    Q{"What changed?"}
-    Q -->|"overall design, module boundaries,<br/>config model, exits, landings"| A["kerlico/kerlico<br/>docs/architecture.md"]
-    Q -->|"a data-plane technique,<br/>pitfall or benchmark"| O["kerlico/kerlico<br/>docs/optimization.md"]
-    Q -->|"one protocol's wire format,<br/>state machine, data plane"| D["kerlico/&lt;name&gt;<br/>docs/design.md"]
-    Q -->|"a cross-repo decision<br/>with alternatives"| R["kerlico/kerlico<br/>docs/adr/NNNN-title.md"]
-    Q -->|"multi-step work<br/>not done yet"| P["docs/plans/<br/>YYYY-MM-DD-title.md"]
+    Change{"What changed?"} -->|"System or configuration"| A["docs/architecture.md"]
+    Change -->|"Technique, pitfall or benchmark"| O["docs/optimization.md"]
+    Change -->|"Protocol behavior"| D["Protocol docs/design.md"]
+    Change -->|"Cross-repository decision"| R["docs/adr/"]
+    Change -->|"Work in progress"| P["docs/plans/"]
 ```
 
-- One fact lives in one place. Link to it instead of copying it.
-- A design change updates its document in the same commit as the code. There is no separate "architecture notes" file.
-- Found a new effective optimization, low-level technique or anti-pattern? Add it to `docs/optimization.md` in the same change, as a numbered item.
+Keep each explanation in one place and link to it. Update the owning design in the same commit as the code. Add new data-plane techniques and pitfalls as numbered items in the optimization guide.
 
-### 2.4 Protocol design document (`docs/design.md`)
+### 2.4 Protocol design
 
-Every protocol repository has one, with these sections in this order:
+Every `docs/design.md` follows this order.
 
-1. **Scope**: the supported combinations, config aliases, and inbound / landing roles. Also list what is deliberately not supported.
-2. **Interoperability**: the reference implementation and version this is byte-compatible with, and how that was checked.
-3. **Architecture**: the source files and their roles (a table), plus one `flowchart`.
-4. **Wire format**: the frames and fields, with a table or `packet-beta` diagram.
-5. **Handshake and session lifecycle**: a `sequenceDiagram`, plus a `stateDiagram-v2` where there is state.
-6. **Data plane**: buffers, threading and the I/O backends (epoll / kqueue / io_uring), with a `flowchart`.
-7. **Configuration**: every `settings` key for the inbound and the landing, with its type, default and alias.
-8. **Security notes**: authentication, replay protection, fallback behavior, and what must never be logged.
-9. **Testing**: what each test executable covers.
-10. **Performance**: measured results with their conditions, or a link to `docs/optimization.md`.
+1. **Scope** lists combinations, aliases, inbound, landing or link roles and explicit exclusions.
+2. **Interoperability** identifies the reference implementation, version and verification method.
+3. **Architecture** maps source files to responsibilities in a table and shows dependencies in a flowchart.
+4. **Wire format** describes frames and fields in a table or packet diagram.
+5. **Handshake and session lifecycle** shows the sequence and any state machine.
+6. **Data plane** covers buffers, threading and I/O backends such as `epoll`, `kqueue` and `io_uring` in a flowchart.
+7. **Configuration** lists each role's `settings` keys, types, defaults and aliases.
+8. **Security notes** cover authentication, replay protection, fallback and data excluded from logs.
+9. **Testing** maps test executables to coverage.
+10. **Performance** gives measured results with conditions or links to the optimization guide.
 
 ### 2.5 Plans (`docs/plans/`)
 
-- Name files `YYYY-MM-DD-short-title.md`. Write one when work spans more than one change or more than one repository.
-- Use the template below. Keep `Status` current: `proposed`, `in progress`, `done` or `dropped`. A plan that is `done` stays in the repository as history, and its last section says where the result lives.
+For work spanning multiple changes or repositories, create `YYYY-MM-DD-short-title.md` using this template. Keep its status current. Retain completed plans as history and record where the results live.
 
 ```markdown
 # <Title>
@@ -143,25 +125,22 @@ Exact commands and expected results.
 Filled in when done: what landed, where, and what was left out.
 ```
 
-### 2.6 Architecture decision records (`docs/adr/`, main repository)
+### 2.6 Architecture decision records
 
-Name files `NNNN-short-title.md`. Each record has Context, Decision, Alternatives considered and Consequences. Records are never edited after acceptance; a later record supersedes them.
+Use `docs/adr/NNNN-short-title.md` in the main repository. Include context, decision, alternatives considered and consequences. Supersede an accepted record with a new one. Leave the accepted text intact in both languages.
 
 ## 3. Code
 
-- Use C++20 and CMake 3.22 or newer. The Kerlico entry points declare CMake 3.22, matching the vendored BoringSSL requirement. The compile flags come from `sdk/cmake/KerlicoDefaults.cmake` (`-Wall -Wextra`, asserts enabled in Debug and Release).
-- Include headers root-relative: `#include "kerlico/outbound/outbound.hpp"` for the SDK, `#include "foo.hpp"` for the repository's own `src/`.
-- Rules from `docs/architecture.md` that every repository keeps:
-  - Protocol inbounds only authenticate and hand off a flow; only `kerlico-outbound` dials.
-  - Routing rules belong to nodes; there is no global routing table.
-  - Landings fail over in order and never load-balance.
-  - Landing credentials never appear in logs, the API or error messages.
-- Tests are plain `assert` executables registered with `kerlico_add_test()`. A bug fix comes with a test that fails without it.
+- Use C++20 and CMake 3.22 or newer for the bundled BoringSSL. Share `-Wall -Wextra` and assertions in Debug and Release through `sdk/cmake/KerlicoDefaults.cmake`.
+- Include headers from their include root, for example `#include "kerlico/outbound/outbound.hpp"` in the SDK and `#include "foo.hpp"` under `src/`.
+- Group files by responsibility. Keep parsing, state transitions and I/O separate when they have different owners or lifetimes. Explain non-obvious ownership, thread affinity, shutdown ordering and failure behavior at the relevant declaration.
+- Inbounds authenticate and hand off flows. Only `kerlico-outbound` dials. Proxy routes belong to nodes. Landing policies fail over in order and never load-balance. Keep landing credentials out of logs, API responses and errors.
+- Register `assert` test executables with `kerlico_add_test()`. Each bug fix needs a regression test that fails without the fix.
 
 ## 4. Git and releases
 
-- Commit messages: Conventional Commits in English (`feat(vless): …`, `fix(outbound): …`, `docs: …`). The subject is at most 72 characters and the body explains why.
-- Work on a branch and merge to `main` through a PR. The main repository's submodule bumps are their own commits: `chore(protocols): bump vless to <short-sha>`.
-- Tags are `vMAJOR.MINOR.PATCH` and are versioned per repository. The main repository's release notes list the protocol commit each submodule points at.
-- Set the main version once in `sdk/cmake/KerlicoVersion.cmake`. Standalone release builds pass `-DKERLICO_SERVER_VERSION=MAJOR.MINOR.PATCH` without the tag prefix. Check each binary's `--version` output against its tag and expected modules.
+- Work on a branch and merge through a PR to `main`. Follow English Conventional Commits (`feat(vless)`, `fix(outbound)`, `docs`). Limit subjects to 72 characters and explain why in the body.
+- Commit submodule pointer updates separately, for example `chore(protocols): bump vless to <short-sha>`.
+- Tag each repository independently with `vMAJOR.MINOR.PATCH`. Main release notes list every pinned protocol commit.
+- Set the main version once in `sdk/cmake/KerlicoVersion.cmake`. Standalone releases pass `-DKERLICO_SERVER_VERSION=MAJOR.MINOR.PATCH` without the `v`. Verify each binary's `--version` against its tag and expected modules.
 - Never commit secrets, machine inventories, `.env` files or build outputs.
