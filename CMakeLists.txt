@@ -14,7 +14,7 @@ add_subdirectory(sdk)
 
 # Protocol modules, in registry order. Each entry is a submodule that also
 # builds standalone; turn one off with -DKERLICO_WITH_<NAME>=OFF.
-set(KERLICO_PROTOCOLS socks shadowsocks anytls mieru hysteria2 vless wireguard openvpn)
+set(KERLICO_PROTOCOLS socks shadowsocks anytls mieru hysteria2 vless wireguard openvpn nitrogen)
 foreach(p IN LISTS KERLICO_PROTOCOLS)
   string(TOUPPER "${p}" P)
   option(KERLICO_WITH_${P} "Build the ${p} protocol module" ON)
@@ -35,4 +35,10 @@ if(KERLICO_WITH_SOCKS AND KERLICO_WITH_SHADOWSOCKS)
 endif()
 if(KERLICO_WITH_SOCKS)
   kerlico_add_test(api SOURCES tests/api.cpp LIBS kerlico-server kerlico-modules kerlico-lshpack)
+endif()
+if(KERLICO_WITH_NITROGEN AND KERLICO_WITH_VLESS)
+  kerlico_add_test(bgp_nitrogen_mesh
+    SOURCES tests/bgp_nitrogen_mesh.cpp
+    LIBS kerlico-server kerlico-modules)
+  set_tests_properties(bgp_nitrogen_mesh PROPERTIES TIMEOUT 60)
 endif()
