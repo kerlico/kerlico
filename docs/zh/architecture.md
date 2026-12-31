@@ -242,7 +242,7 @@ flowchart TB
 | 转发入口 | 均可 | `PortForwardManager` 经 `OverlayForwardClientTun` 将跟踪的 TCP 和 UDP 流直接注入 `FibRouter`。 |
 | 业务或边缘主机 | `true` | Linux 使用 `/dev/net/tun`，默认名称为 `kerlico%d`。macOS 使用 `utun`。主机应用可监听覆盖网络地址。 |
 
-`KernelRouteSync` 通过 `NETLINK_ROUTE` 或 `PF_ROUTE` 同步 `allowInPrefixes` 允许的已学习前缀。主机默认路由 `0.0.0.0/0` 和 `::/0` 保持不变，对等方、辅助服务和映射端点仍经物理网关访问。路由删除失败会记入 `last_failures()`。路由器保留未删除的记录以便重试，覆盖这些端点的路由撤销后才释放底层路由预留。主机防火墙规则由管理员维护。
+`KernelRouteSync` 通过 `NETLINK_ROUTE` 或 `PF_ROUTE` 同步 `allowInPrefixes` 允许的已学习前缀。主机默认路由 `0.0.0.0/0` 和 `::/0` 保持不变，对等方、辅助服务和映射端点仍经物理网关访问。路由删除失败会记入 `last_failures()`。路由器保留未删除的记录以便重试，覆盖这些端点的路由撤销后才释放底层路由预留。关闭 TUN 前，每条删除失败的路由最多再重试一次。释放接口后，路由器保留错误记录，不再尝试删除。主机防火墙规则由管理员维护。
 
 顶层 `forwards` 条目包含 `tag`、`listen`、`ports`（单个端口、数组或 `start-end` 范围）、`transport`（`tcp`、`udp` 或 `both`）、`target`，以及可选的 `targetPort` 和 `targetPortMode`（`offset` 或 `fixed`）。最多绑定 16,384 个套接字。源地址取自 `bgp.tun.addresses` 或位于 `bgp.networks` 内的 `bgp.routerId`。远端主机从常规接口接收路由数据包。
 

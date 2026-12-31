@@ -1604,6 +1604,83 @@ void test_route_reflection_telemetry_and_external_tcp() {
     }
 }
 
+// Native backends need the interface index for route deletion. This shared
+// test device records every attempt and refuses to delete after TUN shutdown.
+struct RouteShutdownProbe final : TunDevice, RouteBackend {
+    MockRouteBackend routes;
+    IpCidr failed_prefix;
+    bool persistent{false};
+    bool stopped{false};
+    unsigned attempts{0};
+    unsigned late_attempts{0};
+
+    uint16_t mtu() const override { return 1360; }
+    size_t read_packet(std::span<uint8_t>) override { return 0; }
+    bool write_packet(std::span<const uint8_t>) override { return false; }
+    void set_packet_sink(PacketSinkFn) override {}
+    std::string interface_name() const override { return "shutdown0"; }
+    void stop() override { stopped = true; }
+
+    std::optional<UnderlayPath> resolve_underlay_path(
+        const IpAddr& endpoint, const std::string& tun, std::string& error) override {
+        return routes.resolve_underlay_path(endpoint, tun, error);
+    }
+    bool add_route(const OwnedRouteKey& route, RouteKind kind, std::string& error) override {
+        return routes.add_route(route, kind, error);
+    }
+    bool delete_route(const OwnedRouteKey& route, std::string& error) override {
+        if (stopped) {
+            ++late_attempts;
+            error = "interface is gone";
+            return false;
+        }
+        if (route.prefix == failed_prefix && (++attempts == 1 || persistent)) {
+            error = "route deletion unavailable";
+            return false;
+        }
+        return routes.delete_route(route, error);
+    }
+};
+
+void test_router_shutdown_retry() {
+    const auto peer = must_ip("203.0.113.20");
+    const auto reservation = must_cidr("203.0.113.20/32");
+    const auto overlay = must_cidr("203.0.113.0/24");
+    for (const auto& failed : {overlay, reservation}) {
+        for (bool persistent : {false, true}) {
+            auto probe = std::make_shared<RouteShutdownProbe>();
+            probe->routes.set_default_underlay_v4("eth0", must_ip("192.0.2.1"));
+            probe->failed_prefix = failed;
+            probe->persistent = persistent;
+            {
+                RouterConfig config;
+                config.asn = 65001;
+                config.router_id = must_ip("10.0.0.1");
+                OverlayRouter router(config, {.custom_tun = probe, .custom_route_backend = probe,
+                                               .protected_endpoints = {peer}});
+                std::string error;
+                assert(router.start(error));
+                // Freeze the RIB before installing a synthetic peer route.
+                router.engine()->stop();
+                auto* sync = router.route_sync();
+                assert(sync && sync->reconcile_peer_prefixes({overlay}));
+                router.stop();
+                assert(probe->stopped);
+                assert(probe->attempts == 2);
+                assert(probe->routes.has_prefix(overlay) == (persistent && failed == overlay));
+                assert(probe->routes.has_prefix(reservation) == persistent);
+                const auto failures = sync->last_failures();
+                if (persistent) {
+                    assert(failures.size() == 1 && failures.front().prefix == failed);
+                } else {
+                    assert(failures.empty());
+                }
+            }
+            assert(probe->late_attempts == 0);
+        }
+    }
+}
+
 void test_route_removal_retry() {
     auto backend = std::make_shared<MockRouteBackend>();
     backend->set_default_underlay_v4("eth0", must_ip("192.0.2.1"));
@@ -3840,6 +3917,7 @@ int main() {
     std::printf("[6/11] KernelRouteSync underlay reservation, conflict decline & route ownership...\n");
     test_kernel_route_sync_ownership_and_underlay_reservation();
     test_route_removal_retry();
+    test_router_shutdown_retry();
 
     std::printf("[7/11] Multi-threaded lock-free FIB epoch rotation & FD leak parity...\n");
     test_multithreaded_lockfree_fib_and_fd_parity();

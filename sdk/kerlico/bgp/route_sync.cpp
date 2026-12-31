@@ -850,7 +850,7 @@ KernelRouteSync::KernelRouteSync(std::shared_ptr<RouteBackend> backend,
 
 bool KernelRouteSync::set_protected_endpoints(const std::vector<ip_stack::IpAddr>& endpoints) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stopped_) return false;
+    if (state_ != State::Running) return false;
     std::vector<ip_stack::IpAddr> clean;
     std::set<ip_stack::IpAddr> seen;
     for (const auto& ep : endpoints) {
@@ -868,7 +868,7 @@ bool KernelRouteSync::set_protected_endpoints(const std::vector<ip_stack::IpAddr
 
 bool KernelRouteSync::reconcile(const std::vector<DesiredOverlayRoute>& desired_routes) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stopped_) return false;
+    if (state_ != State::Running) return false;
     last_desired_ = desired_routes;
     return reconcile_locked(desired_routes);
 }
@@ -1057,6 +1057,19 @@ bool KernelRouteSync::reconcile_locked(const std::vector<DesiredOverlayRoute>& d
     return failures_.empty();
 }
 
+bool KernelRouteSync::remove_owned_locked(const OwnedRouteKey& route) {
+    // Ordinary reconciliation retries on the next update. At TUN teardown
+    // each key gets one immediate retry while the interface still exists.
+    std::string error;
+    if (backend_->delete_route(route, error)) return true;
+    if (state_ == State::Finalized) {
+        error.clear();
+        if (backend_->delete_route(route, error)) return true;
+    }
+    failures_.push_back({route.prefix, std::move(error)});
+    return false;
+}
+
 bool KernelRouteSync::withdraw_overlay_locked(const std::set<OwnedRouteKey>& keep) {
     bool complete = true;
     for (auto it = owned_overlay_.begin(); it != owned_overlay_.end();) {
@@ -1064,9 +1077,7 @@ bool KernelRouteSync::withdraw_overlay_locked(const std::set<OwnedRouteKey>& kee
             ++it;
             continue;
         }
-        std::string error;
-        if (!backend_->delete_route(*it, error)) {
-            failures_.push_back({it->prefix, std::move(error)});
+        if (!remove_owned_locked(*it)) {
             complete = false;
             ++it;
             continue;
@@ -1082,9 +1093,7 @@ void KernelRouteSync::release_underlay_locked(const std::set<ip_stack::IpAddr>& 
             ++it;
             continue;
         }
-        std::string error;
-        if (!backend_->delete_route(it->second, error)) {
-            failures_.push_back({it->second.prefix, std::move(error)});
+        if (!remove_owned_locked(it->second)) {
             ++it;
             continue;
         }
@@ -1094,13 +1103,20 @@ void KernelRouteSync::release_underlay_locked(const std::set<ip_stack::IpAddr>& 
 }
 
 void KernelRouteSync::stop() {
+    stop_impl(State::Stopped);
+}
+
+void KernelRouteSync::stop_before_tun_close() {
+    stop_impl(State::Finalized);
+}
+
+void KernelRouteSync::stop_impl(State target) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stopped_ && owned_overlay_.empty() && owned_underlay_by_ep_.empty()) return;
-    stopped_ = true;
+    if (state_ == State::Finalized) return;
+    state_ = target;
     failures_.clear();
 
-    // Retain failed deletions for a retry. Only exact keys owned by this
-    // instance may be removed, including during destructor cleanup.
+    // Keep the underlay bypasses if even one covering route could still exist.
     if (backend_ && withdraw_overlay_locked({})) {
         release_underlay_locked({});
     }

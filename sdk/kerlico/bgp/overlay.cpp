@@ -338,7 +338,7 @@ bool OverlayRouter::start(std::string& error) {
                                           route_sync_.get(), route_backend_.get());
     for (const auto& [name, link] : attached_links_) {
         if (!engine_->attach_peer_link(name, link, error)) {
-            if (route_sync_) route_sync_->stop();
+            if (route_sync_) route_sync_->stop_before_tun_close();
             if (tun_) tun_->stop();
             return false;
         }
@@ -346,7 +346,7 @@ bool OverlayRouter::start(std::string& error) {
 
     // Callbacks may signal the engine as soon as they are installed.
     if (!engine_->start(error)) {
-        if (route_sync_) route_sync_->stop();
+        if (route_sync_) route_sync_->stop_before_tun_close();
         if (tun_) tun_->stop();
         return false;
     }
@@ -412,7 +412,7 @@ void OverlayRouter::stop() {
 
     // The backend needs the live interface to identify the routes it owns.
     if (route_sync_) {
-        route_sync_->stop();
+        route_sync_->stop_before_tun_close();
     }
 
     if (tun_) {

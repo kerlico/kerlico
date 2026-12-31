@@ -174,14 +174,22 @@ public:
     bool reconcile_peer_prefixes(const std::vector<ip_stack::IpCidr>& peer_prefixes);
 
     /// Stop accepting updates and withdraw owned routes before underlay reservations.
-    /// Check last_failures() and call stop() again to retry outstanding removals.
+    /// While the TUN is live, call stop() again to retry outstanding removals.
     void stop();
+
+    /// Make up to two attempts per outstanding route before releasing the TUN.
+    /// Preserve unresolved keys and last_failures() for inspection. No later
+    /// stop or destructor may act on a reused interface name.
+    void stop_before_tun_close();
 
     std::set<OwnedRouteKey> owned_overlay_routes() const;
     std::set<OwnedRouteKey> owned_underlay_routes() const;
     std::vector<RouteSyncFailure> last_failures() const;
 
 private:
+    enum class State { Running, Stopped, Finalized };
+    void stop_impl(State target);
+    bool remove_owned_locked(const OwnedRouteKey& route);
     bool withdraw_overlay_locked(const std::set<OwnedRouteKey>& keep);
     void release_underlay_locked(const std::set<ip_stack::IpAddr>& keep);
     bool reconcile_locked(const std::vector<DesiredOverlayRoute>& desired_routes);
@@ -194,7 +202,7 @@ private:
     const uint32_t underlay_priority_;
 
     mutable std::mutex mutex_;
-    bool stopped_{false};
+    State state_{State::Running};
     std::vector<ip_stack::IpAddr> protected_endpoints_;
     std::vector<DesiredOverlayRoute> last_desired_;
     std::map<ip_stack::IpAddr, UnderlayPath> cached_underlay_paths_;
