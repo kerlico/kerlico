@@ -9,4 +9,4 @@ Work that spans more than one change or more than one repository gets a plan her
 | [2026-12-25 listener shutdown and data paths in six protocols](2026-12-25-protocol-io.md) | done |
 | [2026-12-26 data-plane optimization and minimal ABBA verification for remaining protocols](2026-12-26-remaining-protocols-data-plane.md) | done |
 | [2026-12-27 VLESS post-quantum encryption (`mlkem768x25519plus`)](2026-12-27-vless-encryption.md) | done |
-| [2026-12-30 layered MP-BGP router (`sdk/kerlico/bgp`) and Nitrogen TCP link module (`kerlico/nitrogen`)](2026-12-30-bgp-and-nitrogen-enterprise-mesh.md) | proposed |
+| [2026-12-30 Nitrogen encrypted peer links and MP-BGP routing](2026-12-30-bgp-and-nitrogen-enterprise-mesh.md) | done |

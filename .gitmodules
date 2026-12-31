@@ -22,3 +22,6 @@
 [submodule "protocols/openvpn"]
 	path = protocols/openvpn
 	url = https://github.com/kerlico/openvpn.git
+[submodule "protocols/nitrogen"]
+	path = protocols/nitrogen
+	url = https://github.com/kerlico/nitrogen.git
