@@ -7,6 +7,7 @@
 #include "kerlico/bgp/tun.hpp"
 #include "kerlico/ip_stack/ip_stack.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>

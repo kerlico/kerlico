@@ -36,7 +36,7 @@ bool set_nonblock_cloexec(int fd) noexcept {
     return true;
 }
 
-void set_cloexec_only(int fd) noexcept {
+[[maybe_unused]] void set_cloexec_only(int fd) noexcept {
     const int fdfl = ::fcntl(fd, F_GETFD, 0);
     if (fdfl >= 0) (void)::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
 }
