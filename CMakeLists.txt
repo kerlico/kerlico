@@ -1,7 +1,7 @@
 # Kerlico main repository: the SDK, the server assembly and one git submodule
 # per protocol under protocols/. Builds the full `kerlico-server`.
 # See docs/architecture.md §5.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 include(sdk/cmake/KerlicoVersion.cmake)
 project(kerlico VERSION ${KERLICO_SDK_VERSION} LANGUAGES C CXX)
 if(DEFINED KERLICO_SERVER_VERSION)
@@ -9,7 +9,8 @@ if(DEFINED KERLICO_SERVER_VERSION)
 endif()
 
 include(sdk/cmake/KerlicoDefaults.cmake)
-set(KERLICO_SDK_TESTS ON CACHE BOOL "" FORCE)
+option(KERLICO_BUILD_TESTS "Build Kerlico tests" ON)
+set(KERLICO_SDK_TESTS ${KERLICO_BUILD_TESTS} CACHE BOOL "" FORCE)
 add_subdirectory(sdk)
 
 # Protocol modules, in registry order. Each entry is a submodule that also
@@ -30,15 +31,17 @@ kerlico_add_module_registry()
 kerlico_add_server_executable(kerlico-server-bin OUTPUT_NAME kerlico-server)
 
 # Integration tests over the assembled server.
-if(KERLICO_WITH_SOCKS AND KERLICO_WITH_SHADOWSOCKS)
-  kerlico_add_test(server SOURCES tests/server.cpp LIBS kerlico-server kerlico-modules)
-endif()
-if(KERLICO_WITH_SOCKS)
-  kerlico_add_test(api SOURCES tests/api.cpp LIBS kerlico-server kerlico-modules kerlico-lshpack)
-endif()
-if(KERLICO_WITH_NITROGEN AND KERLICO_WITH_VLESS)
-  kerlico_add_test(bgp_nitrogen_mesh
-    SOURCES tests/bgp_nitrogen_mesh.cpp
-    LIBS kerlico-server kerlico-modules)
-  set_tests_properties(bgp_nitrogen_mesh PROPERTIES TIMEOUT 60)
+if(KERLICO_BUILD_TESTS)
+  if(KERLICO_WITH_SOCKS AND KERLICO_WITH_SHADOWSOCKS)
+    kerlico_add_test(server SOURCES tests/server.cpp LIBS kerlico-server kerlico-modules)
+  endif()
+  if(KERLICO_WITH_SOCKS)
+    kerlico_add_test(api SOURCES tests/api.cpp LIBS kerlico-server kerlico-modules kerlico-lshpack)
+  endif()
+  if(KERLICO_WITH_NITROGEN AND KERLICO_WITH_VLESS)
+    kerlico_add_test(bgp_nitrogen_mesh
+      SOURCES tests/bgp_nitrogen_mesh.cpp
+      LIBS kerlico-server kerlico-modules)
+    set_tests_properties(bgp_nitrogen_mesh PROPERTIES TIMEOUT 60)
+  endif()
 endif()

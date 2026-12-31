@@ -868,11 +868,11 @@ int main() {
           "bgp": { "asn": 65001, "routerId": "10.0.0.1" }
         })"));
         assert(rejected(R"({
-          "inbounds": [{ "tag": "n1", "protocol": "socks", "listen": "127.0.0.1", "port": 1080, "outbound": "overlay" }]
+          "inbounds": [{ "tag": "n1", "protocol": "p", "listen": "127.0.0.1", "port": 1080, "outbound": "overlay" }]
         })"));
         // Port forward colliding with inbound port.
         assert(rejected(R"({
-          "inbounds": [{ "tag": "n1", "protocol": "socks", "listen": "127.0.0.1", "port": 20010 }],
+          "inbounds": [{ "tag": "n1", "protocol": "p", "listen": "127.0.0.1", "port": 20010 }],
           "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": "20000-20020", "target": "10.2.0.1" }],
           "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
         })"));
@@ -941,6 +941,109 @@ int main() {
         assert(rejected(R"({
           "inbounds": [],
           "links": { "l": { "protocol": "p", "mode": "listen", "listen": "0.0.0.0", "port": 4500, "allowFrom": ["not-an-ip"] } }
+        })"));
+    }
+
+    // 9. P2P IPv6 `listen` / `bindAddress` validation and `::ffff:` IPv4-mapped bogon handling.
+    {
+        // P2P listen link with IPv6 `listen` populates `bind_address_v6` / `bind_port_v6`
+        // rather than passing an IPv6 string in `bind_address` that would fall back to `0.0.0.0`.
+        auto p2p_v6 = ok(R"({
+          "inbounds": [],
+          "links": {
+            "v6-listen": {
+              "protocol": "p",
+              "mode": "listen",
+              "listen": "::1",
+              "port": 24600,
+              "p2p": {
+                "assistAddress": "2001:db8::10",
+                "assistPort": 19443,
+                "secretFile": "/tmp/p2p.key",
+                "rendezvousId": "00112233445566778899aabbccddeeff"
+              }
+            }
+          }
+        })");
+        assert(p2p_v6.has_value() && p2p_v6->links.size() == 1);
+        assert(p2p_v6->links[0].listen == "::1");
+        assert(p2p_v6->links[0].p2p.has_value());
+        assert(p2p_v6->links[0].p2p->bind_address_v6 == "::1");
+        assert(p2p_v6->links[0].p2p->bind_port_v6 == 24600);
+        assert(p2p_v6->links[0].p2p->bind_address == "127.0.0.1");
+
+        // Reject IPv6 string in `p2p.bindAddress` (must use `bindAddressV6`) and IPv6 `listen`
+        // when `p2p.enableIpv6` is `false`.
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "bad-b4": {
+              "protocol": "p", "mode": "dial",
+              "p2p": {
+                "assistAddress": "1.2.3.4", "assistPort": 19443, "secretFile": "/tmp/k",
+                "rendezvousId": "00112233445566778899aabbccddeeff",
+                "bindAddress": "2001:db8::1"
+              }
+            }
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "bad-v6-disabled": {
+              "protocol": "p", "mode": "listen", "listen": "::1", "port": 24600,
+              "p2p": {
+                "assistAddress": "1.2.3.4", "assistPort": 19443, "secretFile": "/tmp/k",
+                "rendezvousId": "00112233445566778899aabbccddeeff",
+                "enableIpv6": false
+              }
+            }
+          }
+        })"));
+
+        // Reject `::ffff:` IPv4-mapped bogons across peers, targets, and IPv6-only fields,
+        // and catch collisions when `::ffff:127.0.0.1` overlaps IPv4 `0.0.0.0` / `127.0.0.1`.
+        assert(rejected(R"({
+          "inbounds": [],
+          "bgp": {
+            "asn": 65001, "routerId": "10.0.0.1",
+            "externalNeighbors": [{
+              "address": "::ffff:0.0.0.0", "remoteAsn": 65002,
+              "allowInPrefixes": [], "allowOutPrefixes": []
+            }]
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.2.3.4", "port": 4500 } },
+          "bgp": {
+            "asn": 65001, "routerId": "10.0.0.1",
+            "neighbors": [{
+              "link": "a", "remoteAsn": 65002, "nextHopV6": "::ffff:0.0.0.0",
+              "allowInPrefixes": [], "allowOutPrefixes": []
+            }]
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": 8080, "target": "::ffff:127.0.0.1" }],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": 8080, "target": "::ffff:169.254.1.1" }],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
+        })"));
+        assert(rejected(R"({
+          "api": { "listen": "::ffff:127.0.0.1", "port": 18080 },
+          "inbounds": [{ "tag": "n1", "protocol": "p", "listen": "0.0.0.0", "port": 18080 }]
+        })"));
+        // Dual-stack `p2pAssist` (`::` + `dualStack: true`) collides with `0.0.0.0` `forwards` TCP.
+        assert(rejected(R"({
+          "inbounds": [],
+          "p2pAssist": { "enabled": true, "listen": "0:0:0:0:0:0:0:0", "port": 19443, "secretFile": "/tmp/k", "dualStack": true },
+          "forwards": [{ "tag": "f1", "listen": "0.0.0.0", "ports": "19440-19450", "transport": "tcp", "target": "10.2.0.1" }],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
         })"));
     }
 

@@ -17,15 +17,16 @@ public:
     [[nodiscard]] bool open() noexcept;
     void signal() noexcept;
     void reset() noexcept;
-    int fd() const noexcept { return reader_; }
+    int fd() const noexcept { return reader_.load(std::memory_order_acquire); }
 
     // 1 for readable, 0 for timeout, -1 for stop or error. Stop wins ties.
     int wait_readable(int fd, int timeout_ms = -1) const noexcept;
 
 private:
-    int reader_{-1};
-    int writer_{-1};
+    std::atomic<int> reader_{-1};
+    std::atomic<int> writer_{-1};
     std::atomic<bool> signaled_{false};
+    mutable std::atomic<bool> gate_{false};
 };
 
 // Both helpers borrow the listener. Prepare it once before launching acceptors.

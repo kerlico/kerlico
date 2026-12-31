@@ -1,4 +1,5 @@
 #include "kerlico/dns/dns.hpp"
+#include "kerlico/module/module.cpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -6,8 +7,12 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <latch>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sstream>
+#include <stdexcept>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -485,6 +490,352 @@ int main() {
         assert(ip_c == ip_b);  // Evicted B, not A!
         assert(lru_pool.restore(ip_a) == std::string("a.lru.test"));
         assert(lru_pool.restore(ip_c) == std::string("c.lru.test"));
+    }
+
+    // 8. modjson::pem_or_file, split_host_port (unbracketed IPv6), and u16 (negative int).
+    {
+        assert(modjson::pem_or_file("").empty());
+        const std::string inline_pem =
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        assert(modjson::pem_or_file(inline_pem) == inline_pem);
+
+        auto expect_pem_throw = [](const std::string& arg) {
+            bool threw = false;
+            try {
+                (void)modjson::pem_or_file(arg);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            assert(threw);
+        };
+        // Missing file, path embedding "-----BEGIN" mid-string, directory, and 0-byte file must throw.
+        expect_pem_throw("/tmp/kerlico-missing-ca-file-987654.pem");
+        expect_pem_throw("/tmp/kerlico-fake-----BEGIN-path.pem");
+        expect_pem_throw("/tmp");
+
+        const std::string empty_file =
+            "/tmp/kerlico-empty-pem-" + std::to_string(::getpid()) + ".pem";
+        const std::string valid_file =
+            "/tmp/kerlico-valid-pem-" + std::to_string(::getpid()) + ".pem";
+        {
+            std::ofstream ofs(empty_file, std::ios::binary | std::ios::trunc);
+        }
+        expect_pem_throw(empty_file);
+        ::unlink(empty_file.c_str());
+
+        {
+            std::ofstream ofs(valid_file, std::ios::binary | std::ios::trunc);
+            ofs << inline_pem;
+        }
+        assert(modjson::pem_or_file(valid_file) == inline_pem);
+        ::unlink(valid_file.c_str());
+
+        std::string host = "untouched";
+        uint16_t port = 777;
+        assert(!modjson::split_host_port("2001:db8::1", host, port));
+        assert(host == "untouched" && port == 777);
+        assert(!modjson::split_host_port("::1", host, port));
+        assert(modjson::split_host_port("[2001:db8::1]:8443", host, port));
+        assert(host == "2001:db8::1" && port == 8443);
+        assert(modjson::split_host_port("example.com:443", host, port));
+        assert(host == "example.com" && port == 443);
+
+        assert(modjson::u16(json::parse(R"({"port": -1})"), "port", 443) == 443);
+        assert(modjson::u16(json{{"port", -42}}, "port", 443) == 443);
+        assert(modjson::u16(json{{"port", "-1"}}, "port", 443) == 443);
+        assert(modjson::u16(json{{"port", 8080}}, "port", 443) == 8080);
+    }
+
+    // 9. RFC 1035 wire name limits (>253B, embedded '\0' / '.', ptr < 12, ancount = 65535).
+    {
+        // >253B domain name must be rejected by build_query, parse_response, and DnsListener.
+        const std::string l63(63, 'x');
+        const std::string over_253 = l63 + "." + l63 + "." + l63 + "." + std::string(62, 'y');
+        assert(over_253.size() == 254);
+        assert(!dns_wire::build_query(0x1111, over_253, dns_wire::kTypeA).has_value());
+
+        // Hand-craft a >253B wire query (four 63B labels + 5B label = 260B domain).
+        std::vector<uint8_t> over_wire = {0x11, 0x12, 0x01, 0x00, 0x00, 0x01,
+                                          0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        for (int i = 0; i < 4; ++i) {
+            over_wire.push_back(63);
+            over_wire.insert(over_wire.end(), 63, 'a');
+        }
+        over_wire.insert(over_wire.end(), {5, 'b', 'c', 'd', 'e', 'f', 0, 0, 1, 0, 1});
+
+        auto fcfg = DnsConfig::parse(R"({ "fakedns": true, "hosts": { "static.test": "10.0.0.9" } })",
+                                     error);
+        assert(fcfg.has_value());
+        auto fres = std::make_shared<DnsResolver>(*fcfg);
+        DnsListener flistener(fres);
+        assert(flistener.start("127.0.0.1", 0));
+        uint16_t fport = flistener.bound_udp_port();
+
+        // >253B wire query to DnsListener over TCP must be rejected (connection closed, no reply).
+        assert(!dns_wire::native_exchange("127.0.0.1", fport, Transport::Tcp,
+                                          over_wire.data(), over_wire.size(), 300).has_value());
+
+        // Embedded '\0' inside a wire label must be rejected by both DnsListener and parse_response.
+        const uint8_t nul_label_q[] = {
+            0x22, 0x33, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            5, 'a', 'b', '\0', 'c', 'd', 4, 't', 'e', 's', 't', 0,
+            0, 1, 0, 1
+        };
+        assert(!dns_wire::native_exchange("127.0.0.1", fport, Transport::Tcp,
+                                          nul_label_q, sizeof(nul_label_q), 300).has_value());
+        const uint8_t nul_label_resp[] = {
+            0x22, 0x33, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            5, 'a', 'b', '\0', 'c', 'd', 4, 't', 'e', 's', 't', 0,
+            0, 1, 0, 1,
+            0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 1
+        };
+        assert(!dns_wire::parse_response(nul_label_resp, sizeof(nul_label_resp), 0x2233,
+                                         std::string("ab\0cd.test", 10),
+                                         dns_wire::kTypeA).has_value());
+
+        // Embedded '.' inside a single wire label (\x0bstatic.test\x00) must NOT spoof static.test.
+        const uint8_t dot_label_q[] = {
+            0x22, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            11, 's', 't', 'a', 't', 'i', 'c', '.', 't', 'e', 's', 't', 0,
+            0, 1, 0, 1
+        };
+        assert(!dns_wire::native_exchange("127.0.0.1", fport, Transport::Tcp,
+                                          dot_label_q, sizeof(dot_label_q), 300).has_value());
+        flistener.stop();
+
+        // Compression pointer ptr < 12 (0xC0 0x04 into 12B DNS header) must be rejected.
+        const uint8_t hdr_ptr_resp[] = {
+            0x33, 0x44, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            1, 'a', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1,
+            0xC0, 0x04, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 2
+        };
+        assert(!dns_wire::parse_response(hdr_ptr_resp, sizeof(hdr_ptr_resp), 0x3344,
+                                         "a.test", dns_wire::kTypeA).has_value());
+
+        // ancount = 65535 on a short packet must reject cleanly without amplification.
+        const uint8_t huge_ancount_resp[] = {
+            0x33, 0x45, 0x81, 0x80, 0x00, 0x01, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+            1, 'a', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1
+        };
+        assert(!dns_wire::parse_response(huge_ancount_resp, sizeof(huge_ancount_resp), 0x3345,
+                                         "a.test", dns_wire::kTypeA).has_value());
+    }
+
+    // 10. EDNS0 12-bit Extended RCODE BADVERS (16) must not be treated as NOERROR or cached.
+    {
+        std::atomic<int> calls{0};
+        auto cfg = DnsConfig::parse(R"({
+          "queryStrategy": "UseIPv4",
+          "servers": [{ "address": "198.51.100.10", "port": 53 }]
+        })", error);
+        assert(cfg.has_value());
+        DnsResolver resolver(*cfg);
+        resolver.set_exchange_fn(
+            [&](const DnsUpstream&, Transport, const uint8_t* q,
+                size_t len) -> std::optional<std::vector<uint8_t>> {
+                int c = calls.fetch_add(1) + 1;
+                size_t pos = 12;
+                while (pos < len && q[pos] != 0) pos += 1 + q[pos];
+                size_t qend = pos + 5;
+                std::vector<uint8_t> resp;
+                resp.push_back(q[0]);
+                resp.push_back(q[1]);
+                if (c == 1) {
+                    // Header RCODE=0, ANCOUNT=0, ARCOUNT=1 with OPT ext_rcode=1 -> BADVERS (16).
+                    resp.insert(resp.end(), {0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 1});
+                    resp.insert(resp.end(), q + 12, q + qend);
+                    resp.insert(resp.end(),
+                                {0x00, 0x00, 0x29, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+                    return resp;
+                }
+                resp.insert(resp.end(), {0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0});
+                resp.insert(resp.end(), q + 12, q + qend);
+                resp.insert(resp.end(),
+                            {0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 77});
+                return resp;
+            });
+
+        auto first = resolver.resolve("badvers.example.test");
+        assert(first.empty());
+        assert(calls.load() == 1);
+
+        // Because BADVERS (16) was NOT cached as NODATA, the second resolve queries upstream again.
+        auto second = resolver.resolve("badvers.example.test");
+        assert(second.v4.size() == 1 && second.v4[0] == "203.0.113.77");
+        assert(calls.load() == 2);
+    }
+
+    // 11. DnsResolver::invalidate() generation epoch prevents in-flight stale cache overwrite.
+    {
+        auto cfg = DnsConfig::parse(R"({
+          "queryStrategy": "UseIPv4",
+          "servers": [{ "address": "198.51.100.20", "port": 53 }]
+        })", error);
+        assert(cfg.has_value());
+        DnsResolver resolver(*cfg);
+        std::atomic<int> calls{0};
+        std::latch in_flight(1);
+        std::latch invalidated(1);
+
+        resolver.set_exchange_fn(
+            [&](const DnsUpstream&, Transport, const uint8_t* q,
+                size_t len) -> std::optional<std::vector<uint8_t>> {
+                int c = calls.fetch_add(1) + 1;
+                size_t pos = 12;
+                while (pos < len && q[pos] != 0) pos += 1 + q[pos];
+                size_t qend = pos + 5;
+                if (c == 1) {
+                    in_flight.count_down();
+                    invalidated.wait();
+                }
+                uint8_t last_octet = (c == 1) ? 10 : 20;
+                std::vector<uint8_t> resp;
+                resp.push_back(q[0]);
+                resp.push_back(q[1]);
+                resp.insert(resp.end(), {0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0});
+                resp.insert(resp.end(), q + 12, q + qend);
+                // 300s TTL
+                resp.insert(resp.end(),
+                            {0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0x01, 0x2C, 0, 4,
+                             198, 51, 100, last_octet});
+                return resp;
+            });
+
+        std::thread inflight_worker([&]() {
+            auto r = resolver.resolve("epoch.ddns.test");
+            assert(r.v4.size() == 1 && r.v4[0] == "198.51.100.10");
+        });
+        in_flight.wait();
+        resolver.invalidate("epoch.ddns.test");
+        invalidated.count_down();
+        inflight_worker.join();
+
+        // Next resolve MUST NOT see stale 198.51.100.10 in cache; must fetch 198.51.100.20.
+        auto fresh = resolver.resolve("epoch.ddns.test");
+        assert(fresh.v4.size() == 1 && fresh.v4[0] == "198.51.100.20");
+        assert(calls.load() == 2);
+    }
+
+    // 12. FakeDNS 5s wire TTL, unmapped 198.18.x.x / fc00::/18 / ::ffff:198.18.0.0/111 rejection,
+    //     and IPv4-mapped IPv6 FakeIP normalization.
+    {
+        auto cfg = DnsConfig::parse(R"({
+          "fakedns": true,
+          "hosts": { "mapped.fake.test": "203.0.113.88" }
+        })", error);
+        assert(cfg.has_value());
+        auto resolver = std::make_shared<DnsResolver>(*cfg);
+        DnsListener listener(resolver);
+        assert(listener.start("127.0.0.1", 0));
+        uint16_t lport = listener.bound_udp_port();
+
+        auto q = dns_wire::build_query(0x5566, "ttl5.fake.test", dns_wire::kTypeA, false);
+        assert(q.has_value());
+        auto raw = dns_wire::native_exchange("127.0.0.1", lport, Transport::Udp,
+                                             q->data(), q->size());
+        assert(raw.has_value() && raw->size() >= q->size() + 16);
+        // Answer RR starts right after question (`q->size()`): 2B name ptr + 2B type + 2B class + 4B TTL.
+        const size_t ttl_off = q->size() + 6;
+        const uint32_t wire_ttl = (uint32_t((*raw)[ttl_off]) << 24) |
+                                  (uint32_t((*raw)[ttl_off + 1]) << 16) |
+                                  (uint32_t((*raw)[ttl_off + 2]) << 8) |
+                                  uint32_t((*raw)[ttl_off + 3]);
+        assert(wire_ttl == 5);
+        listener.stop();
+
+        // Pool membership & normalization for ::ffff:198.18.0.0/111.
+        assert(FakeDnsPool::is_in_fake_pool("::ffff:198.18.0.1"));
+        assert(FakeDnsPool::is_in_fake_pool("::FFFF:198.19.255.254"));
+        assert(FakeDnsPool::is_in_fake_pool("0:0:0:0:0:ffff:198.18.1.2"));
+        assert(!FakeDnsPool::is_in_fake_pool("::ffff:203.0.113.1"));
+
+        // Unmapped FakeIPs in 198.18.0.0/15, fc00::/18, and ::ffff:198.18.0.0/111 must be rejected!
+        assert(resolver->resolve("198.18.99.99").empty());
+        assert(resolver->resolve("198.19.42.1").empty());
+        assert(resolver->resolve("fc00::9999").empty());
+        assert(resolver->resolve("::ffff:198.18.99.99").empty());
+
+        // Mapped FakeIP resolves via both IPv4 and IPv4-mapped IPv6 forms.
+        std::string mapped_v4 = resolver->fake_pool().allocate_v4("mapped.fake.test");
+        assert(resolver->restore_fake_ip("::ffff:" + mapped_v4) ==
+               std::string("mapped.fake.test"));
+        auto r_v4 = resolver->resolve(mapped_v4);
+        assert(r_v4.v4.size() == 1 && r_v4.v4[0] == "203.0.113.88");
+        auto r_v4mapped = resolver->resolve("::ffff:" + mapped_v4);
+        assert(r_v4mapped.v4.size() == 1 && r_v4mapped.v4[0] == "203.0.113.88");
+    }
+
+    // 13. /etc/hosts precedence / OS fallback even when upstream returns NXDOMAIN,
+    //     and DnsListener bounded TCP client concurrency.
+    {
+        // Discover any non-localhost entry in /etc/hosts if present on this system.
+        std::string etc_host;
+        std::string etc_ip;
+        {
+            std::ifstream in("/etc/hosts");
+            std::string line;
+            while (std::getline(in, line)) {
+                size_t h = line.find('#');
+                if (h != std::string::npos) line.resize(h);
+                std::istringstream iss(line);
+                std::string ip, alias;
+                if (!(iss >> ip) || dns_wire::ip_literal_family(ip) == 0) continue;
+                while (iss >> alias) {
+                    std::string norm = dns_wire::normalize_host(alias);
+                    if (!norm.empty() && norm != "localhost") {
+                        etc_host = norm;
+                        etc_ip = ip;
+                        break;
+                    }
+                }
+                if (!etc_host.empty()) break;
+            }
+        }
+        if (!etc_host.empty()) {
+            DnsConfig cfg;
+            DnsResolver resolver(cfg);
+            std::atomic<int> wire_calls{0};
+            resolver.set_exchange_fn(
+                [&](const DnsUpstream&, Transport, const uint8_t* q,
+                    size_t len) -> std::optional<std::vector<uint8_t>> {
+                    wire_calls.fetch_add(1);
+                    size_t pos = 12;
+                    while (pos < len && q[pos] != 0) pos += 1 + q[pos];
+                    size_t qend = pos + 5;
+                    std::vector<uint8_t> resp;
+                    resp.push_back(q[0]);
+                    resp.push_back(q[1]);
+                    // RCODE = 3 (NXDOMAIN)
+                    resp.insert(resp.end(), {0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0});
+                    resp.insert(resp.end(), q + 12, q + qend);
+                    return resp;
+                });
+            auto resolved_etc = resolver.resolve(etc_host);
+            assert(!resolved_etc.empty());
+            assert(wire_calls.load() == 0);
+        }
+
+        // DnsListener overload cap (>64 idle TCP sockets): excess sockets are dropped
+        // immediately without exhausting threads, and stop() joins cleanly.
+        auto lcfg = DnsConfig::parse(R"({ "fakedns": true })", error);
+        assert(lcfg.has_value());
+        auto lres = std::make_shared<DnsResolver>(*lcfg);
+        DnsListener listener(lres);
+        assert(listener.start("127.0.0.1", 0));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(listener.bound_tcp_port());
+        std::vector<int> fds;
+        for (int i = 0; i < 80; ++i) {
+            int s = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (s >= 0) {
+                (void)::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+                fds.push_back(s);
+            }
+        }
+        listener.stop();
+        for (int s : fds) ::close(s);
     }
 
     std::printf("dns tests ok\n");

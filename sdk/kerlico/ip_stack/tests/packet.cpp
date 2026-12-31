@@ -388,7 +388,882 @@ static void check_sack_fast_retransmit() {
     stack.close_all();
 }
 
+struct ParsedOutTcp {
+    uint16_t sport{0};
+    uint16_t dport{0};
+    uint32_t seq{0};
+    uint32_t ack{0};
+    uint8_t flags{0};
+    uint16_t window{0};
+    size_t payload_len{0};
+    const uint8_t* payload{nullptr};
+};
+
+static ParsedOutTcp parse_out_v4_tcp(const std::vector<uint8_t>& p) {
+    assert(p.size() >= 40);
+    const size_t ihl = static_cast<size_t>(p[0] & 0x0Fu) * 4;
+    assert(ihl >= 20 && p.size() >= ihl + 20);
+    const uint8_t* tcp = p.data() + ihl;
+    const size_t tcp_hdr_len = static_cast<size_t>((tcp[12] >> 4) & 0x0Fu) * 4;
+    assert(tcp_hdr_len >= 20 && p.size() >= ihl + tcp_hdr_len);
+    ParsedOutTcp out;
+    out.sport = static_cast<uint16_t>((uint16_t(tcp[0]) << 8) | tcp[1]);
+    out.dport = static_cast<uint16_t>((uint16_t(tcp[2]) << 8) | tcp[3]);
+    out.seq = (uint32_t(tcp[4]) << 24) | (uint32_t(tcp[5]) << 16) |
+              (uint32_t(tcp[6]) << 8) | tcp[7];
+    out.ack = (uint32_t(tcp[8]) << 24) | (uint32_t(tcp[9]) << 16) |
+              (uint32_t(tcp[10]) << 8) | tcp[11];
+    out.flags = tcp[13];
+    out.window = static_cast<uint16_t>((uint16_t(tcp[14]) << 8) | tcp[15]);
+    out.payload_len = p.size() - ihl - tcp_hdr_len;
+    out.payload = tcp + tcp_hdr_len;
+    return out;
+}
+
+// 1. Out-of-window SEG.SEQ in SynReceived and Established must emit a duplicate ACK
+//    and be dropped without transitioning SynReceived -> Established or zeroing peer_wnd_.
+static void check_out_of_window_seq_preserves_peer_wnd() {
+    const auto client_ip = *IpAddr::parse("192.0.2.10");
+    const auto server_ip = *IpAddr::parse("198.51.100.20");
+    constexpr uint16_t kClientPort = 41000;
+    constexpr uint16_t kServerPort = 443;
+
+    uint32_t server_iss = 0;
+    size_t dup_acks = 0;
+    size_t tx_bytes = 0;
+    bool closing = false;
+    std::shared_ptr<TunnelStream> accepted;
+
+    UserSpaceStack stack(
+        1400,
+        [&](uint64_t peer, std::vector<uint8_t> p) {
+            assert(peer == 1);
+            auto t = parse_out_v4_tcp(p);
+            if (!closing) {
+                assert(!(t.flags & 0x04u));
+            }
+            if ((t.flags & 0x12u) == 0x12u) {
+                server_iss = t.seq;
+            } else if ((t.flags & 0x10u) && !(t.flags & 0x04u) && t.payload_len == 0) {
+                assert(t.ack == 1001);
+                ++dup_acks;
+            } else if (t.payload_len > 0) {
+                tx_bytes += t.payload_len;
+            }
+        },
+        [&](uint64_t, auto, std::shared_ptr<TunnelStream> s) {
+            accepted = std::move(s);
+        });
+
+    const std::vector<uint8_t> syn_opts = {2, 4, 0x05, 0x50, 1, 3, 3, 7};
+    auto syn = build_tcp_ip_packet(client_ip, kClientPort, server_ip, kServerPort,
+                                   /*seq=*/1000, /*ack=*/0, /*flags=*/0x02,
+                                   /*window=*/65535, syn_opts, nullptr, 0);
+    stack.receive_ip_packet(1, syn.data(), syn.size());
+    assert(server_iss != 0 && !accepted);
+
+    // Out-of-window ACKs with window=0 in SynReceived (before rcv_nxt_ and past rcv_nxt_+rcv_wnd_).
+    for (uint32_t bad_seq : {1000u, 1001u + 20u * 1024u * 1024u}) {
+        auto bad_ack = build_tcp_ip_packet(client_ip, kClientPort, server_ip, kServerPort,
+                                           bad_seq, server_iss + 1, /*flags=*/0x10,
+                                           /*window=*/0, {}, nullptr, 0);
+        stack.receive_ip_packet(1, bad_ack.data(), bad_ack.size());
+    }
+    assert(!accepted && dup_acks == 2);
+
+    // Legitimate 3rd-handshake ACK transitions to Established with open scaled window (512 << 7 = 64 KiB).
+    auto good_ack = build_tcp_ip_packet(client_ip, kClientPort, server_ip, kServerPort,
+                                        /*seq=*/1001, server_iss + 1, /*flags=*/0x10,
+                                        /*window=*/512, {}, nullptr, 0);
+    stack.receive_ip_packet(1, good_ack.data(), good_ack.size());
+    assert(accepted != nullptr);
+
+    // Spoofed/stale out-of-window ACKs with window=0 in Established MUST NOT freeze peer_wnd_.
+    dup_acks = 0;
+    for (uint32_t bad_seq : {1000u, 1001u + 16u * 1024u * 1024u}) {
+        auto spoof_zero = build_tcp_ip_packet(client_ip, kClientPort, server_ip, kServerPort,
+                                              bad_seq, server_iss + 1, /*flags=*/0x10,
+                                              /*window=*/0, {}, nullptr, 0);
+        stack.receive_ip_packet(1, spoof_zero.data(), spoof_zero.size());
+    }
+    assert(dup_acks == 2);
+
+    // Writing 16 KiB must transmit all 16 KiB immediately (not stall at 1-byte zero-window probe).
+    std::vector<uint8_t> body(16384, 0x7B);
+    assert(accepted->write(body.data(), body.size()) == body.size());
+    assert(tx_bytes == body.size());
+
+    closing = true;
+    accepted->abort();
+    stack.close_all();
+}
+
+// 2. SynSent rejects ACK-less or out-of-range RST (RFC 9293 §3.10.7.3), and Established
+//    requires exact seg.seq == rcv_nxt_ for RST while sending rate-limited Challenge ACKs
+//    on in-window non-exact RSTs (RFC 5961 §3.2).
+static void check_blind_rst_protection() {
+    const auto local_ip = *IpAddr::parse("10.10.0.1");
+    const auto remote_ip = *IpAddr::parse("10.30.0.1");
+    constexpr uint16_t kRemotePort = 9102;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    uint16_t client_port = 0;
+    uint32_t client_iss = 0;
+    bool syn_seen = false;
+    size_t challenge_acks = 0;
+
+    UserSpaceStack stack(
+        1400,
+        [&](uint64_t peer, std::vector<uint8_t> p) {
+            assert(peer == 0);
+            auto t = parse_out_v4_tcp(p);
+            std::lock_guard lock(mu);
+            if ((t.flags & 0x02u) && !(t.flags & 0x10u)) {
+                client_port = t.sport;
+                client_iss = t.seq;
+                syn_seen = true;
+                cv.notify_all();
+            } else if ((t.flags & 0x10u) && !(t.flags & 0x04u) && t.payload_len == 0) {
+                ++challenge_acks;
+                cv.notify_all();
+            }
+        },
+        nullptr);
+
+    std::shared_ptr<TunnelStream> conn;
+    std::thread dialer([&] {
+        conn = stack.dial_tcp(local_ip, remote_ip, kRemotePort, 3000);
+    });
+
+    {
+        std::unique_lock lock(mu);
+        assert(cv.wait_for(lock, std::chrono::seconds(2), [&] { return syn_seen; }));
+    }
+
+    // Inject ACK-less blind RST and out-of-range RST|ACKs while in SynSent.
+    auto rst_no_ack = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                          /*seq=*/5000, /*ack=*/0, /*flags=*/0x04,
+                                          /*window=*/0, {}, nullptr, 0);
+    stack.receive_ip_packet(0, rst_no_ack.data(), rst_no_ack.size());
+
+    auto rst_low_ack = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                           /*seq=*/5000, /*ack=*/client_iss - 1, /*flags=*/0x14,
+                                           /*window=*/0, {}, nullptr, 0);
+    stack.receive_ip_packet(0, rst_low_ack.data(), rst_low_ack.size());
+
+    auto rst_high_ack = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                            /*seq=*/5000, /*ack=*/client_iss + 2, /*flags=*/0x14,
+                                            /*window=*/0, {}, nullptr, 0);
+    stack.receive_ip_packet(0, rst_high_ack.data(), rst_high_ack.size());
+
+    // Connection must still be alive in SynSent and complete on valid SYN|ACK.
+    auto synack = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                      /*seq=*/7000, /*ack=*/client_iss + 1, /*flags=*/0x12,
+                                      /*window=*/65535, {}, nullptr, 0);
+    stack.receive_ip_packet(0, synack.data(), synack.size());
+    dialer.join();
+    assert(conn != nullptr);
+
+    {
+        std::lock_guard lock(mu);
+        challenge_acks = 0;
+    }
+
+    // Out-of-window RST in Established is silently dropped.
+    auto oow_rst = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                       /*seq=*/7001 + 16u * 1024u * 1024u, /*ack=*/0,
+                                       /*flags=*/0x04, /*window=*/0, {}, nullptr, 0);
+    stack.receive_ip_packet(0, oow_rst.data(), oow_rst.size());
+    {
+        std::lock_guard lock(mu);
+        assert(challenge_acks == 0);
+    }
+
+    // In-window non-exact RSTs trigger rate-limited Challenge ACKs without aborting.
+    for (int i = 0; i < 6; ++i) {
+        auto inw_rst = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                           /*seq=*/7001 + 100, /*ack=*/0,
+                                           /*flags=*/0x04, /*window=*/0, {}, nullptr, 0);
+        stack.receive_ip_packet(0, inw_rst.data(), inw_rst.size());
+    }
+    {
+        std::lock_guard lock(mu);
+        assert(challenge_acks >= 1 && challenge_acks <= 2);
+    }
+
+    // Connection remains usable after blind RST attempts.
+    const uint8_t msg = 0x42;
+    auto data_pkt = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                        /*seq=*/7001, /*ack=*/client_iss + 1,
+                                        /*flags=*/0x18, /*window=*/65535, {}, &msg, 1);
+    stack.receive_ip_packet(0, data_pkt.data(), data_pkt.size());
+    uint8_t got = 0;
+    assert(conn->read(&got, 1) == 1 && got == 0x42);
+
+    // Exact seg.seq == rcv_nxt_ (7002) RST tears down the connection immediately.
+    auto exact_rst = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                         /*seq=*/7002, /*ack=*/0,
+                                         /*flags=*/0x04, /*window=*/0, {}, nullptr, 0);
+    stack.receive_ip_packet(0, exact_rst.data(), exact_rst.size());
+    assert(stack.active_tcp_count() == 0);
+    bool threw = false;
+    try {
+        (void)conn->read(&got, 1);
+    } catch (const kerlico::OpenError&) {
+        threw = true;
+    }
+    assert(threw);
+    stack.close_all();
+}
+
+// 3. Established active-open client re-ACKs a retransmitted SYN|ACK when the initial
+//    3rd-handshake ACK was lost in transit.
+static void check_established_reacks_retransmitted_synack() {
+    const auto local_ip = *IpAddr::parse("10.10.0.1");
+    const auto remote_ip = *IpAddr::parse("10.30.0.1");
+    constexpr uint16_t kRemotePort = 9103;
+
+    std::mutex mu;
+    uint16_t client_port = 0;
+    uint32_t client_iss = 0;
+    std::vector<ParsedOutTcp> acks;
+
+    UserSpaceStack* stack_ptr = nullptr;
+    UserSpaceStack stack(
+        1400,
+        [&](uint64_t peer, std::vector<uint8_t> p) {
+            assert(peer == 0);
+            auto t = parse_out_v4_tcp(p);
+            if ((t.flags & 0x02u) && !(t.flags & 0x10u)) {
+                {
+                    std::lock_guard lock(mu);
+                    client_port = t.sport;
+                    client_iss = t.seq;
+                }
+                const std::vector<uint8_t> opts = {2, 4, 0x05, 0x50, 1, 3, 3, 7};
+                auto synack = build_tcp_ip_packet(
+                    remote_ip, kRemotePort, local_ip, t.sport,
+                    /*seq=*/9500, /*ack=*/t.seq + 1, /*flags=*/0x12,
+                    /*window=*/65535, opts, nullptr, 0);
+                std::thread([stack_ptr, pkt = std::move(synack)]() {
+                    stack_ptr->receive_ip_packet(0, pkt.data(), pkt.size());
+                }).detach();
+                return;
+            }
+            if ((t.flags & 0x10u) && t.payload_len == 0 && !(t.flags & 0x04u)) {
+                std::lock_guard lock(mu);
+                acks.push_back(t);
+            }
+        },
+        nullptr);
+    stack_ptr = &stack;
+
+    auto conn = stack.dial_tcp(local_ip, remote_ip, kRemotePort, 3000);
+    assert(conn != nullptr);
+    {
+        std::lock_guard lock(mu);
+        assert(acks.size() == 1);
+        assert(acks[0].seq == client_iss + 1 && acks[0].ack == 9501);
+        acks.clear();
+    }
+
+    // Re-inject retransmitted SYN|ACK (seq == irs_ == 9500).
+    const std::vector<uint8_t> opts = {2, 4, 0x05, 0x50, 1, 3, 3, 7};
+    auto dup_synack = build_tcp_ip_packet(
+        remote_ip, kRemotePort, local_ip, client_port,
+        /*seq=*/9500, /*ack=*/client_iss + 1, /*flags=*/0x12,
+        /*window=*/65535, opts, nullptr, 0);
+    stack.receive_ip_packet(0, dup_synack.data(), dup_synack.size());
+
+    {
+        std::lock_guard lock(mu);
+        assert(acks.size() == 1);
+        assert(acks[0].seq == client_iss + 1 && acks[0].ack == 9501);
+    }
+    conn->abort();
+    stack.close_all();
+}
+
+// 4. SACK blocks with left <= snd_una_ (e.g. D-SACK or spoofed block) or right > snd_nxt_
+//    must be ignored without falsely marking the head segment SACKed, and SACK blocks on
+//    data-carrying ACKs (`seg.payload_len > 0`) must still be parsed.
+static void check_sack_validation_and_data_ack() {
+    const auto local_ip = *IpAddr::parse("10.10.0.1");
+    const auto remote_ip = *IpAddr::parse("10.30.0.1");
+    constexpr uint16_t kRemotePort = 9104;
+    constexpr size_t kSegSize = 1000;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    uint16_t client_port = 0;
+    uint32_t base_seq = 0;
+    std::vector<uint32_t> observed_data_seqs;
+
+    UserSpaceStack* stack_ptr = nullptr;
+    UserSpaceStack stack(
+        1400,
+        [&](uint64_t peer, std::vector<uint8_t> p) {
+            assert(peer == 0);
+            auto t = parse_out_v4_tcp(p);
+            if ((t.flags & 0x02u) && !(t.flags & 0x10u)) {
+                {
+                    std::lock_guard lock(mu);
+                    client_port = t.sport;
+                    base_seq = t.seq + 1;
+                }
+                const std::vector<uint8_t> synack_opts = {
+                    2, 4, 0x03, 0xE8,  // MSS = 1000
+                    4, 2,              // SACK-Permitted
+                    1, 3, 3, 7,        // WS = 7
+                };
+                auto synack = build_tcp_ip_packet(
+                    remote_ip, kRemotePort, local_ip, t.sport,
+                    /*seq=*/12000, /*ack=*/t.seq + 1, /*flags=*/0x12,
+                    /*window=*/65535, synack_opts, nullptr, 0);
+                std::thread([stack_ptr, pkt = std::move(synack)]() {
+                    stack_ptr->receive_ip_packet(0, pkt.data(), pkt.size());
+                }).detach();
+                return;
+            }
+            if (t.payload_len > 0) {
+                std::lock_guard lock(mu);
+                observed_data_seqs.push_back(t.seq);
+                cv.notify_all();
+            }
+        },
+        nullptr);
+    stack_ptr = &stack;
+
+    auto conn = stack.dial_tcp(local_ip, remote_ip, kRemotePort, 3000);
+    assert(conn != nullptr);
+
+    std::vector<uint8_t> payload(4 * kSegSize, 0x3C);
+    assert(conn->write(payload.data(), payload.size()) == payload.size());
+    {
+        std::unique_lock lock(mu);
+        assert(cv.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return observed_data_seqs.size() == 4; }));
+        observed_data_seqs.clear();
+    }
+
+    auto make_two_sack_opts = [](uint32_t l1, uint32_t r1, uint32_t l2, uint32_t r2) {
+        return std::vector<uint8_t>{
+            1, 1, 5, 18,
+            uint8_t(l1 >> 24), uint8_t(l1 >> 16), uint8_t(l1 >> 8), uint8_t(l1),
+            uint8_t(r1 >> 24), uint8_t(r1 >> 16), uint8_t(r1 >> 8), uint8_t(r1),
+            uint8_t(l2 >> 24), uint8_t(l2 >> 16), uint8_t(l2 >> 8), uint8_t(l2),
+            uint8_t(r2 >> 24), uint8_t(r2 >> 16), uint8_t(r2 >> 8), uint8_t(r2),
+        };
+    };
+
+    // DupACK 1: invalid SACK block `left == snd_una_` (`[base_seq, base_seq + 1000)`) and
+    // invalid future block `right > snd_nxt_` (`[base_seq + 1000, base_seq + 9000)`).
+    auto dup1 = build_tcp_ip_packet(
+        remote_ip, kRemotePort, local_ip, client_port,
+        12001, base_seq, 0x10, 16384,
+        make_two_sack_opts(base_seq, base_seq + 1000, base_seq + 1000, base_seq + 9000),
+        nullptr, 0);
+    stack.receive_ip_packet(0, dup1.data(), dup1.size());
+
+    // DupACK 2: D-SACK `left < snd_una_` (`[base_seq - 500, base_seq + 1000)`) + valid `[1000, 2000)`.
+    auto dup2 = build_tcp_ip_packet(
+        remote_ip, kRemotePort, local_ip, client_port,
+        12001, base_seq, 0x10, 16384,
+        make_two_sack_opts(base_seq - 500, base_seq + 1000, base_seq + 1000, base_seq + 2000),
+        nullptr, 0);
+    stack.receive_ip_packet(0, dup2.data(), dup2.size());
+
+    // Packet 3: DATA-CARRYING ACK (`payload_len = 4`) carrying SACK `[base_seq + 1000, base_seq + 4000)`.
+    // Must parse SACK despite `payload_len > 0` and fast-retransmit ONLY the unsacked head `base_seq`!
+    const uint8_t peer_data[4] = {'p', 'o', 'n', 'g'};
+    auto data_sack = build_tcp_ip_packet(
+        remote_ip, kRemotePort, local_ip, client_port,
+        12001, base_seq, 0x18, 16384,
+        make_two_sack_opts(base_seq, base_seq + 1000, base_seq + 1000, base_seq + 4000),
+        peer_data, sizeof(peer_data));
+    stack.receive_ip_packet(0, data_sack.data(), data_sack.size());
+
+    {
+        std::lock_guard lock(mu);
+        assert(observed_data_seqs.size() == 1);
+        assert(observed_data_seqs[0] == base_seq);
+    }
+    conn->abort();
+    stack.close_all();
+}
+
+// 5. ABA 5-tuple reuse: a stale `dial_tcp` handle or stale `TunnelStream` must never erase
+//    a newly created connection occupying the same 5-tuple.
+static void check_aba_tuple_reuse_not_erased() {
+    const auto local_ip = *IpAddr::parse("10.10.0.1");
+    const auto remote_ip = *IpAddr::parse("10.30.0.1");
+    constexpr uint16_t kRemotePort = 9105;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    uint16_t client_port = 0;
+    uint32_t client_iss = 0;
+    uint32_t server_iss = 0;
+    bool syn_seen = false;
+    std::shared_ptr<TunnelStream> passive_replacement;
+
+    UserSpaceStack stack(
+        1400,
+        [&](uint64_t peer, std::vector<uint8_t> p) {
+            assert(peer == 0);
+            auto t = parse_out_v4_tcp(p);
+            std::lock_guard lock(mu);
+            if ((t.flags & 0x02u) && !(t.flags & 0x10u)) {
+                client_port = t.sport;
+                client_iss = t.seq;
+                syn_seen = true;
+                cv.notify_all();
+            } else if ((t.flags & 0x12u) == 0x12u) {
+                server_iss = t.seq;
+                cv.notify_all();
+            }
+        },
+        [&](uint64_t, auto, std::shared_ptr<TunnelStream> s) {
+            std::lock_guard lock(mu);
+            passive_replacement = std::move(s);
+            cv.notify_all();
+        });
+
+    // Establish active-open `dial_tcp` handle #1 on `(0, remote_ip:kRemotePort, local_ip:client_port)`.
+    std::shared_ptr<TunnelStream> stale_dial_handle;
+    std::thread dialer([&] {
+        stale_dial_handle = stack.dial_tcp(local_ip, remote_ip, kRemotePort, 3000);
+    });
+    {
+        std::unique_lock lock(mu);
+        assert(cv.wait_for(lock, std::chrono::seconds(2), [&] { return syn_seen; }));
+    }
+    auto synack = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                      /*seq=*/3000, /*ack=*/client_iss + 1, /*flags=*/0x12,
+                                      /*window=*/65535, {}, nullptr, 0);
+    stack.receive_ip_packet(0, synack.data(), synack.size());
+    dialer.join();
+    assert(stale_dial_handle != nullptr);
+
+    // Gracefully transition connection #1 into TimeWait so a fresh SYN on the exact same
+    // 5-tuple `(0, remote_ip:kRemotePort, local_ip:client_port)` replaces it in `tcp_conns_`,
+    // while `stale_dial_handle` still holds a live reference to old `TcpConn` #1!
+    stale_dial_handle->close_write();
+    auto fin_ack = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                       /*seq=*/3001, /*ack=*/client_iss + 2,
+                                       /*flags=*/0x11, /*window=*/65535, {}, nullptr, 0);
+    stack.receive_ip_packet(0, fin_ack.data(), fin_ack.size());
+
+    auto new_syn = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                       /*seq=*/90000, /*ack=*/0,
+                                       /*flags=*/0x02, /*window=*/65535, {}, nullptr, 0);
+    stack.receive_ip_packet(0, new_syn.data(), new_syn.size());
+    uint32_t new_srv_iss = 0;
+    {
+        std::unique_lock lock(mu);
+        assert(cv.wait_for(lock, std::chrono::seconds(2), [&] { return server_iss != 0; }));
+        new_srv_iss = server_iss;
+    }
+    auto new_ack = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                       /*seq=*/90001, /*ack=*/new_srv_iss + 1,
+                                       /*flags=*/0x10, /*window=*/65535, {}, nullptr, 0);
+    stack.receive_ip_packet(0, new_ack.data(), new_ack.size());
+    {
+        std::unique_lock lock(mu);
+        assert(cv.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return passive_replacement != nullptr; }));
+    }
+    assert(stack.active_tcp_count() == 1);
+
+    // Calling abort() and destroying `stale_dial_handle` MUST NOT erase `passive_replacement`!
+    stale_dial_handle->abort();
+    stale_dial_handle.reset();
+    stack.tick_at(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    assert(stack.active_tcp_count() == 1);
+
+    const uint8_t payload_byte = 0x99;
+    auto data_for_new = build_tcp_ip_packet(remote_ip, kRemotePort, local_ip, client_port,
+                                            /*seq=*/90001, /*ack=*/new_srv_iss + 1,
+                                            /*flags=*/0x18, /*window=*/65535,
+                                            {}, &payload_byte, 1);
+    assert(stack.consume_if_tracked(0, data_for_new.data(), data_for_new.size()));
+    uint8_t got = 0;
+    assert(passive_replacement->read(&got, 1) == 1 && got == 0x99);
+
+    passive_replacement->abort();
+    stack.close_all();
+}
+
+// 6. Surviving TunnelStream handles (TCP & UDP) remain memory-safe after UserSpaceStack
+//    destruction and never invoke detached stack callbacks.
+static void check_tunnel_stream_safe_after_stack_destruction() {
+    const auto local_ip = *IpAddr::parse("10.10.0.1");
+    const auto remote_ip = *IpAddr::parse("10.30.0.1");
+
+    std::shared_ptr<TunnelStream> tcp_stream;
+    std::shared_ptr<TunnelStream> udp_stream;
+    uint64_t callback_canary = 0xCAFEBABE12345678ULL;
+    std::atomic<size_t> post_destroy_sends{0};
+    bool destroyed = false;
+
+    {
+        UserSpaceStack* stack_ptr = nullptr;
+        auto stack = std::make_unique<UserSpaceStack>(
+            1400,
+            [&](uint64_t, std::vector<uint8_t> p) {
+                assert(callback_canary == 0xCAFEBABE12345678ULL);
+                if (destroyed) {
+                    post_destroy_sends.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                if (p.size() >= 40 && p[9] == 6) {
+                    auto t = parse_out_v4_tcp(p);
+                    if ((t.flags & 0x02u) && !(t.flags & 0x10u)) {
+                        auto synack = build_tcp_ip_packet(
+                            remote_ip, 9106, local_ip, t.sport,
+                            /*seq=*/500, /*ack=*/t.seq + 1, /*flags=*/0x12,
+                            /*window=*/65535, {}, nullptr, 0);
+                        std::thread([stack_ptr, pkt = std::move(synack)]() {
+                            stack_ptr->receive_ip_packet(0, pkt.data(), pkt.size());
+                        }).detach();
+                    }
+                }
+            },
+            nullptr);
+        stack_ptr = stack.get();
+
+        tcp_stream = stack->dial_tcp(local_ip, remote_ip, 9106, 3000);
+        udp_stream = stack->open_udp(local_ip, remote_ip, 9107);
+        assert(tcp_stream != nullptr && udp_stream != nullptr);
+        assert(udp_stream->set_datagram_sink([](const uint8_t*, size_t) {}));
+
+        stack.reset();
+        destroyed = true;
+        callback_canary = 0xDEADDEADDEADDEADULL;
+    }
+
+    // Teardown / control methods must be clean no-ops after ~UserSpaceStack().
+    tcp_stream->close_write();
+    tcp_stream->finish_downlink();
+    tcp_stream->report_connect(false);
+    tcp_stream->abort();
+
+    assert(!udp_stream->set_datagram_sink([](const uint8_t*, size_t) {}));
+    assert(!udp_stream->set_datagram_sink({}));
+    udp_stream->close_write();
+    udp_stream->finish_downlink();
+    udp_stream->report_connect(false);
+    udp_stream->abort();
+
+    // Data methods fail cleanly with OpenError without touching destroyed stack state.
+    uint8_t byte = 1;
+    for (auto* s : {tcp_stream.get(), udp_stream.get()}) {
+        bool write_threw = false;
+        try {
+            (void)s->write(&byte, 1);
+        } catch (const kerlico::OpenError&) {
+            write_threw = true;
+        }
+        assert(write_threw);
+
+        bool read_threw = false;
+        try {
+            (void)s->read(&byte, 1);
+        } catch (const kerlico::OpenError&) {
+            read_threw = true;
+        }
+        assert(read_threw);
+    }
+    assert(post_destroy_sends.load() == 0);
+}
+
+// 7. Additional coverage for DoS caps (`dial_tcp` max_tcp_conns, OOO overlap merging,
+//    120s zero-window abort, immediate zero-window open retransmit, >= rcv_buf_cap/2
+//    WINDOW_UPDATE, UdpFlow 300s default TTL + set_datagram_sink drain order/barrier,
+//    IPv6 Routing Header Segments Left > 0 rejection, and ICMP multicast/oversized guards).
+static void check_dos_caps_window_update_udp_and_l3_guards() {
+    const auto a = *IpAddr::parse("192.0.2.25");
+    const auto b = *IpAddr::parse("198.51.100.25");
+
+    // 7a. Enforce kMaxTotalTcpConns on dial_tcp as well as passive SYNs.
+    {
+        UserSpaceStack cap_stack(
+            1400,
+            [](uint64_t, std::vector<uint8_t>) {},
+            [](uint64_t, auto, std::shared_ptr<TunnelStream>) {});
+        for (uint64_t peer = 1; peer <= 4; ++peer) {
+            for (uint16_t p = 0; p < UserSpaceStack::kMaxPerPeerTcpConns; ++p) {
+                auto syn = build_tcp_ip_packet(
+                    a, static_cast<uint16_t>(10000 + p), b, 80,
+                    /*seq=*/100, /*ack=*/0, /*flags=*/0x02, /*window=*/65535, {}, nullptr, 0);
+                cap_stack.receive_ip_packet(peer, syn.data(), syn.size());
+            }
+        }
+        assert(cap_stack.active_tcp_count() == UserSpaceStack::kMaxTotalTcpConns);
+        assert(cap_stack.dial_tcp(b, a, 8080, 50) == nullptr);
+        assert(cap_stack.active_tcp_count() == UserSpaceStack::kMaxTotalTcpConns);
+        cap_stack.close_all();
+    }
+
+    // 7b. Overlapping OOO merge, >= rcv_buf_cap/2 WINDOW_UPDATE, zero-window open immediate
+    //     retransmit, and 120s zero-window tar-pit timeout.
+    {
+        uint32_t srv_iss = 0;
+        std::vector<ParsedOutTcp> out_segs;
+        std::shared_ptr<TunnelStream> stream;
+        UserSpaceStack stack(
+            1400,
+            [&](uint64_t, std::vector<uint8_t> p) {
+                auto t = parse_out_v4_tcp(p);
+                if ((t.flags & 0x12u) == 0x12u) srv_iss = t.seq;
+                out_segs.push_back(t);
+            },
+            [&](uint64_t, auto, std::shared_ptr<TunnelStream> s) { stream = std::move(s); });
+
+        const std::vector<uint8_t> syn_opts = {2, 4, 0x05, 0x50, 4, 2, 1, 3, 3, 7};
+        auto syn = build_tcp_ip_packet(a, 22222, b, 443, 1000, 0, 0x02, 65535, syn_opts, nullptr, 0);
+        stack.receive_ip_packet(1, syn.data(), syn.size());
+        auto ack = build_tcp_ip_packet(a, 22222, b, 443, 1001, srv_iss + 1, 0x10, 512, {}, nullptr, 0);
+        stack.receive_ip_packet(1, ack.data(), ack.size());
+        assert(stream != nullptr);
+
+        // Inject overlapping OOO segments: `[1005, 1011)` ("567890"), `[1003, 1008)` ("34XYZ"),
+        // then missing head `[1001, 1003)` ("12"). Already-accepted `[1005, 1011)` bytes must
+        // be preserved when merged with `[1003, 1008)`.
+        const uint8_t s1[6] = {'5', '6', '7', '8', '9', '0'};
+        const uint8_t s2[5] = {'3', '4', 'X', 'Y', 'Z'};
+        const uint8_t s0[2] = {'1', '2'};
+        for (auto pkt : {
+                 build_tcp_ip_packet(a, 22222, b, 443, 1005, srv_iss + 1, 0x18, 512, {}, s1, 6),
+                 build_tcp_ip_packet(a, 22222, b, 443, 1003, srv_iss + 1, 0x18, 512, {}, s2, 5),
+                 build_tcp_ip_packet(a, 22222, b, 443, 1001, srv_iss + 1, 0x18, 512, {}, s0, 2),
+             }) {
+            stack.receive_ip_packet(1, pkt.data(), pkt.size());
+        }
+        uint8_t merged[10]{};
+        assert(stream->read(merged, sizeof(merged)) == 10);
+        assert(std::memcmp(merged, "1234567890", 10) == 0);
+
+        // Buffer 5 MiB (leaving 3 MiB >= 2 * MSS so old `< 2 * MSS` check would NOT fire),
+        // then read all 5 MiB and verify a WINDOW_UPDATE ACK is emitted once window crosses >= 4 MiB.
+        constexpr size_t kChunk = 1000;
+        std::vector<uint8_t> blk(kChunk, 0xAB);
+        uint32_t cur_seq = 1011;
+        for (size_t sent = 0; sent < 5 * 1024 * 1024; sent += kChunk) {
+            auto dp = build_tcp_ip_packet(a, 22222, b, 443, cur_seq, srv_iss + 1,
+                                          0x10, 512, {}, blk.data(), blk.size());
+            stack.receive_ip_packet(1, dp.data(), dp.size());
+            cur_seq += kChunk;
+        }
+        out_segs.clear();
+        std::vector<uint8_t> drain_buf(5 * 1024 * 1024);
+        size_t got_total = 0;
+        while (got_total < drain_buf.size()) {
+            got_total += stream->read(drain_buf.data() + got_total, 256 * 1024);
+        }
+        assert(!out_segs.empty());
+        assert((static_cast<size_t>(out_segs.back().window) << 7) >= 4 * 1024 * 1024);
+
+        // Coalesce consecutive sub-MSS writes in `tx_unacked_`: 64 consecutive 1-byte writes
+        // coalesce into a single 64-byte `TxSeg` on RTO retransmission, then get ACKed cleanly.
+        for (uint8_t i = 0; i < 64; ++i) {
+            assert(stream->write(&i, 1) == 1);
+        }
+        out_segs.clear();
+        stack.tick_at(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        assert(out_segs.size() == 1 && out_segs[0].payload_len == 64 &&
+               out_segs[0].seq == srv_iss + 1);
+        auto ack_coalesced = build_tcp_ip_packet(a, 22222, b, 443, cur_seq, srv_iss + 1 + 64,
+                                                 0x10, 512, {}, nullptr, 0);
+        stack.receive_ip_packet(1, ack_coalesced.data(), ack_coalesced.size());
+        const uint32_t next_srv_seq = srv_iss + 1 + 64;
+
+        // Close peer window to 0, write 1 probe byte (which peer drops while at window=0),
+        // then open peer window > 0 and verify immediate retransmit without tick()!
+        auto zw = build_tcp_ip_packet(a, 22222, b, 443, cur_seq, next_srv_seq, 0x10, 0, {}, nullptr, 0);
+        stack.receive_ip_packet(1, zw.data(), zw.size());
+        const uint8_t probe = 0xEE;
+        assert(stream->write(&probe, 1) == 1);
+        out_segs.clear();
+        auto open_w = build_tcp_ip_packet(a, 22222, b, 443, cur_seq, next_srv_seq, 0x10, 128, {}, nullptr, 0);
+        stack.receive_ip_packet(1, open_w.data(), open_w.size());
+        assert(out_segs.size() == 1 && out_segs[0].payload_len == 1 && out_segs[0].seq == next_srv_seq);
+
+        // Re-freeze at zero-window and verify bounded 120s zero-window persist abort.
+        auto zw2 = build_tcp_ip_packet(a, 22222, b, 443, cur_seq, next_srv_seq, 0x10, 0, {}, nullptr, 0);
+        stack.receive_ip_packet(1, zw2.data(), zw2.size());
+        auto t0 = std::chrono::steady_clock::now();
+        stack.tick_at(t0 + std::chrono::seconds(1));
+        assert(stack.active_tcp_count() == 1);
+        stack.tick_at(t0 + std::chrono::seconds(125));
+        assert(stack.active_tcp_count() == 0);
+        stack.close_all();
+    }
+
+    // 7c. UdpFlow 300s default idle TTL + set_datagram_sink initial drain FIFO order & barrier.
+    {
+        std::shared_ptr<TunnelStream> udp_s;
+        UserSpaceStack stack(
+            1400,
+            [](uint64_t, std::vector<uint8_t>) {},
+            [&](uint64_t, auto, std::shared_ptr<TunnelStream> s) { udp_s = std::move(s); });
+        const uint8_t p1 = 1, p2 = 2, p3 = 3;
+        for (uint8_t v : {p1, p2}) {
+            auto up = build_udp_ip_packet(a, 53000, b, 53, &v, 1);
+            stack.receive_ip_packet(2, up.data(), up.size());
+        }
+        assert(udp_s != nullptr && stack.active_udp_count() == 1);
+
+        // Must survive 200s (> old 65s TTL) and expire after 300s.
+        const auto base_now = std::chrono::steady_clock::now();
+        stack.tick_at(base_now + std::chrono::seconds(200));
+        assert(stack.active_udp_count() == 1);
+
+        std::vector<uint8_t> delivered;
+        std::mutex d_mu;
+        std::condition_variable d_cv;
+        bool in_first_cb = false;
+        bool allow_finish_first = false;
+        std::thread concurrent_enq([&] {
+            std::unique_lock lk(d_mu);
+            d_cv.wait(lk, [&] { return in_first_cb; });
+            lk.unlock();
+            auto up3 = build_udp_ip_packet(a, 53000, b, 53, &p3, 1);
+            stack.receive_ip_packet(2, up3.data(), up3.size());
+            std::lock_guard lk2(d_mu);
+            allow_finish_first = true;
+            d_cv.notify_all();
+        });
+
+        assert(udp_s->set_datagram_sink([&](const uint8_t* data, size_t len) {
+            assert(len == 1);
+            std::unique_lock lk(d_mu);
+            delivered.push_back(data[0]);
+            if (data[0] == 1) {
+                in_first_cb = true;
+                d_cv.notify_all();
+                d_cv.wait(lk, [&] { return allow_finish_first; });
+            }
+        }));
+        concurrent_enq.join();
+        assert((delivered == std::vector<uint8_t>{1, 2, 3}));
+
+        // Verify set_datagram_sink({}) waits for an in-flight callback to complete.
+        std::atomic<bool> cb_entered{false};
+        std::atomic<bool> cb_finished{false};
+        assert(udp_s->set_datagram_sink([&](const uint8_t*, size_t) {
+            cb_entered.store(true, std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            cb_finished.store(true, std::memory_order_release);
+        }));
+        std::thread sender([&] {
+            const uint8_t v = 4;
+            auto up4 = build_udp_ip_packet(a, 53000, b, 53, &v, 1);
+            stack.receive_ip_packet(2, up4.data(), up4.size());
+        });
+        while (!cb_entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        (void)udp_s->set_datagram_sink({});
+        assert(cb_finished.load(std::memory_order_acquire));
+        sender.join();
+
+        stack.tick_at(std::chrono::steady_clock::now() + std::chrono::seconds(305));
+        assert(stack.active_udp_count() == 0);
+        stack.close_all();
+    }
+
+    // 7d. Reject IPv6 Routing Header with Segments Left > 0 and multicast/broadcast/oversized ICMP.
+    {
+        size_t replies = 0;
+        UserSpaceStack stack(
+            200,
+            [&](uint64_t, std::vector<uint8_t>) { ++replies; },
+            [&](uint64_t, auto, std::shared_ptr<TunnelStream> s) {
+                ++replies;
+                s->abort();
+            });
+
+        const auto src6 = *IpAddr::parse("2001:db8::10");
+        const auto dst6 = *IpAddr::parse("2001:db8::20");
+        const uint8_t udp_byte = 0x55;
+        auto base_v6_udp = build_udp_ip_packet(src6, 12345, dst6, 8080, &udp_byte, 1);
+        // Splice an 8-byte IPv6 Routing Header (NextHeader=17, HdrExtLen=0, Type=0, SegLeft=1 vs 0).
+        auto make_rh_pkt = [&](uint8_t segments_left) {
+            std::vector<uint8_t> pkt(base_v6_udp.begin(), base_v6_udp.begin() + 40);
+            const uint16_t new_pay_len = static_cast<uint16_t>((base_v6_udp.size() - 40) + 8);
+            pkt[4] = static_cast<uint8_t>(new_pay_len >> 8);
+            pkt[5] = static_cast<uint8_t>(new_pay_len & 0xFFu);
+            pkt[6] = 43;  // Routing Header
+            pkt.insert(pkt.end(), {17, 0, 0, segments_left, 0, 0, 0, 0});
+            pkt.insert(pkt.end(), base_v6_udp.begin() + 40, base_v6_udp.end());
+            return pkt;
+        };
+        auto rh_bad = make_rh_pkt(1);
+        stack.receive_ip_packet(1, rh_bad.data(), rh_bad.size());
+        assert(replies == 0);
+
+        auto rh_ok = make_rh_pkt(0);
+        stack.receive_ip_packet(1, rh_ok.data(), rh_ok.size());
+        assert(replies == 1);
+
+        // Build ICMPv4 Echo Request helper.
+        auto make_icmp4_echo = [](const IpAddr& s, const IpAddr& d, size_t body_len) {
+            const size_t icmp_len = 8 + body_len;
+            const size_t total = 20 + icmp_len;
+            std::vector<uint8_t> pkt(total, 0);
+            pkt[0] = 0x45;
+            pkt[2] = uint8_t(total >> 8);
+            pkt[3] = uint8_t(total & 0xFFu);
+            pkt[8] = 64;
+            pkt[9] = 1;  // ICMPv4
+            std::memcpy(pkt.data() + 12, s.bytes.data(), 4);
+            std::memcpy(pkt.data() + 16, d.bytes.data(), 4);
+            auto csum16 = [](const uint8_t* p, size_t n) {
+                uint32_t sum = 0;
+                for (size_t i = 0; i + 1 < n; i += 2) {
+                    sum += (uint32_t(p[i]) << 8) | p[i + 1];
+                }
+                if (n & 1) sum += uint32_t(p[n - 1]) << 8;
+                while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+                return uint16_t(~sum & 0xFFFFu);
+            };
+            const uint16_t ip_cs = csum16(pkt.data(), 20);
+            pkt[10] = uint8_t(ip_cs >> 8);
+            pkt[11] = uint8_t(ip_cs & 0xFFu);
+            pkt[20] = 8;  // Echo Request
+            const uint16_t ic_cs = csum16(pkt.data() + 20, icmp_len);
+            pkt[22] = uint8_t(ic_cs >> 8);
+            pkt[23] = uint8_t(ic_cs & 0xFFu);
+            return pkt;
+        };
+
+        replies = 0;
+        auto ok_ping = make_icmp4_echo(a, b, 32);
+        stack.receive_ip_packet(1, ok_ping.data(), ok_ping.size());
+        assert(replies == 1);
+
+        // Broadcast, multicast, and oversized (> stack MTU 200) pings must be ignored.
+        auto bcast_ping = make_icmp4_echo(a, *IpAddr::parse("255.255.255.255"), 32);
+        auto mcast_ping = make_icmp4_echo(a, *IpAddr::parse("224.0.0.1"), 32);
+        auto jumbo_ping = make_icmp4_echo(a, b, 250);
+        stack.receive_ip_packet(1, bcast_ping.data(), bcast_ping.size());
+        stack.receive_ip_packet(1, mcast_ping.data(), mcast_ping.size());
+        stack.receive_ip_packet(1, jumbo_ping.data(), jumbo_ping.size());
+        assert(replies == 1);
+        stack.close_all();
+    }
+}
+
 int main() {
+    check_out_of_window_seq_preserves_peer_wnd();
+    check_blind_rst_protection();
+    check_established_reacks_retransmitted_synack();
+    check_sack_validation_and_data_ack();
+    check_aba_tuple_reuse_not_erased();
+    check_tunnel_stream_safe_after_stack_destruction();
+    check_dos_caps_window_update_udp_and_l3_guards();
     check_close_from_reply();
     check_window_scaling_high_bdp();
     check_sack_fast_retransmit();

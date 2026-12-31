@@ -7,11 +7,11 @@
 #   kerlico-outbound  the only dialer: rules, exits, landings, stats
 #   kerlico-ipstack   user-space IPv4/IPv6 TCP/UDP stack
 #   kerlico-lshpack   HPACK for HTTP/2
-#   kerlico-blake3    BLAKE3 hash / KDF (shared by shadowsocks, vless)
+#   kerlico-blake3    BLAKE3 hash and key derivation
 #   kerlico-module    ProtocolModule contract + JSON helpers
 #   kerlico-bgp       protocol-agnostic MP-BGP speaker, LPM FIB, TUN, route sync
 #   kerlico-server    config, gRPC API, Server (protocol-agnostic)
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/BuildBoringSSL.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/Kerlico.cmake)
@@ -90,5 +90,6 @@ if(KERLICO_SDK_TESTS)
   kerlico_add_test(module_check SOURCES ${K}/server/tests/module_check.cpp LIBS kerlico-server)
   kerlico_add_test(config SOURCES ${K}/server/tests/config.cpp LIBS kerlico-server)
   kerlico_add_test(link_config SOURCES ${K}/server/tests/link_config.cpp LIBS kerlico-server)
-  set_tests_properties(link_config PROPERTIES TIMEOUT 30)
+  kerlico_add_test(server_runtime SOURCES ${K}/server/tests/server_runtime.cpp LIBS kerlico-server kerlico-lshpack)
+  set_tests_properties(link_config server_runtime PROPERTIES TIMEOUT 30)
 endif()

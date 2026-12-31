@@ -86,10 +86,12 @@ function(kerlico_add_server_executable target)
     if(S_OUTPUT_NAME)
         set_target_properties(${target} PROPERTIES OUTPUT_NAME ${S_OUTPUT_NAME})
     endif()
-    add_test(NAME server_version COMMAND ${target} --version)
-    string(REPLACE "." "[.]" version_pattern "${version}")
-    set_tests_properties(server_version PROPERTIES
-        PASS_REGULAR_EXPRESSION "^kerlico-server ${version_pattern} [(]modules: ")
+    if(NOT DEFINED KERLICO_BUILD_TESTS OR KERLICO_BUILD_TESTS)
+        add_test(NAME server_version COMMAND ${target} --version)
+        string(REPLACE "." "[.]" version_pattern "${version}")
+        set_tests_properties(server_version PROPERTIES
+            PASS_REGULAR_EXPRESSION "^kerlico-server ${version_pattern} [(]modules: ")
+    endif()
 endfunction()
 
 function(kerlico_test_certificate)
@@ -111,6 +113,7 @@ endfunction()
 function(kerlico_add_test name)
     cmake_parse_arguments(T "" "" "SOURCES;LIBS" ${ARGN})
     add_executable(${name} ${T_SOURCES})
+    target_compile_options(${name} PRIVATE -UNDEBUG)
     target_link_libraries(${name} PRIVATE ${T_LIBS})
     target_compile_definitions(${name} PRIVATE
         KERLICO_SOURCE_DIR="${PROJECT_SOURCE_DIR}"

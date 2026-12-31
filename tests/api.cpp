@@ -18,7 +18,8 @@ namespace {
 void test_api_shutdown() {
     Stats stats;
     GrpcApiServer api(stats, {}, {});
-    assert(api.start("127.0.0.1", 0));
+    const bool started = api.start("127.0.0.1", 0);
+    assert(started);
     const auto port = api.bound_port();
     assert(port != 0);
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -27,20 +28,26 @@ void test_api_shutdown() {
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
-    assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    const int conn_rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    assert(conn_rc == 0);
 
     // Receive SETTINGS so the worker is known to own this idle connection.
     const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    assert(::send(fd, preface, 24, 0) == 24);
+    const ssize_t sent_preface = ::send(fd, preface, 24, 0);
+    assert(sent_preface == 24);
     timeval timeout{5, 0};
-    assert(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    const int opt_rc = ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    assert(opt_rc == 0);
     uint8_t settings[15];
-    assert(::recv(fd, settings, sizeof(settings), MSG_WAITALL) == sizeof(settings));
+    const ssize_t got_settings = ::recv(fd, settings, sizeof(settings), MSG_WAITALL);
+    assert(got_settings == sizeof(settings));
     assert(settings[3] == 4);
     api.stop();
-    assert(::recv(fd, settings, 1, 0) == 0);
+    const ssize_t eof_rc = ::recv(fd, settings, 1, 0);
+    assert(eof_rc == 0);
     ::close(fd);
-    assert(api.start("127.0.0.1", port));
+    const bool restarted = api.start("127.0.0.1", port);
+    assert(restarted);
     assert(api.bound_port() == port);
 }
 
@@ -133,15 +140,18 @@ std::pair<std::string, std::vector<uint8_t>> grpc_call(uint16_t port, const std:
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
-    assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    const int conn_rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    assert(conn_rc == 0);
 
     const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    assert(::send(fd, preface, 24, 0) == 24);
+    const ssize_t sent_preface = ::send(fd, preface, 24, 0);
+    assert(sent_preface == 24);
     auto sf = h2_frame(4, 0, 0, {});
     ::send(fd, sf.data(), sf.size(), 0);
 
     lshpack_enc enc;
-    assert(lshpack_enc_init(&enc) == 0);
+    const int enc_rc = lshpack_enc_init(&enc);
+    assert(enc_rc == 0);
     std::vector<uint8_t> hblock;
     auto enc_hdr = [&](std::string_view k, std::string_view v) {
         std::string scratch;
@@ -331,7 +341,8 @@ int main() {
 
     Server server;
     std::string error;
-    assert(server.run(cfg, error));
+    const bool server_started = server.run(cfg, error);
+    assert(server_started);
     // Override mem-ep with an in-memory echo landing to test node rule splitting + per-endpoint stats.
     server.outbound().add_landing_endpoint(
         {"mem-ep", [](const Destination&) -> std::shared_ptr<InboundStream> {
@@ -339,8 +350,9 @@ int main() {
          }});
 
     // 1. Before Users/Add, bob cannot authenticate.
-    assert(!socks_auth_connect(socks_port, "direct.kerlico.test", echo_port, "bob", "pw123",
-                               "hello"));
+    const bool pre_add_ok = socks_auth_connect(
+        socks_port, "direct.kerlico.test", echo_port, "bob", "pw123", "hello");
+    assert(!pre_add_ok);
 
     // 2. Dynamically add bob via gRPC /kerlico.Users/Add.
     std::vector<uint8_t> add_req;
@@ -363,17 +375,35 @@ int main() {
     assert(add_status == "0");
 
     // 3. Bob connects to direct.kerlico.test (native-v4 via standalone DNS) AND landed.kerlico.test (landing:mem-ep).
-    assert(socks_auth_connect(socks_port, "direct.kerlico.test", echo_port, "bob", "pw123",
-                              "native-payload"));
-    assert(socks_auth_connect(socks_port, "landed.kerlico.test", 443, "bob", "pw123",
-                              "landed-payload-123"));
+    const bool ok_direct = socks_auth_connect(
+        socks_port, "direct.kerlico.test", echo_port, "bob", "pw123", "native-payload");
+    assert(ok_direct);
+    const bool ok_landed = socks_auth_connect(
+        socks_port, "landed.kerlico.test", 443, "bob", "pw123", "landed-payload-123");
+    assert(ok_landed);
 
-    // 4. Query traffic counters via gRPC /kerlico.Stats/Get.
+    // 4. Query traffic counters via gRPC /kerlico.Stats/Get and verify exact protobuf body.
     std::string stat_key = "outbound>>>landing>>>endpoint>>>mem-ep>>>traffic>>>uplink";
     auto [st_status, st_body] =
         grpc_call(api_port, "/kerlico.Stats/Get", proto_str(1, stat_key));
     assert(st_status == "0");
     assert(!st_body.empty());
+    std::vector<uint8_t> expected_st_body = proto_str(1, stat_key);
+    expected_st_body.push_back(0x10);  // field 2 (varint value)
+    push_varint(expected_st_body, std::strlen("landed-payload-123"));
+    assert(st_body == expected_st_body);
+
+    const std::string user_key = "user>>>bob@example>>>traffic>>>uplink";
+    auto [ust_status, ust_body] =
+        grpc_call(api_port, "/kerlico.Stats/Get", proto_str(1, user_key));
+    assert(ust_status == "0");
+    assert(!ust_body.empty());
+    std::vector<uint8_t> expected_ust_body = proto_str(1, user_key);
+    expected_ust_body.push_back(0x10);
+    push_varint(expected_ust_body,
+                std::strlen("native-payload") + std::strlen("landed-payload-123"));
+    assert(ust_body == expected_ust_body);
+
     assert(server.stats().get("user>>>bob@example>>>traffic>>>uplink") ==
            std::strlen("native-payload") + std::strlen("landed-payload-123"));
     assert(server.stats().get(stat_key) == std::strlen("landed-payload-123"));
@@ -386,8 +416,9 @@ int main() {
     rem_req.insert(rem_req.end(), f2.begin(), f2.end());
     auto [rem_status, __] = grpc_call(api_port, "/kerlico.Users/Remove", rem_req);
     assert(rem_status == "0");
-    assert(!socks_auth_connect(socks_port, "direct.kerlico.test", echo_port, "bob", "pw123",
-                               "after-remove"));
+    const bool post_rem_ok = socks_auth_connect(
+        socks_port, "direct.kerlico.test", echo_port, "bob", "pw123", "after-remove");
+    assert(!post_rem_ok);
     auto [rem_again, ___] = grpc_call(api_port, "/kerlico.Users/Remove", rem_req);
     assert(rem_again == "5");
 

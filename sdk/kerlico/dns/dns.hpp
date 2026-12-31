@@ -17,7 +17,7 @@
 #include "kerlico/core/domain.hpp"
 #include "kerlico/core/listener.hpp"
 
-#include <condition_variable>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -34,6 +34,8 @@
 #include <vector>
 
 namespace kerlico {
+
+class CompactWorkerPool;
 
 enum class QueryStrategy { UseIP, UseIPv4, UseIPv6 };
 
@@ -153,6 +155,7 @@ public:
     struct ListenerAnswer {
         std::vector<std::string> addresses;
         uint8_t rcode{0};  // 0=NOERROR, 2=SERVFAIL, 3=NXDOMAIN
+        uint32_t ttl{60};
     };
 
     explicit DnsResolver(DnsConfig config = {});
@@ -202,6 +205,7 @@ private:
         std::chrono::steady_clock::time_point expires_at;
     };
     mutable std::mutex cache_mutex_;
+    mutable std::atomic<uint64_t> generation_{0};
     struct CacheHash : std::hash<std::string_view> {
         using is_transparent = void;
     };
@@ -235,9 +239,10 @@ private:
     uint16_t udp_port_{0};
     uint16_t tcp_port_{0};
     StopPipe stop_pipe_;
+    std::atomic<size_t> active_tcp_clients_{0};
     std::mutex clients_mutex_;
-    std::condition_variable clients_done_;
     std::unordered_set<int> clients_;
+    std::unique_ptr<CompactWorkerPool> tcp_workers_;
     std::thread udp_thread_;
     std::thread tcp_thread_;
 };

@@ -68,6 +68,16 @@ int64_t now_steady_sec() noexcept {
         .count();
 }
 
+int64_t steady_tp_to_ns(std::chrono::steady_clock::time_point tp) noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+}
+
+std::chrono::steady_clock::time_point ns_to_steady_tp(int64_t ns) noexcept {
+    return std::chrono::steady_clock::time_point(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(ns)));
+}
+
 void set_socket_defaults(int fd, Transport transport) {
     if (transport == Transport::Tcp) {
         tune_tcp_socket(fd);
@@ -418,66 +428,196 @@ bool starts_with(std::string_view s, std::string_view prefix) {
     return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
 }
 
-bool is_private_v4(uint32_t h) {
+bool domain_suffix_hit_sv(std::string_view lower_host, std::string_view lower_domain) {
+    if (lower_domain.empty()) return false;
+    if (lower_host == lower_domain) return true;
+    if (lower_host.size() > lower_domain.size() &&
+        lower_host[lower_host.size() - lower_domain.size() - 1] == '.' &&
+        lower_host.compare(lower_host.size() - lower_domain.size(), lower_domain.size(),
+                           lower_domain) == 0) {
+        return true;
+    }
+    return false;
+}
+
+std::string normalize_host_or_ip_token(std::string_view raw) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+    if (raw.size() >= 2 && raw.front() == '[' && raw.back() == ']') {
+        raw.remove_prefix(1);
+        raw.remove_suffix(1);
+    }
+    while (!raw.empty() && raw.back() == '.') {
+        raw.remove_suffix(1);
+    }
+    std::string out(raw);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+bool looks_like_legacy_ipv4(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t dot = s.find('.', pos);
+        std::string_view part =
+            (dot == std::string_view::npos) ? s.substr(pos) : s.substr(pos, dot - pos);
+        if (part.empty()) return false;
+        if (part.size() >= 2 && part[0] == '0' && (part[1] == 'x' || part[1] == 'X')) {
+            if (part.size() == 2) return false;
+            for (size_t i = 2; i < part.size(); ++i) {
+                char c = part[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+        } else {
+            for (char c : part) {
+                if (c < '0' || c > '9') return false;
+            }
+        }
+        if (dot == std::string_view::npos) break;
+        pos = dot + 1;
+    }
+    return true;
+}
+
+bool parse_v4_for_guard(const std::string& norm, uint32_t& host_order_out) noexcept {
+    in_addr a4{};
+    if (::inet_pton(AF_INET, norm.c_str(), &a4) == 1) {
+        host_order_out = ntohl(a4.s_addr);
+        return true;
+    }
+    if (norm.find(':') == std::string::npos && looks_like_legacy_ipv4(norm) &&
+        ::inet_aton(norm.c_str(), &a4) == 1) {
+        host_order_out = ntohl(a4.s_addr);
+        return true;
+    }
+    return false;
+}
+
+bool parse_v6_for_guard(const std::string& norm, in6_addr& out6) noexcept {
+    if (norm.find(':') == std::string::npos) return false;
+    const auto pct = norm.find('%');
+    const std::string stripped = (pct == std::string::npos) ? norm : norm.substr(0, pct);
+    if (stripped.empty()) return false;
+    return ::inet_pton(AF_INET6, stripped.c_str(), &out6) == 1;
+}
+
+bool is_cloud_imds_v4(uint32_t h) noexcept {
+    return h == 0xA9FEA9FEu;  // 169.254.169.254
+}
+
+bool is_cloud_imds_v6(const in6_addr& v6) noexcept {
+    // AWS EC2 IPv6 IMDS: fd00:ec2::254
+    static constexpr uint8_t kAwsImdsV6[16] = {
+        0xFD, 0x00, 0x0E, 0xC2, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x54};
+    if (std::memcmp(v6.s6_addr, kAwsImdsV6, 16) == 0) return true;
+
+    static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+    static constexpr uint8_t kNat64Prefix[12] = {0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (std::memcmp(v6.s6_addr, kV4MappedPrefix, 12) == 0 ||
+        std::memcmp(v6.s6_addr, kNat64Prefix, 12) == 0) {
+        uint32_t v4 = (uint32_t(v6.s6_addr[12]) << 24) |
+                      (uint32_t(v6.s6_addr[13]) << 16) |
+                      (uint32_t(v6.s6_addr[14]) << 8) |
+                      uint32_t(v6.s6_addr[15]);
+        return is_cloud_imds_v4(v4);
+    }
+    return false;
+}
+
+bool is_private_v4(uint32_t h) noexcept {
     if ((h & 0xFF000000u) == 0x00000000u) return true;  // 0.0.0.0/8
     if ((h & 0xFF000000u) == 0x0A000000u) return true;  // 10.0.0.0/8
+    if ((h & 0xFFC00000u) == 0x64400000u) return true;  // 100.64.0.0/10
     if ((h & 0xFFF00000u) == 0xAC100000u) return true;  // 172.16.0.0/12
     if ((h & 0xFFFF0000u) == 0xC0A80000u) return true;  // 192.168.0.0/16
     if ((h & 0xFF000000u) == 0x7F000000u) return true;  // 127.0.0.0/8
     if ((h & 0xFFFF0000u) == 0xA9FE0000u) return true;  // 169.254.0.0/16
+    if (h == 0xFFFFFFFFu) return true;                  // 255.255.255.255
     return false;
 }
 
-bool is_private_v6(const in6_addr& v6) {
+bool is_private_v6(const in6_addr& v6) noexcept {
     bool all_zero_prefix = true;
     for (int i = 0; i < 15; ++i) all_zero_prefix &= (v6.s6_addr[i] == 0);
     if (all_zero_prefix && (v6.s6_addr[15] == 1 || v6.s6_addr[15] == 0)) return true;
-    // IPv4-mapped IPv6 ::ffff:0:0/96
-    bool is_v4_mapped = true;
-    for (int i = 0; i < 10; ++i) is_v4_mapped &= (v6.s6_addr[i] == 0);
-    if (is_v4_mapped && v6.s6_addr[10] == 0xFF && v6.s6_addr[11] == 0xFF) {
+
+    static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+    static constexpr uint8_t kNat64Prefix[12] = {0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (std::memcmp(v6.s6_addr, kV4MappedPrefix, 12) == 0 ||
+        std::memcmp(v6.s6_addr, kNat64Prefix, 12) == 0) {
         uint32_t v4 = (uint32_t(v6.s6_addr[12]) << 24) |
                       (uint32_t(v6.s6_addr[13]) << 16) |
                       (uint32_t(v6.s6_addr[14]) << 8) |
                       uint32_t(v6.s6_addr[15]);
         return is_private_v4(v4);
     }
-    // fc00::/7 (ULA) or fe80::/10 (link-local)
+    // fc00::/7 (ULA, includes fd00:ec2::254) or fe80::/10 (link-local)
     if ((v6.s6_addr[0] & 0xFE) == 0xFC) return true;
     if (v6.s6_addr[0] == 0xFE && (v6.s6_addr[1] & 0xC0) == 0x80) return true;
     return false;
 }
 
-// Post-rule private/loopback/link-local override (docs/architecture.md §2.3 & §4.2).
-// Does NOT trigger any new local DNS query so `Landing` no-local-DNS semantics hold.
-std::optional<Exit> private_ip_native_override(
-    const Destination& destination, const std::optional<ResolvedAddresses>& resolved_cache) {
-    in_addr a4{};
-    if (::inet_pton(AF_INET, destination.host.c_str(), &a4) == 1) {
-        if (is_private_v4(ntohl(a4.s_addr))) return Exit::NativeV4;
-        return std::nullopt;
+bool is_imds_ip_text(std::string_view raw) {
+    const std::string norm = normalize_host_or_ip_token(raw);
+    uint32_t v4 = 0;
+    if (parse_v4_for_guard(norm, v4)) {
+        return is_cloud_imds_v4(v4);
     }
-    in6_addr a6{};
-    if (::inet_pton(AF_INET6, destination.host.c_str(), &a6) == 1) {
-        if (is_private_v6(a6)) return Exit::NativeV6;
-        return std::nullopt;
+    in6_addr v6{};
+    if (parse_v6_for_guard(norm, v6)) {
+        return is_cloud_imds_v6(v6);
     }
-    if (dns_wire::normalize_host(destination.host) == "localhost") {
-        return Exit::NativeV4;
-    }
+    return false;
+}
+
+bool is_imds_target(const Destination& destination,
+                    const std::optional<ResolvedAddresses>& resolved_cache) {
+    if (is_imds_ip_text(destination.host)) return true;
     if (resolved_cache.has_value()) {
         for (const auto& ip : resolved_cache->v4) {
-            if (::inet_pton(AF_INET, ip.c_str(), &a4) == 1 && is_private_v4(ntohl(a4.s_addr))) {
-                return Exit::NativeV4;
-            }
+            if (is_imds_ip_text(ip)) return true;
         }
         for (const auto& ip : resolved_cache->v6) {
-            if (::inet_pton(AF_INET6, ip.c_str(), &a6) == 1 && is_private_v6(a6)) {
-                return Exit::NativeV6;
-            }
+            if (is_imds_ip_text(ip)) return true;
         }
     }
-    return std::nullopt;
+    return false;
+}
+
+bool is_private_ip_text(std::string_view raw) {
+    const std::string norm = normalize_host_or_ip_token(raw);
+    uint32_t v4 = 0;
+    if (parse_v4_for_guard(norm, v4)) {
+        return is_private_v4(v4);
+    }
+    in6_addr v6{};
+    if (parse_v6_for_guard(norm, v6)) {
+        return is_private_v6(v6);
+    }
+    return false;
+}
+
+// Post-rule private/loopback/link-local/CGNAT guard for Landing and Warp exits.
+// Inspects `resolved_cache` if already populated by rule evaluation without
+// issuing a new local DNS query, preserving Landing no-local-DNS semantics.
+bool is_private_or_local_target(const Destination& destination,
+                                const std::optional<ResolvedAddresses>& resolved_cache) {
+    if (is_private_ip_text(destination.host)) return true;
+    const std::string norm = normalize_host_or_ip_token(destination.host);
+    if (domain_suffix_hit_sv(norm, "localhost")) return true;
+    if (resolved_cache.has_value()) {
+        for (const auto& ip : resolved_cache->v4) {
+            if (is_private_ip_text(ip)) return true;
+        }
+        for (const auto& ip : resolved_cache->v6) {
+            if (is_private_ip_text(ip)) return true;
+        }
+    }
+    return false;
 }
 
 std::string make_udp_session_key(const Handoff& flow) {
@@ -491,18 +631,6 @@ std::string make_udp_session_key(const Handoff& flow) {
     key.push_back(':');
     key.append(std::to_string(flow.destination.port));
     return key;
-}
-
-bool domain_suffix_hit_sv(std::string_view lower_host, std::string_view lower_domain) {
-    if (lower_domain.empty()) return false;
-    if (lower_host == lower_domain) return true;
-    if (lower_host.size() > lower_domain.size() &&
-        lower_host[lower_host.size() - lower_domain.size() - 1] == '.' &&
-        lower_host.compare(lower_host.size() - lower_domain.size(), lower_domain.size(),
-                           lower_domain) == 0) {
-        return true;
-    }
-    return false;
 }
 
 // Extracts TLS ClientHello SNI or HTTP Host header from the first payload bytes.
@@ -625,6 +753,8 @@ public:
     }
 
     void close_write() override { inner_->close_write(); }
+
+    void abort() override { inner_->abort(); }
 
     int splice_read_fd() const override {
         return (head_pos_ >= head_.size()) ? inner_->splice_read_fd() : -1;
@@ -801,6 +931,150 @@ struct StackCounterKey {
 
 // =========================================== Pre-Compiled Rule Engine =======
 
+struct V4CidrBlock {
+    uint32_t net;
+    uint32_t mask;
+};
+
+constexpr V4CidrBlock make_v4_cidr(uint8_t a, uint8_t b, uint8_t c, uint8_t d,
+                                   uint8_t prefix) noexcept {
+    const uint32_t ip =
+        (uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(c) << 8) | uint32_t(d);
+    const uint32_t mask = (prefix == 0) ? 0u : ((~uint32_t(0)) << (32 - prefix));
+    return V4CidrBlock{ip & mask, mask};
+}
+
+// Built-in sorted, pairwise-disjoint APNIC China (`CN`) IPv4 CIDR table.
+constexpr std::array<V4CidrBlock, 118> kCnV4Cidrs = {{
+    make_v4_cidr(1, 0, 1, 0, 24),       make_v4_cidr(1, 0, 2, 0, 23),
+    make_v4_cidr(1, 0, 8, 0, 21),       make_v4_cidr(1, 0, 32, 0, 19),
+    make_v4_cidr(1, 2, 0, 0, 15),       make_v4_cidr(1, 12, 0, 0, 14),
+    make_v4_cidr(1, 24, 0, 0, 13),      make_v4_cidr(1, 48, 0, 0, 15),
+    make_v4_cidr(1, 56, 0, 0, 13),      make_v4_cidr(1, 68, 0, 0, 14),
+    make_v4_cidr(1, 80, 0, 0, 13),      make_v4_cidr(1, 92, 0, 0, 14),
+    make_v4_cidr(1, 116, 0, 0, 14),     make_v4_cidr(1, 180, 0, 0, 14),
+    make_v4_cidr(1, 188, 0, 0, 14),     make_v4_cidr(1, 192, 0, 0, 13),
+    make_v4_cidr(1, 202, 0, 0, 15),     make_v4_cidr(1, 204, 0, 0, 14),
+    make_v4_cidr(14, 16, 0, 0, 12),     make_v4_cidr(14, 104, 0, 0, 13),
+    make_v4_cidr(14, 112, 0, 0, 12),    make_v4_cidr(14, 144, 0, 0, 12),
+    make_v4_cidr(14, 204, 0, 0, 15),    make_v4_cidr(14, 208, 0, 0, 12),
+    make_v4_cidr(27, 8, 0, 0, 13),      make_v4_cidr(27, 16, 0, 0, 12),
+    make_v4_cidr(27, 36, 0, 0, 14),     make_v4_cidr(27, 40, 0, 0, 13),
+    make_v4_cidr(27, 148, 0, 0, 14),    make_v4_cidr(27, 152, 0, 0, 13),
+    make_v4_cidr(27, 184, 0, 0, 13),    make_v4_cidr(27, 208, 0, 0, 12),
+    make_v4_cidr(36, 0, 0, 0, 11),      make_v4_cidr(36, 32, 0, 0, 14),
+    make_v4_cidr(36, 40, 0, 0, 13),     make_v4_cidr(36, 48, 0, 0, 14),
+    make_v4_cidr(36, 56, 0, 0, 13),     make_v4_cidr(36, 96, 0, 0, 11),
+    make_v4_cidr(36, 128, 0, 0, 10),    make_v4_cidr(39, 64, 0, 0, 11),
+    make_v4_cidr(39, 96, 0, 0, 13),     make_v4_cidr(39, 104, 0, 0, 14),
+    make_v4_cidr(39, 128, 0, 0, 10),    make_v4_cidr(42, 48, 0, 0, 13),
+    make_v4_cidr(42, 80, 0, 0, 13),     make_v4_cidr(42, 88, 0, 0, 13),
+    make_v4_cidr(42, 96, 0, 0, 14),     make_v4_cidr(42, 120, 0, 0, 14),
+    make_v4_cidr(42, 176, 0, 0, 13),    make_v4_cidr(42, 184, 0, 0, 14),
+    make_v4_cidr(42, 192, 0, 0, 15),    make_v4_cidr(42, 224, 0, 0, 12),
+    make_v4_cidr(47, 92, 0, 0, 14),     make_v4_cidr(47, 96, 0, 0, 13),
+    make_v4_cidr(47, 104, 0, 0, 13),    make_v4_cidr(47, 112, 0, 0, 13),
+    make_v4_cidr(49, 4, 0, 0, 14),      make_v4_cidr(49, 64, 0, 0, 11),
+    make_v4_cidr(49, 220, 0, 0, 14),    make_v4_cidr(49, 232, 0, 0, 14),
+    make_v4_cidr(58, 16, 0, 0, 13),     make_v4_cidr(58, 24, 0, 0, 15),
+    make_v4_cidr(58, 32, 0, 0, 11),     make_v4_cidr(58, 192, 0, 0, 11),
+    make_v4_cidr(58, 240, 0, 0, 12),    make_v4_cidr(59, 32, 0, 0, 11),
+    make_v4_cidr(59, 64, 0, 0, 13),     make_v4_cidr(59, 108, 0, 0, 15),
+    make_v4_cidr(59, 172, 0, 0, 14),    make_v4_cidr(60, 0, 0, 0, 11),
+    make_v4_cidr(60, 160, 0, 0, 11),    make_v4_cidr(60, 208, 0, 0, 12),
+    make_v4_cidr(61, 48, 0, 0, 13),     make_v4_cidr(61, 128, 0, 0, 10),
+    make_v4_cidr(101, 4, 0, 0, 14),     make_v4_cidr(101, 16, 0, 0, 12),
+    make_v4_cidr(101, 64, 0, 0, 11),    make_v4_cidr(101, 200, 0, 0, 15),
+    make_v4_cidr(101, 224, 0, 0, 13),   make_v4_cidr(106, 0, 0, 0, 11),
+    make_v4_cidr(106, 32, 0, 0, 12),    make_v4_cidr(106, 80, 0, 0, 12),
+    make_v4_cidr(106, 112, 0, 0, 12),   make_v4_cidr(110, 80, 0, 0, 13),
+    make_v4_cidr(110, 176, 0, 0, 12),   make_v4_cidr(110, 240, 0, 0, 12),
+    make_v4_cidr(111, 0, 0, 0, 10),     make_v4_cidr(111, 128, 0, 0, 9),
+    make_v4_cidr(112, 0, 0, 0, 9),      make_v4_cidr(112, 224, 0, 0, 11),
+    make_v4_cidr(113, 0, 0, 0, 12),     make_v4_cidr(113, 64, 0, 0, 10),
+    make_v4_cidr(113, 128, 0, 0, 12),   make_v4_cidr(113, 192, 0, 0, 11),
+    make_v4_cidr(113, 224, 0, 0, 12),   make_v4_cidr(114, 80, 0, 0, 12),
+    make_v4_cidr(114, 96, 0, 0, 11),    make_v4_cidr(114, 216, 0, 0, 13),
+    make_v4_cidr(114, 224, 0, 0, 11),   make_v4_cidr(115, 192, 0, 0, 11),
+    make_v4_cidr(115, 224, 0, 0, 12),   make_v4_cidr(116, 128, 0, 0, 10),
+    make_v4_cidr(117, 64, 0, 0, 10),    make_v4_cidr(117, 128, 0, 0, 10),
+    make_v4_cidr(119, 0, 0, 0, 13),     make_v4_cidr(119, 28, 0, 0, 15),
+    make_v4_cidr(119, 96, 0, 0, 11),    make_v4_cidr(119, 128, 0, 0, 11),
+    make_v4_cidr(120, 192, 0, 0, 10),   make_v4_cidr(123, 112, 0, 0, 12),
+    make_v4_cidr(123, 128, 0, 0, 11),   make_v4_cidr(180, 76, 0, 0, 16),
+    make_v4_cidr(180, 96, 0, 0, 11),    make_v4_cidr(183, 0, 0, 0, 10),
+    make_v4_cidr(183, 192, 0, 0, 10),   make_v4_cidr(202, 96, 0, 0, 11),
+    make_v4_cidr(223, 4, 0, 0, 14),     make_v4_cidr(223, 64, 0, 0, 10),
+}};
+
+constexpr bool verify_cn_v4_table() noexcept {
+    for (size_t i = 0; i < kCnV4Cidrs.size(); ++i) {
+        if ((kCnV4Cidrs[i].net & ~kCnV4Cidrs[i].mask) != 0) return false;
+        if (i > 0) {
+            const uint32_t prev_end = kCnV4Cidrs[i - 1].net | ~kCnV4Cidrs[i - 1].mask;
+            if (prev_end >= kCnV4Cidrs[i].net) return false;
+        }
+    }
+    return true;
+}
+static_assert(verify_cn_v4_table(), "kCnV4Cidrs must be strictly sorted and non-overlapping");
+
+constexpr bool is_cn_v4(uint32_t h) noexcept {
+    size_t lo = 0;
+    size_t hi = kCnV4Cidrs.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (kCnV4Cidrs[mid].net <= h) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) return false;
+    const auto& blk = kCnV4Cidrs[lo - 1];
+    return (h & blk.mask) == blk.net;
+}
+
+static_assert(is_cn_v4(0xDF050505u));   // 223.5.5.5 (AliDNS)
+static_assert(is_cn_v4(0xDF060606u));   // 223.6.6.6 (AliDNS)
+static_assert(is_cn_v4(0x72727272u));   // 114.114.114.114 (114DNS)
+static_assert(is_cn_v4(0x771D1D1Du));   // 119.29.29.29 (DNSPod)
+static_assert(is_cn_v4(0xB44C4C4Cu));   // 180.76.76.76 (Baidu DNS)
+static_assert(!is_cn_v4(0x01010101u));  // 1.1.1.1 (Cloudflare)
+static_assert(!is_cn_v4(0x08080808u));  // 8.8.8.8 (Google)
+static_assert(!is_cn_v4(0x7F000001u));  // 127.0.0.1
+static_assert(!is_cn_v4(0xC6336401u));  // 198.51.100.1 (TEST-NET-2)
+static_assert(!is_cn_v4(0xCB007101u));  // 203.0.113.1 (TEST-NET-3)
+
+bool is_cn_v6(const in6_addr& v6) noexcept {
+    const uint8_t* b = v6.s6_addr;
+    static constexpr uint8_t kV4MappedPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+    if (std::memcmp(b, kV4MappedPrefix, 12) == 0) {
+        uint32_t v4 = (uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) |
+                      (uint32_t(b[14]) << 8) | uint32_t(b[15]);
+        return is_cn_v4(v4);
+    }
+    // 2400:3200::/32 (Alibaba), 2400:da00::/32 (Baidu)
+    if (b[0] == 0x24 && b[1] == 0x00 &&
+        ((b[2] == 0x32 && b[3] == 0x00) || (b[2] == 0xDA && b[3] == 0x00))) {
+        return true;
+    }
+    // 2402:4e00::/32 (Tencent)
+    if (b[0] == 0x24 && b[1] == 0x02 && b[2] == 0x4E && b[3] == 0x00) return true;
+    // 2408:8000::/20 (China Unicom)
+    if (b[0] == 0x24 && b[1] == 0x08 && (b[2] & 0xF0) == 0x80) return true;
+    // 2409:8000::/20 (China Mobile)
+    if (b[0] == 0x24 && b[1] == 0x09 && (b[2] & 0xF0) == 0x80) return true;
+    // 240e::/18 (China Telecom)
+    if (b[0] == 0x24 && b[1] == 0x0E && (b[2] & 0xC0) == 0x00) return true;
+    // 2001:0250::/32 and 2001:0da8::/32 (CERNET / CERNET2)
+    if (b[0] == 0x20 && b[1] == 0x01 &&
+        ((b[2] == 0x02 && b[3] == 0x50) || (b[2] == 0x0D && b[3] == 0xA8))) {
+        return true;
+    }
+    return false;
+}
+
 constexpr std::string_view kInternalRouteKey("\0__kerlico_compiled_routes__", 28);
 
 enum class MatcherKind : uint8_t {
@@ -812,9 +1086,11 @@ enum class MatcherKind : uint8_t {
     GeositeCn,
     GeositeGeneric,
     IpPrivate,
+    IpCn,
     IpCidrV4,
     IpCidrV6,
-    IpExact,
+    IpExactV4,
+    IpExactV6,
     IpNever,
 };
 
@@ -890,23 +1166,45 @@ std::shared_ptr<OutboundCompiledTable> lookup_outbound_table(const Outbound* sel
 }
 
 CompiledMatcher compile_ip_or_cidr(std::string_view spec, bool negate) {
+    auto strip_v6_brackets = [](std::string_view s) {
+        if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+            s.remove_prefix(1);
+            s.remove_suffix(1);
+        }
+        return std::string(s);
+    };
+
     auto slash = spec.find('/');
     if (slash == std::string_view::npos) {
+        const std::string host = strip_v6_brackets(spec);
+        in_addr exact4{};
+        if (::inet_pton(AF_INET, host.c_str(), &exact4) == 1) {
+            CompiledMatcher m;
+            m.kind = MatcherKind::IpExactV4;
+            m.negate = negate;
+            m.v4_net = ntohl(exact4.s_addr);
+            return m;
+        }
+        in6_addr exact6{};
+        if (::inet_pton(AF_INET6, host.c_str(), &exact6) == 1) {
+            CompiledMatcher m;
+            m.kind = MatcherKind::IpExactV6;
+            m.negate = negate;
+            m.v6_net = exact6;
+            return m;
+        }
         CompiledMatcher m;
-        m.kind = MatcherKind::IpExact;
-        m.negate = negate;
-        m.pattern = std::string(spec);
+        m.kind = MatcherKind::IpNever;
         return m;
     }
 
-    std::string net(spec.substr(0, slash));
+    std::string net = strip_v6_brackets(spec.substr(0, slash));
     int prefix = -1;
     try {
         prefix = std::stoi(std::string(spec.substr(slash + 1)));
     } catch (...) {
         CompiledMatcher m;
         m.kind = MatcherKind::IpNever;
-        m.negate = negate;
         return m;
     }
 
@@ -915,7 +1213,6 @@ CompiledMatcher compile_ip_or_cidr(std::string_view spec, bool negate) {
         if (prefix < 0 || prefix > 32) {
             CompiledMatcher m;
             m.kind = MatcherKind::IpNever;
-            m.negate = negate;
             return m;
         }
         uint32_t mask = (prefix == 0) ? 0u : ((~uint32_t(0)) << (32 - prefix));
@@ -932,7 +1229,6 @@ CompiledMatcher compile_ip_or_cidr(std::string_view spec, bool negate) {
         if (prefix < 0 || prefix > 128) {
             CompiledMatcher m;
             m.kind = MatcherKind::IpNever;
-            m.negate = negate;
             return m;
         }
         uint8_t full_bytes = static_cast<uint8_t>(prefix / 8);
@@ -940,6 +1236,9 @@ CompiledMatcher compile_ip_or_cidr(std::string_view spec, bool negate) {
         uint8_t rem_mask = rem_bits > 0 ? static_cast<uint8_t>(0xFFu << (8 - rem_bits)) : 0u;
         if (rem_bits > 0) {
             net6.s6_addr[full_bytes] = static_cast<uint8_t>(net6.s6_addr[full_bytes] & rem_mask);
+        }
+        for (size_t i = full_bytes + (rem_bits > 0 ? 1u : 0u); i < 16; ++i) {
+            net6.s6_addr[i] = 0;
         }
         CompiledMatcher m;
         m.kind = MatcherKind::IpCidrV6;
@@ -952,7 +1251,6 @@ CompiledMatcher compile_ip_or_cidr(std::string_view spec, bool negate) {
 
     CompiledMatcher m;
     m.kind = MatcherKind::IpNever;
-    m.negate = negate;
     return m;
 }
 
@@ -966,17 +1264,18 @@ void compile_rule_line(std::string_view raw_line, std::vector<CompiledMatcher>& 
         CompiledMatcher m;
         m.kind = MatcherKind::Full;
         m.pattern = dns_wire::normalize_host(std::string(trimmed.substr(5)));
-        out.push_back(std::move(m));
+        if (!m.pattern.empty()) out.push_back(std::move(m));
     } else if (starts_with(trimmed, "domain:")) {
         CompiledMatcher m;
         m.kind = MatcherKind::Domain;
         m.pattern = dns_wire::normalize_host(std::string(trimmed.substr(7)));
-        out.push_back(std::move(m));
+        while (!m.pattern.empty() && m.pattern.front() == '.') m.pattern.erase(m.pattern.begin());
+        if (!m.pattern.empty()) out.push_back(std::move(m));
     } else if (starts_with(trimmed, "keyword:")) {
         CompiledMatcher m;
         m.kind = MatcherKind::Keyword;
         m.pattern = to_lower(std::string(trimmed.substr(8)));
-        out.push_back(std::move(m));
+        if (!m.pattern.empty()) out.push_back(std::move(m));
     } else if (starts_with(trimmed, "regexp:")) {
         try {
             auto re = std::make_shared<const std::regex>(
@@ -990,7 +1289,9 @@ void compile_rule_line(std::string_view raw_line, std::vector<CompiledMatcher>& 
             // Malformed regex never matches.
         }
     } else if (starts_with(trimmed, "geosite:")) {
-        std::string cat = to_lower(std::string(trimmed.substr(8)));
+        std::string cat = dns_wire::normalize_host(std::string(trimmed.substr(8)));
+        while (!cat.empty() && cat.front() == '.') cat.erase(cat.begin());
+        if (cat.empty()) return;
         CompiledMatcher m;
         if (cat == "private" || cat == "localhost") {
             m.kind = MatcherKind::GeositePrivate;
@@ -1003,6 +1304,11 @@ void compile_rule_line(std::string_view raw_line, std::vector<CompiledMatcher>& 
         out.push_back(std::move(m));
     } else if (starts_with(trimmed, "geoip:") || starts_with(trimmed, "ip:")) {
         std::string_view spec = trimmed.substr(starts_with(trimmed, "geoip:") ? 6 : 3);
+        if (starts_with(spec, "geoip:")) {
+            spec.remove_prefix(6);
+        } else if (starts_with(spec, "ip:")) {
+            spec.remove_prefix(3);
+        }
         bool negate = false;
         if (!spec.empty() && spec.front() == '!') {
             negate = true;
@@ -1012,6 +1318,11 @@ void compile_rule_line(std::string_view raw_line, std::vector<CompiledMatcher>& 
         if (lower_spec == "private") {
             CompiledMatcher m;
             m.kind = MatcherKind::IpPrivate;
+            m.negate = negate;
+            out.push_back(std::move(m));
+        } else if (lower_spec == "cn") {
+            CompiledMatcher m;
+            m.kind = MatcherKind::IpCn;
             m.negate = negate;
             out.push_back(std::move(m));
         } else {
@@ -1314,12 +1625,17 @@ Exit evaluate_compiled_rules(const std::optional<std::string>& rule_host,
                           domain_suffix_hit_sv(lower_host, "bilibili.com");
                     break;
                 case MatcherKind::GeositeGeneric:
-                    hit = domain_suffix_hit_sv(lower_host, m.pattern) ||
-                          (lower_host.find(m.pattern) != std::string_view::npos);
+                    hit = domain_suffix_hit_sv(lower_host, m.pattern);
                     break;
                 case MatcherKind::IpPrivate: {
                     const auto& pips = ensure_parsed_ips();
                     bool any_ip = pips.any_v4(is_private_v4) || pips.any_v6(is_private_v6);
+                    hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
+                    break;
+                }
+                case MatcherKind::IpCn: {
+                    const auto& pips = ensure_parsed_ips();
+                    bool any_ip = pips.any_v4(is_cn_v4) || pips.any_v6(is_cn_v6);
                     hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
                     break;
                 }
@@ -1347,30 +1663,22 @@ Exit evaluate_compiled_rules(const std::optional<std::string>& rule_host,
                     hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
                     break;
                 }
-                case MatcherKind::IpExact: {
+                case MatcherKind::IpExactV4: {
                     const auto& pips = ensure_parsed_ips();
-                    const auto& res = ensure_ips();
-                    bool any_ip = false;
-                    for (const auto& ip : res.v4) {
-                        if (ip == m.pattern) {
-                            any_ip = true;
-                            break;
-                        }
-                    }
-                    if (!any_ip) {
-                        for (const auto& ip : res.v6) {
-                            if (ip == m.pattern) {
-                                any_ip = true;
-                                break;
-                            }
-                        }
-                    }
+                    bool any_ip = pips.any_v4([&](uint32_t ip4) { return ip4 == m.v4_net; });
+                    hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
+                    break;
+                }
+                case MatcherKind::IpExactV6: {
+                    const auto& pips = ensure_parsed_ips();
+                    bool any_ip = pips.any_v6([&](const in6_addr& ip6) {
+                        return std::memcmp(ip6.s6_addr, m.v6_net.s6_addr, 16) == 0;
+                    });
                     hit = m.negate ? (pips.has_any_raw && !any_ip) : any_ip;
                     break;
                 }
                 case MatcherKind::IpNever: {
-                    const auto& pips = ensure_parsed_ips();
-                    hit = (m.negate && pips.has_any_raw);
+                    hit = false;
                     break;
                 }
             }
@@ -1548,7 +1856,15 @@ TrafficCounters Stats::bind(const std::string& user, const std::string& node,
 
 // ------------------------------------------------------------- Outbound ----
 
-Outbound::Outbound() : dns_(std::make_shared<DnsResolver>()) {
+struct Outbound::DnsHookState {
+    mutable std::shared_mutex mu;
+    const Outbound* owner{nullptr};
+};
+
+Outbound::Outbound()
+    : dns_hook_state_(std::make_shared<DnsHookState>()),
+      dns_(std::make_shared<DnsResolver>()) {
+    dns_hook_state_->owner = this;
     attach_dns_hook(dns_);
 
     const Outbound* self_key = this;
@@ -1575,6 +1891,13 @@ Outbound::Outbound() : dns_(std::make_shared<DnsResolver>()) {
     }
 }
 
+Outbound::~Outbound() {
+    if (dns_hook_state_) {
+        std::unique_lock<std::shared_mutex> wlock(dns_hook_state_->mu);
+        dns_hook_state_->owner = nullptr;
+    }
+}
+
 void Outbound::set_dns(std::shared_ptr<DnsResolver> resolver) {
     if (!resolver) resolver = std::make_shared<DnsResolver>();
     attach_dns_hook(resolver);
@@ -1598,12 +1921,16 @@ std::shared_ptr<DnsResolver> Outbound::dns() const {
 }
 
 void Outbound::attach_dns_hook(const std::shared_ptr<DnsResolver>& resolver) {
-    if (!resolver) return;
-    // Outbound owns the server lifecycle; bind exchange_dns_upstream.
+    if (!resolver || !dns_hook_state_) return;
+    std::shared_ptr<DnsHookState> state = dns_hook_state_;
     resolver->set_exchange_fn(
-        [this](const DnsUpstream& upstream, Transport transport, const uint8_t* query,
-               size_t length) {
-            return this->exchange_dns_upstream(upstream, transport, query, length);
+        [state](const DnsUpstream& upstream, Transport transport, const uint8_t* query,
+                size_t length) -> std::optional<std::vector<uint8_t>> {
+            std::shared_lock<std::shared_mutex> rlock(state->mu);
+            if (state->owner == nullptr) {
+                return std::nullopt;
+            }
+            return state->owner->exchange_dns_upstream(upstream, transport, query, length);
         });
 }
 
@@ -1622,14 +1949,15 @@ std::optional<std::vector<uint8_t>> Outbound::exchange_dns_upstream(
         LandingRecursionGuard guard;
         std::optional<std::string> lname;
         if (upstream.outbound.size() > 8) lname = upstream.outbound.substr(8);
-        auto sel = resolve_landing(lname);
-        if (!sel.has_value()) return std::nullopt;
+        auto endpoints = resolve_landing_endpoints(lname);
+        if (!endpoints.has_value()) return std::nullopt;
 
         Destination dst{upstream.address, upstream.port, transport};
-        for (const LandingEndpoint* endpoint : sel->endpoints) {
+        for (const LandingEndpoint& endpoint : *endpoints) {
+            if (!endpoint.dial) continue;
             std::shared_ptr<InboundStream> remote;
             try {
-                remote = endpoint->dial(dst);
+                remote = endpoint.dial(dst);
             } catch (...) {
                 continue;
             }
@@ -1720,8 +2048,16 @@ std::optional<NodeRoute> Outbound::get_node_route(const std::string& node_tag) c
 // -------------------------------------------------------- landing model ----
 
 void Outbound::add_landing_endpoint(LandingEndpoint endpoint) {
+    auto ptr = std::make_unique<LandingEndpoint>(std::move(endpoint));
     std::lock_guard<std::mutex> lock(landing_mutex_);
-    endpoints_[endpoint.name] = std::move(endpoint);
+    auto it = endpoints_.find(ptr->name);
+    if (it != endpoints_.end()) {
+        retired_endpoints_.push_back(std::move(it->second));
+        it->second = std::move(ptr);
+    } else {
+        std::string key = ptr->name;
+        endpoints_.emplace(std::move(key), std::move(ptr));
+    }
 }
 
 void Outbound::add_landing_policy(LandingPolicy policy) {
@@ -1742,14 +2078,15 @@ std::optional<LandingSelection> Outbound::resolve_landing(
         if (auto policy = policies_.find(*name); policy != policies_.end()) {
             for (const auto& endpoint : policy->second.endpoints) {
                 auto it = endpoints_.find(endpoint);
-                if (it == endpoints_.end()) return std::nullopt;
-                selection.endpoints.push_back(&it->second);
+                if (it == endpoints_.end() || !it->second) return std::nullopt;
+                selection.endpoints.push_back(it->second.get());
             }
             return selection.endpoints.empty() ? std::nullopt
                                                : std::optional{std::move(selection)};
         }
-        if (auto endpoint = endpoints_.find(*name); endpoint != endpoints_.end()) {
-            selection.endpoints.push_back(&endpoint->second);
+        if (auto endpoint = endpoints_.find(*name);
+            endpoint != endpoints_.end() && endpoint->second) {
+            selection.endpoints.push_back(endpoint->second.get());
             return selection;
         }
         return std::nullopt;
@@ -1759,10 +2096,43 @@ std::optional<LandingSelection> Outbound::resolve_landing(
     if (policy == policies_.end()) return std::nullopt;
     for (const auto& endpoint : policy->second.endpoints) {
         auto it = endpoints_.find(endpoint);
-        if (it == endpoints_.end()) return std::nullopt;
-        selection.endpoints.push_back(&it->second);
+        if (it == endpoints_.end() || !it->second) return std::nullopt;
+        selection.endpoints.push_back(it->second.get());
     }
     return selection.endpoints.empty() ? std::nullopt : std::optional{std::move(selection)};
+}
+
+std::optional<std::vector<LandingEndpoint>> Outbound::resolve_landing_endpoints(
+    const std::optional<std::string>& name) const {
+    std::lock_guard<std::mutex> lock(landing_mutex_);
+    std::vector<LandingEndpoint> out;
+    if (name.has_value()) {
+        if (auto policy = policies_.find(*name); policy != policies_.end()) {
+            out.reserve(policy->second.endpoints.size());
+            for (const auto& endpoint : policy->second.endpoints) {
+                auto it = endpoints_.find(endpoint);
+                if (it == endpoints_.end() || !it->second) return std::nullopt;
+                out.push_back(*it->second);
+            }
+            return out.empty() ? std::nullopt : std::optional{std::move(out)};
+        }
+        if (auto endpoint = endpoints_.find(*name);
+            endpoint != endpoints_.end() && endpoint->second) {
+            out.push_back(*endpoint->second);
+            return out;
+        }
+        return std::nullopt;
+    }
+    if (!default_policy_.has_value()) return std::nullopt;
+    auto policy = policies_.find(*default_policy_);
+    if (policy == policies_.end()) return std::nullopt;
+    out.reserve(policy->second.endpoints.size());
+    for (const auto& endpoint : policy->second.endpoints) {
+        auto it = endpoints_.find(endpoint);
+        if (it == endpoints_.end() || !it->second) return std::nullopt;
+        out.push_back(*it->second);
+    }
+    return out.empty() ? std::nullopt : std::optional{std::move(out)};
 }
 
 void Outbound::set_bypass_private_ip(bool enabled) {
@@ -1877,6 +2247,13 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
                 }
             }
 
+            // 1b. Reject literal cloud metadata IMDS targets before protocol sniffing can send
+            //     an early connect-accepted reply.
+            if (is_imds_ip_text(flow.destination.host)) {
+                flow.stream->report_connect(false);
+                return false;
+            }
+
             // 2. Optional sniffing (P0-1 deadlock-safe).
             bool connect_already_reported = false;
             std::optional<std::string> rule_host;
@@ -1892,6 +2269,7 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
             const bool is_udp = (flow.destination.transport == Transport::Udp);
             std::string udp_key;
             std::optional<Exit> sticky_exit;
+            std::optional<std::string> sticky_requested_landing;
             std::optional<std::string> sticky_landing_ep;
             if (is_udp) {
                 udp_key = make_udp_session_key(flow);
@@ -1902,14 +2280,30 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
                 auto it = udp_sessions_.find(udp_key);
                 if (it != udp_sessions_.end()) {
                     if (now - it->second.last_used < ttl) {
-                        it->second.last_used = now;
                         sticky_exit = it->second.exit;
+                        sticky_requested_landing = it->second.requested_landing;
                         sticky_landing_ep = it->second.pinned_landing_endpoint;
                     } else {
                         udp_sessions_.erase(it);
                     }
                 }
             }
+
+            auto evict_udp_session = [&]() {
+                if (!is_udp || udp_key.empty()) return;
+                std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+                udp_sessions_.erase(udp_key);
+            };
+
+            auto fail_flow = [&]() -> bool {
+                evict_udp_session();
+                if (!connect_already_reported) {
+                    flow.stream->report_connect(false);
+                } else {
+                    flow.stream->abort();
+                }
+                return false;
+            };
 
             static const std::vector<CompiledRule> kEmptyCompiled;
             const auto& compiled_rules = croute->rules ? *croute->rules : kEmptyCompiled;
@@ -1921,47 +2315,61 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
                                                       croute->default_choice, flow.destination,
                                                       active_dns, resolved_cache, landing_name);
 
-            // 4. Optional post-rule private-IP guard (docs/architecture.md §2.3 & §4.2).
+            // 4. Always block cloud metadata IMDS across all proxy dispatch exits.
+            if (is_imds_target(flow.destination, resolved_cache)) {
+                return fail_flow();
+            }
+
+            // 5. Post-rule private/loopback/link-local SSRF guard on Landing and Warp exits.
             if (bypass_private_ip_.load(std::memory_order_relaxed) &&
                 (exit == Exit::Landing || exit == Exit::WarpV4 || exit == Exit::WarpV6)) {
-                if (auto native_exit =
-                        private_ip_native_override(flow.destination, resolved_cache)) {
-                    exit = *native_exit;
-                    landing_name.reset();
-                    sticky_landing_ep.reset();
+                if (is_private_or_local_target(flow.destination, resolved_cache)) {
+                    return fail_flow();
                 }
             }
 
             if (exit == Exit::Landing && g_in_landing_dial) {
-                if (!connect_already_reported) flow.stream->report_connect(false);
-                return false;
+                return fail_flow();
             }
-            std::optional<std::string> requested = landing_name;
-            if (!requested.has_value() && exit == Exit::Landing) {
+            std::optional<std::string> requested =
+                sticky_exit.has_value() ? sticky_requested_landing : landing_name;
+            if (!sticky_exit.has_value() && !requested.has_value() && exit == Exit::Landing) {
                 requested = croute->landing_policy;
             }
-            std::optional<LandingSelection> selection;
+            std::optional<std::vector<LandingEndpoint>> selection;
             if (exit == Exit::Landing) {
                 if (sticky_landing_ep.has_value()) {
-                    selection = resolve_landing(sticky_landing_ep);
+                    selection = resolve_landing_endpoints(sticky_landing_ep);
+                    if (selection.has_value()) {
+                        if (auto policy_eps = resolve_landing_endpoints(requested)) {
+                            for (auto& ep : *policy_eps) {
+                                if (ep.name != *sticky_landing_ep) {
+                                    selection->push_back(std::move(ep));
+                                }
+                            }
+                        }
+                    } else {
+                        evict_udp_session();
+                    }
                 }
                 if (!selection.has_value()) {
-                    selection = resolve_landing(requested);
+                    selection = resolve_landing_endpoints(requested);
                 }
                 if (!selection.has_value()) {
-                    if (!connect_already_reported) flow.stream->report_connect(false);
-                    return false;
+                    return fail_flow();
                 }
             }
 
-            auto record_udp_session = [&](Exit chosen_exit,
-                                          std::optional<std::string> pinned_ep) {
+            auto on_udp_dial_ok = [&](Exit chosen_exit,
+                                      std::optional<std::string> req_landing,
+                                      std::optional<std::string> pinned_ep) {
                 if (!is_udp) return;
                 auto now = std::chrono::steady_clock::now();
                 auto ttl = std::chrono::milliseconds(
                     udp_session_ttl_ms_.load(std::memory_order_relaxed));
                 std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
-                if (udp_sessions_.size() >= kMaxUdpSessions) {
+                if (udp_sessions_.find(udp_key) == udp_sessions_.end() &&
+                    udp_sessions_.size() >= kMaxUdpSessions) {
                     for (auto it = udp_sessions_.begin(); it != udp_sessions_.end();) {
                         if (now - it->second.last_used >= ttl) {
                             it = udp_sessions_.erase(it);
@@ -1973,7 +2381,37 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
                         udp_sessions_.erase(udp_sessions_.begin());
                     }
                 }
-                udp_sessions_[udp_key] = UdpSessionEntry{chosen_exit, std::move(pinned_ep), now};
+                udp_sessions_[udp_key] = UdpSessionEntry{
+                    chosen_exit, std::move(req_landing), std::move(pinned_ep), now};
+            };
+
+            auto finalize_udp_session = [&](Exit chosen_exit,
+                                            const std::optional<std::string>& pinned_ep,
+                                            bool dial_ok,
+                                            bool relay_failed,
+                                            std::chrono::steady_clock::time_point last_act) {
+                if (!is_udp) return;
+                auto close_now = std::chrono::steady_clock::now();
+                auto ttl = std::chrono::milliseconds(
+                    udp_session_ttl_ms_.load(std::memory_order_relaxed));
+                std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+                auto it = udp_sessions_.find(udp_key);
+                if (it == udp_sessions_.end()) {
+                    return;
+                }
+                if (!dial_ok || relay_failed) {
+                    udp_sessions_.erase(it);
+                    return;
+                }
+                if (it->second.exit != chosen_exit ||
+                    it->second.pinned_landing_endpoint != pinned_ep) {
+                    return;
+                }
+                if (close_now - last_act >= ttl) {
+                    udp_sessions_.erase(it);
+                } else if (last_act > it->second.last_used) {
+                    it->second.last_used = last_act;
+                }
             };
 
             std::string tag = exit_tag(exit);
@@ -1981,22 +2419,40 @@ bool Outbound::dispatch_node(Handoff flow, Stats& stats) {
             switch (exit) {
                 case Exit::NativeV4:
                 case Exit::NativeV6: {
-                    bool ok = dial_native(flow.destination, flow, exit, counters, active_dns,
-                                          resolved_cache, connect_already_reported);
-                    if (ok) record_udp_session(exit, std::nullopt);
+                    bool relay_failed = false;
+                    auto last_act = std::chrono::steady_clock::now();
+                    bool ok = dial_native(
+                        flow.destination, flow, exit, counters, active_dns, resolved_cache,
+                        connect_already_reported,
+                        is_udp ? std::function<void()>(
+                                     [&] { on_udp_dial_ok(exit, std::nullopt, std::nullopt); })
+                               : std::function<void()>{},
+                        &relay_failed, &last_act);
+                    finalize_udp_session(exit, std::nullopt, ok, relay_failed, last_act);
                     return ok;
                 }
                 case Exit::WarpV4:
                 case Exit::WarpV6:
-                    if (!connect_already_reported) flow.stream->report_connect(false);
-                    return false;
+                    return fail_flow();
                 case Exit::Landing: {
                     std::string chosen_ep;
-                    bool ok = dial_landing(*selection, flow, counters, stats, flow.destination,
-                                           connect_already_reported, &chosen_ep);
-                    if (ok && !chosen_ep.empty()) {
-                        record_udp_session(Exit::Landing, std::move(chosen_ep));
-                    }
+                    bool relay_failed = false;
+                    auto last_act = std::chrono::steady_clock::now();
+                    bool ok = dial_landing(
+                        *selection, flow, counters, stats, flow.destination,
+                        connect_already_reported, &chosen_ep,
+                        is_udp ? std::function<void(const std::string&)>(
+                                     [&](const std::string& ep_name) {
+                                         if (!ep_name.empty()) {
+                                             on_udp_dial_ok(Exit::Landing, requested, ep_name);
+                                         }
+                                     })
+                               : std::function<void(const std::string&)>{},
+                        &relay_failed, &last_act);
+                    std::optional<std::string> pinned =
+                        chosen_ep.empty() ? sticky_landing_ep
+                                          : std::optional<std::string>(chosen_ep);
+                    finalize_udp_session(Exit::Landing, pinned, ok, relay_failed, last_act);
                     return ok;
                 }
             }
@@ -2038,6 +2494,12 @@ bool Outbound::dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
         }
     }
 
+    // 1b. Reject literal cloud metadata IMDS targets before protocol sniffing.
+    if (is_imds_ip_text(flow.destination.host)) {
+        flow.stream->report_connect(false);
+        return false;
+    }
+
     // 2. Optional protocol sniffing when target is an IP literal and node has rules.
     bool connect_already_reported = false;
     std::optional<std::string> rule_host;
@@ -2052,6 +2514,7 @@ bool Outbound::dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
     const bool is_udp = (flow.destination.transport == Transport::Udp);
     std::string udp_key;
     std::optional<Exit> sticky_exit;
+    std::optional<std::string> sticky_requested_landing;
     std::optional<std::string> sticky_landing_ep;
     if (is_udp) {
         udp_key = make_udp_session_key(flow);
@@ -2062,14 +2525,30 @@ bool Outbound::dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
         auto it = udp_sessions_.find(udp_key);
         if (it != udp_sessions_.end()) {
             if (now - it->second.last_used < ttl) {
-                it->second.last_used = now;
                 sticky_exit = it->second.exit;
+                sticky_requested_landing = it->second.requested_landing;
                 sticky_landing_ep = it->second.pinned_landing_endpoint;
             } else {
                 udp_sessions_.erase(it);
             }
         }
     }
+
+    auto evict_udp_session = [&]() {
+        if (!is_udp || udp_key.empty()) return;
+        std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+        udp_sessions_.erase(udp_key);
+    };
+
+    auto fail_flow = [&]() -> bool {
+        evict_udp_session();
+        if (!connect_already_reported) {
+            flow.stream->report_connect(false);
+        } else {
+            flow.stream->abort();
+        }
+        return false;
+    };
 
     // 4. Rule evaluation and exit selection, sharing one DNS lookup per flow.
     std::optional<ResolvedAddresses> resolved_cache;
@@ -2079,47 +2558,63 @@ bool Outbound::dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
                     : choose_exit(rule_host, rules, node_default, flow.destination, active_dns,
                                   resolved_cache, landing_name);
 
-    // 5. Optional post-rule private-IP guard.
+    // 5. Always block cloud metadata IMDS across all proxy dispatch exits.
+    if (is_imds_target(flow.destination, resolved_cache)) {
+        return fail_flow();
+    }
+
+    // 6. Post-rule private/loopback/link-local SSRF guard on Landing and Warp exits.
     if (bypass_private_ip_.load(std::memory_order_relaxed) &&
         (exit == Exit::Landing || exit == Exit::WarpV4 || exit == Exit::WarpV6)) {
-        if (auto native_exit = private_ip_native_override(flow.destination, resolved_cache)) {
-            exit = *native_exit;
-            landing_name.reset();
-            sticky_landing_ep.reset();
+        if (is_private_or_local_target(flow.destination, resolved_cache)) {
+            return fail_flow();
         }
     }
 
     // Recursion guard: a landing dialer's carrier stream must never pick Landing.
     if (exit == Exit::Landing && g_in_landing_dial) {
-        if (!connect_already_reported) flow.stream->report_connect(false);
-        return false;
+        return fail_flow();
     }
 
-    std::optional<std::string> requested = landing_name;
-    if (!requested.has_value() && exit == Exit::Landing) {
+    std::optional<std::string> requested =
+        sticky_exit.has_value() ? sticky_requested_landing : landing_name;
+    if (!sticky_exit.has_value() && !requested.has_value() && exit == Exit::Landing) {
         requested = node_landing_policy;
     }
-    std::optional<LandingSelection> selection;
+    std::optional<std::vector<LandingEndpoint>> selection;
     if (exit == Exit::Landing) {
         if (sticky_landing_ep.has_value()) {
-            selection = resolve_landing(sticky_landing_ep);
+            selection = resolve_landing_endpoints(sticky_landing_ep);
+            if (selection.has_value()) {
+                if (auto policy_eps = resolve_landing_endpoints(requested)) {
+                    for (auto& ep : *policy_eps) {
+                        if (ep.name != *sticky_landing_ep) {
+                            selection->push_back(std::move(ep));
+                        }
+                    }
+                }
+            } else {
+                evict_udp_session();
+            }
         }
         if (!selection.has_value()) {
-            selection = resolve_landing(requested);
+            selection = resolve_landing_endpoints(requested);
         }
         if (!selection.has_value()) {
-            if (!connect_already_reported) flow.stream->report_connect(false);
-            return false;
+            return fail_flow();
         }
     }
 
-    auto record_udp_session = [&](Exit chosen_exit, std::optional<std::string> pinned_ep) {
+    auto on_udp_dial_ok = [&](Exit chosen_exit,
+                              std::optional<std::string> req_landing,
+                              std::optional<std::string> pinned_ep) {
         if (!is_udp) return;
         auto now = std::chrono::steady_clock::now();
         auto ttl =
             std::chrono::milliseconds(udp_session_ttl_ms_.load(std::memory_order_relaxed));
         std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
-        if (udp_sessions_.size() >= kMaxUdpSessions) {
+        if (udp_sessions_.find(udp_key) == udp_sessions_.end() &&
+            udp_sessions_.size() >= kMaxUdpSessions) {
             for (auto it = udp_sessions_.begin(); it != udp_sessions_.end();) {
                 if (now - it->second.last_used >= ttl) {
                     it = udp_sessions_.erase(it);
@@ -2131,7 +2626,37 @@ bool Outbound::dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
                 udp_sessions_.erase(udp_sessions_.begin());
             }
         }
-        udp_sessions_[udp_key] = UdpSessionEntry{chosen_exit, std::move(pinned_ep), now};
+        udp_sessions_[udp_key] = UdpSessionEntry{
+            chosen_exit, std::move(req_landing), std::move(pinned_ep), now};
+    };
+
+    auto finalize_udp_session = [&](Exit chosen_exit,
+                                    const std::optional<std::string>& pinned_ep,
+                                    bool dial_ok,
+                                    bool relay_failed,
+                                    std::chrono::steady_clock::time_point last_act) {
+        if (!is_udp) return;
+        auto close_now = std::chrono::steady_clock::now();
+        auto ttl =
+            std::chrono::milliseconds(udp_session_ttl_ms_.load(std::memory_order_relaxed));
+        std::lock_guard<std::mutex> lock(udp_sessions_mutex_);
+        auto it = udp_sessions_.find(udp_key);
+        if (it == udp_sessions_.end()) {
+            return;
+        }
+        if (!dial_ok || relay_failed) {
+            udp_sessions_.erase(it);
+            return;
+        }
+        if (it->second.exit != chosen_exit ||
+            it->second.pinned_landing_endpoint != pinned_ep) {
+            return;
+        }
+        if (close_now - last_act >= ttl) {
+            udp_sessions_.erase(it);
+        } else if (last_act > it->second.last_used) {
+            it->second.last_used = last_act;
+        }
     };
 
     std::string tag = exit_tag(exit);
@@ -2140,22 +2665,40 @@ bool Outbound::dispatch_with_dns(Handoff flow, const std::vector<Rule>& rules,
     switch (exit) {
         case Exit::NativeV4:
         case Exit::NativeV6: {
-            bool ok = dial_native(flow.destination, flow, exit, counters, active_dns,
-                                  resolved_cache, connect_already_reported);
-            if (ok) record_udp_session(exit, std::nullopt);
+            bool relay_failed = false;
+            auto last_act = std::chrono::steady_clock::now();
+            bool ok = dial_native(
+                flow.destination, flow, exit, counters, active_dns, resolved_cache,
+                connect_already_reported,
+                is_udp ? std::function<void()>(
+                             [&] { on_udp_dial_ok(exit, std::nullopt, std::nullopt); })
+                       : std::function<void()>{},
+                &relay_failed, &last_act);
+            finalize_udp_session(exit, std::nullopt, ok, relay_failed, last_act);
             return ok;
         }
         case Exit::WarpV4:
         case Exit::WarpV6:
-            if (!connect_already_reported) flow.stream->report_connect(false);
-            return false;
+            return fail_flow();
         case Exit::Landing: {
             std::string chosen_ep;
-            bool ok = dial_landing(*selection, flow, counters, stats, flow.destination,
-                                   connect_already_reported, &chosen_ep);
-            if (ok && !chosen_ep.empty()) {
-                record_udp_session(Exit::Landing, std::move(chosen_ep));
-            }
+            bool relay_failed = false;
+            auto last_act = std::chrono::steady_clock::now();
+            bool ok = dial_landing(
+                *selection, flow, counters, stats, flow.destination, connect_already_reported,
+                &chosen_ep,
+                is_udp ? std::function<void(const std::string&)>(
+                             [&](const std::string& ep_name) {
+                                 if (!ep_name.empty()) {
+                                     on_udp_dial_ok(Exit::Landing, requested, ep_name);
+                                 }
+                             })
+                       : std::function<void(const std::string&)>{},
+                &relay_failed, &last_act);
+            std::optional<std::string> pinned =
+                chosen_ep.empty() ? sticky_landing_ep
+                                  : std::optional<std::string>(chosen_ep);
+            finalize_udp_session(Exit::Landing, pinned, ok, relay_failed, last_act);
             return ok;
         }
     }
@@ -2182,16 +2725,33 @@ Exit Outbound::choose_exit(const std::optional<std::string>& rule_host,
 bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit exit,
                            TrafficCounters& counters, const DnsResolver& resolver,
                            std::optional<ResolvedAddresses>& resolved_cache,
-                           bool connect_already_reported) const {
+                           bool connect_already_reported,
+                           const std::function<void()>& on_dial_succeeded,
+                           bool* relay_failed_out,
+                           std::chrono::steady_clock::time_point* last_activity_out) const {
+    if (relay_failed_out != nullptr) *relay_failed_out = false;
     if (!resolved_cache.has_value()) {
         QueryStrategy strat =
             (exit == Exit::NativeV4) ? QueryStrategy::UseIPv4 : QueryStrategy::UseIPv6;
         resolved_cache = resolver.resolve(destination.host, strat);
     }
+    // Block DNS-rebound cloud metadata IMDS targets even when no IP rule ran earlier.
+    if (is_imds_target(destination, resolved_cache)) {
+        if (!connect_already_reported) {
+            flow.stream->report_connect(false);
+        } else {
+            flow.stream->abort();
+        }
+        return false;
+    }
     const auto& candidates =
         (exit == Exit::NativeV4) ? resolved_cache->v4 : resolved_cache->v6;
     if (candidates.empty()) {
-        if (!connect_already_reported) flow.stream->report_connect(false);
+        if (!connect_already_reported) {
+            flow.stream->report_connect(false);
+        } else {
+            flow.stream->abort();
+        }
         return false;
     }
 
@@ -2200,6 +2760,7 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
     int fd = -1;
 
     for (const auto& ip : candidates) {
+        if (is_imds_ip_text(ip)) continue;
         sockaddr_storage ss{};
         socklen_t ss_len = 0;
         if (family == AF_INET) {
@@ -2236,9 +2797,17 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
     }
 
     if (fd < 0) {
-        if (!connect_already_reported) flow.stream->report_connect(false);
+        if (!connect_already_reported) {
+            flow.stream->report_connect(false);
+        } else {
+            flow.stream->abort();
+        }
         return false;
     }
+
+    const auto dial_tp = std::chrono::steady_clock::now();
+    if (last_activity_out != nullptr) *last_activity_out = dial_tp;
+    if (on_dial_succeeded) on_dial_succeeded();
 
     if (!connect_already_reported) {
         flow.stream->report_connect(true);
@@ -2258,7 +2827,9 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
 
     std::atomic<bool> down_done{false};
     std::atomic<bool> down_clean_eof{false};
+    std::atomic<bool> down_remote_error{false};
     std::atomic<int64_t> last_activity_sec{now_steady_sec()};
+    std::atomic<int64_t> last_activity_ns{steady_tp_to_ns(dial_tp)};
     const int down_poll_slice =
         (destination.transport == Transport::Udp) ? kUdpPollSliceMs : kTcpPollSliceMs;
 
@@ -2290,6 +2861,8 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                     }
                     if (sr == SpliceResult::Eof) {
                         down_clean_eof.store(true, std::memory_order_relaxed);
+                    } else if (!down_done.load(std::memory_order_acquire)) {
+                        down_remote_error.store(true, std::memory_order_relaxed);
                     }
                     break;
                 }
@@ -2320,6 +2893,10 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                         kRelayIdleTimeoutSec) {
                     continue;
                 }
+                if (errno != EAGAIN && errno != EWOULDBLOCK &&
+                    !down_done.load(std::memory_order_acquire)) {
+                    down_remote_error.store(true, std::memory_order_relaxed);
+                }
                 break;
             }
             if (n == 0 && destination.transport == Transport::Udp) {
@@ -2335,6 +2912,8 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                 break;
             }
             last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
+            last_activity_ns.store(steady_tp_to_ns(std::chrono::steady_clock::now()),
+                                   std::memory_order_relaxed);
             size_t written = 0;
             try {
                 written = flow.stream->write(down_buf->data, static_cast<size_t>(n));
@@ -2347,7 +2926,7 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             if (written < static_cast<size_t>(n)) break;
             if (down_done.load(std::memory_order_relaxed)) break;
         }
-        down_done.store(true, std::memory_order_relaxed);
+        down_done.store(true, std::memory_order_release);
         if (destination.transport == Transport::Tcp) {
             if (down_clean_eof.load(std::memory_order_relaxed)) {
                 flow.stream->close_write();
@@ -2359,6 +2938,7 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         }
         });
     } catch (const std::system_error&) {
+        if (relay_failed_out != nullptr) *relay_failed_out = true;
         ::close(fd);
         flow.stream->abort();
         return false;
@@ -2396,7 +2976,7 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
                 if (ready <= 0) {
                     if (!down_done.load(std::memory_order_relaxed)) {
                         up_error = true;
-                        down_done.store(true, std::memory_order_relaxed);
+                        down_done.store(true, std::memory_order_release);
                     }
                     break;
                 }
@@ -2412,6 +2992,8 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
         }
         if (n == 0) break;
         last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
+        last_activity_ns.store(steady_tp_to_ns(std::chrono::steady_clock::now()),
+                               std::memory_order_relaxed);
         counters.uplink[0]->fetch_add(n, std::memory_order_relaxed);
         counters.uplink[1]->fetch_add(n, std::memory_order_relaxed);
         counters.uplink[2]->fetch_add(n, std::memory_order_relaxed);
@@ -2421,7 +3003,7 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
             if (w < 0 && errno == EINTR) continue;
             if (w <= 0) {
                 up_error = true;
-                down_done.store(true, std::memory_order_relaxed);
+                down_done.store(true, std::memory_order_release);
                 break;
             }
             sent += static_cast<size_t>(w);
@@ -2437,41 +3019,60 @@ bool Outbound::dial_native(const Destination& destination, Handoff& flow, Exit e
     if (destination.transport == Transport::Tcp && !up_error) {
         ::shutdown(fd, SHUT_WR);
     } else {
-        down_done.store(true, std::memory_order_relaxed);
+        down_done.store(true, std::memory_order_release);
         ::shutdown(fd, SHUT_RDWR);
     }
     down.join();
     ::close(fd);
+    if (relay_failed_out != nullptr) {
+        *relay_failed_out = (up_error || down_remote_error.load(std::memory_order_relaxed));
+    }
+    if (last_activity_out != nullptr) {
+        *last_activity_out = ns_to_steady_tp(last_activity_ns.load(std::memory_order_relaxed));
+    }
     return true;
 }
 
-bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
+bool Outbound::dial_landing(const std::vector<LandingEndpoint>& endpoints, Handoff& flow,
                             TrafficCounters& counters, Stats& stats,
                             const Destination& destination, bool connect_already_reported,
-                            std::string* chosen_endpoint_out) const {
+                            std::string* chosen_endpoint_out,
+                            const std::function<void(const std::string&)>& on_dial_succeeded,
+                            bool* relay_failed_out,
+                            std::chrono::steady_clock::time_point* last_activity_out) const {
+    if (relay_failed_out != nullptr) *relay_failed_out = false;
     LandingRecursionGuard guard;
     if (!guard.active) {
-        if (!connect_already_reported) flow.stream->report_connect(false);
+        if (!connect_already_reported) {
+            flow.stream->report_connect(false);
+        } else {
+            flow.stream->abort();
+        }
         return false;
     }
 
-    for (const LandingEndpoint* endpoint : selection.endpoints) {
+    for (const LandingEndpoint& endpoint : endpoints) {
+        if (!endpoint.dial) continue;
         std::shared_ptr<InboundStream> remote;
         try {
-            remote = endpoint->dial(destination);
+            remote = endpoint.dial(destination);
         } catch (...) {
             continue;
         }
         if (!remote) continue;
 
+        const std::string chosen_name = endpoint.name;
         if (chosen_endpoint_out != nullptr) {
-            *chosen_endpoint_out = endpoint->name;
+            *chosen_endpoint_out = chosen_name;
         }
+        const auto dial_tp = std::chrono::steady_clock::now();
+        if (last_activity_out != nullptr) *last_activity_out = dial_tp;
+        if (on_dial_succeeded) on_dial_succeeded(chosen_name);
 
         {
-            StackCounterKey ep_up("outbound>>>landing>>>endpoint>>>", endpoint->name,
+            StackCounterKey ep_up("outbound>>>landing>>>endpoint>>>", chosen_name,
                                   ">>>traffic>>>uplink");
-            StackCounterKey ep_dn("outbound>>>landing>>>endpoint>>>", endpoint->name,
+            StackCounterKey ep_dn("outbound>>>landing>>>endpoint>>>", chosen_name,
                                   ">>>traffic>>>downlink");
             auto tbl = lookup_fast_stats_cached(&stats);
             bool hit = false;
@@ -2497,7 +3098,9 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
 
         std::atomic<bool> down_done{false};
         std::atomic<bool> down_clean_eof{false};
+        std::atomic<bool> down_remote_error{false};
         std::atomic<int64_t> last_activity_sec{now_steady_sec()};
+        std::atomic<int64_t> last_activity_ns{steady_tp_to_ns(dial_tp)};
         CompactThread down;
         try {
             down = CompactThread([&]() {
@@ -2520,6 +3123,8 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                         }
                         if (sr == SpliceResult::Eof) {
                             down_clean_eof.store(true, std::memory_order_relaxed);
+                        } else if (!down_done.load(std::memory_order_acquire)) {
+                            down_remote_error.store(true, std::memory_order_relaxed);
                         }
                         break;
                     }
@@ -2530,7 +3135,12 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                     if (src_fd >= 0) {
                         int ready = wait_fd_readable(src_fd, kTcpPollSliceMs, &down_done,
                                                      last_activity_sec, kRelayIdleTimeoutSec);
-                        if (ready <= 0) break;
+                        if (ready <= 0) {
+                            if (ready < 0 && !down_done.load(std::memory_order_acquire)) {
+                                down_remote_error.store(true, std::memory_order_relaxed);
+                            }
+                            break;
+                        }
                     }
                 }
                 if (!down_buf.has_value()) down_buf.emplace();
@@ -2538,6 +3148,9 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 try {
                     n = remote->read(down_buf->data, kRelayBufferSize);
                 } catch (...) {
+                    if (!down_done.load(std::memory_order_acquire)) {
+                        down_remote_error.store(true, std::memory_order_relaxed);
+                    }
                     break;
                 }
                 if (n == 0) {
@@ -2545,6 +3158,8 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                     break;
                 }
                 last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
+                last_activity_ns.store(steady_tp_to_ns(std::chrono::steady_clock::now()),
+                                       std::memory_order_relaxed);
                 size_t written = 0;
                 try {
                     written = flow.stream->write(down_buf->data, n);
@@ -2560,7 +3175,7 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                 if (written < n) break;
                 if (down_done.load(std::memory_order_relaxed)) break;
             }
-            down_done.store(true, std::memory_order_relaxed);
+            down_done.store(true, std::memory_order_release);
             if (destination.transport == Transport::Tcp) {
                 if (down_clean_eof.load(std::memory_order_relaxed)) {
                     flow.stream->close_write();
@@ -2572,6 +3187,7 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             }
             });
         } catch (const std::system_error&) {
+            if (relay_failed_out != nullptr) *relay_failed_out = true;
             remote->abort();
             flow.stream->abort();
             return false;
@@ -2595,6 +3211,9 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                         up_splice_disabled = true;
                         continue;
                     }
+                    if (sr == SpliceResult::Error) {
+                        up_error = true;
+                    }
                     break;
                 }
             }
@@ -2607,7 +3226,7 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                     if (ready <= 0) {
                         if (!down_done.load(std::memory_order_relaxed)) {
                             up_error = true;
-                            down_done.store(true, std::memory_order_relaxed);
+                            down_done.store(true, std::memory_order_release);
                         }
                         break;
                     }
@@ -2618,10 +3237,14 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
             try {
                 n = flow.stream->read(up_buf->data, kRelayBufferSize);
             } catch (...) {
+                up_error = true;
+                down_done.store(true, std::memory_order_release);
                 break;
             }
             if (n == 0) break;
             last_activity_sec.store(now_steady_sec(), std::memory_order_relaxed);
+            last_activity_ns.store(steady_tp_to_ns(std::chrono::steady_clock::now()),
+                                   std::memory_order_relaxed);
             counters.uplink[0]->fetch_add(n, std::memory_order_relaxed);
             counters.uplink[1]->fetch_add(n, std::memory_order_relaxed);
             counters.uplink[2]->fetch_add(n, std::memory_order_relaxed);
@@ -2635,12 +3258,12 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
                     w = remote->write(up_buf->data + sent, n - sent);
                 } catch (...) {
                     up_error = true;
-                    down_done.store(true, std::memory_order_relaxed);
+                    down_done.store(true, std::memory_order_release);
                     break;
                 }
                 if (w == 0) {
                     up_error = true;
-                    down_done.store(true, std::memory_order_relaxed);
+                    down_done.store(true, std::memory_order_release);
                     break;
                 }
                 sent += w;
@@ -2659,20 +3282,29 @@ bool Outbound::dial_landing(const LandingSelection& selection, Handoff& flow,
         if (destination.transport == Transport::Tcp) {
             if (up_error || (down_done.load(std::memory_order_relaxed) &&
                              !down_clean_eof.load(std::memory_order_relaxed))) {
-                down_done.store(true, std::memory_order_relaxed);
+                down_done.store(true, std::memory_order_release);
                 remote->abort();
             } else {
                 remote->close_write();
             }
         } else {
-            down_done.store(true, std::memory_order_relaxed);
+            down_done.store(true, std::memory_order_release);
             remote->abort();
         }
         down.join();
+        if (relay_failed_out != nullptr) {
+            *relay_failed_out = (up_error || down_remote_error.load(std::memory_order_relaxed));
+        }
+        if (last_activity_out != nullptr) {
+            *last_activity_out = ns_to_steady_tp(last_activity_ns.load(std::memory_order_relaxed));
+        }
         return true;
     }
+    if (relay_failed_out != nullptr) *relay_failed_out = true;
     if (!connect_already_reported) {
         flow.stream->report_connect(false);
+    } else {
+        flow.stream->abort();
     }
     return false;
 }
@@ -2955,18 +3587,18 @@ DialedLinkStream Outbound::dial_direct_tcp_stream(const std::string& host, uint1
 }
 
 std::vector<std::string> Outbound::list_landing_endpoints(const std::string& via_ref) const {
-    std::optional<LandingSelection> selection;
+    std::optional<std::vector<LandingEndpoint>> endpoints;
     if (via_ref == "landing") {
-        selection = resolve_landing(std::nullopt);
+        endpoints = resolve_landing_endpoints(std::nullopt);
     } else if (via_ref.rfind("landing:", 0) == 0 && via_ref.size() > 8) {
-        selection = resolve_landing(via_ref.substr(8));
+        endpoints = resolve_landing_endpoints(via_ref.substr(8));
     }
     std::vector<std::string> names;
-    if (!selection.has_value()) return names;
-    names.reserve(selection->endpoints.size());
-    for (const LandingEndpoint* ep : selection->endpoints) {
-        if (ep != nullptr && !ep->name.empty()) {
-            names.push_back(ep->name);
+    if (!endpoints.has_value()) return names;
+    names.reserve(endpoints->size());
+    for (const LandingEndpoint& ep : *endpoints) {
+        if (!ep.name.empty()) {
+            names.push_back(ep.name);
         }
     }
     return names;
@@ -2988,26 +3620,26 @@ DialedLinkStream Outbound::dial_landing_stream(const std::string& via_ref,
         return {};
     }
 
-    std::optional<LandingSelection> selection;
+    std::optional<std::vector<LandingEndpoint>> endpoints;
     if (via_ref == "landing") {
-        selection = resolve_landing(std::nullopt);
+        endpoints = resolve_landing_endpoints(std::nullopt);
     } else if (via_ref.rfind("landing:", 0) == 0 && via_ref.size() > 8) {
-        selection = resolve_landing(via_ref.substr(8));
+        endpoints = resolve_landing_endpoints(via_ref.substr(8));
     } else {
         error = "link via landing dial failed";
         return {};
     }
 
-    if (!selection.has_value() || selection->endpoints.empty()) {
+    if (!endpoints.has_value() || endpoints->empty()) {
         error = "link via landing dial failed";
         return {};
     }
 
     if (!pinned_endpoint.empty()) {
         const LandingEndpoint* matched = nullptr;
-        for (const LandingEndpoint* endpoint : selection->endpoints) {
-            if (endpoint != nullptr && endpoint->name == pinned_endpoint) {
-                matched = endpoint;
+        for (const LandingEndpoint& endpoint : *endpoints) {
+            if (endpoint.name == pinned_endpoint) {
+                matched = &endpoint;
                 break;
             }
         }
@@ -3031,18 +3663,18 @@ DialedLinkStream Outbound::dial_landing_stream(const std::string& via_ref,
         return DialedLinkStream{std::move(stream), matched->name, sharing};
     }
 
-    for (const LandingEndpoint* endpoint : selection->endpoints) {
-        if (endpoint == nullptr || !endpoint->dial) continue;
+    for (const LandingEndpoint& endpoint : *endpoints) {
+        if (!endpoint.dial) continue;
         std::shared_ptr<InboundStream> stream;
         try {
-            stream = endpoint->dial(destination);
+            stream = endpoint.dial(destination);
         } catch (...) {
             continue;
         }
         if (!stream) continue;
         CarrierSharing sharing =
             (stream->splice_read_fd() >= 0) ? CarrierSharing::Dedicated : CarrierSharing::Unknown;
-        return DialedLinkStream{std::move(stream), endpoint->name, sharing};
+        return DialedLinkStream{std::move(stream), endpoint.name, sharing};
     }
 
     error = "link via landing dial failed";

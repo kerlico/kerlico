@@ -200,10 +200,30 @@ struct Ipv6HeaderWalkResult {
     bool valid{false};
     bool is_fragmented{false};
     bool is_non_initial_fragment{false};
+    bool upper_confirmed_non_icmpv6_error{false};
     uint32_t frag_id{0};
+    uint8_t frag_proto{0};
     uint8_t upper_proto{0};
     size_t upper_offset{40};
 };
+
+bool is_confirmed_non_icmpv6_upper_proto(uint8_t proto) noexcept {
+    switch (proto) {
+        case kProtoIcmpV4:
+        case 4:    // IPv4-in-IPv6
+        case kProtoTcp:
+        case kProtoUdp:
+        case 41:   // IPv6-in-IPv6
+        case 47:   // GRE
+        case 59:   // No Next Header (RFC 8200 §4.7)
+        case 115:  // L2TP
+        case 132:  // SCTP
+        case 136:  // UDPLite
+            return true;
+        default:
+            return false;
+    }
+}
 
 Ipv6HeaderWalkResult walk_ipv6_extension_headers(std::span<const uint8_t> pkt) noexcept {
     Ipv6HeaderWalkResult res;
@@ -213,37 +233,58 @@ Ipv6HeaderWalkResult walk_ipv6_extension_headers(std::span<const uint8_t> pkt) n
 
     uint8_t next_hdr = pkt[6];
     size_t offset = 40;
-    for (int ext = 0; ext < 6; ++ext) {
-        if (next_hdr == 0 || next_hdr == 43 || next_hdr == 60) {
+    while (offset <= total) {
+        // RFC 8200 / RFC 7045 standard variable-length IPv6 extension headers:
+        // Hop-by-Hop (0), Routing (43), Destination Options (60),
+        // Mobility (135), HIP (139), Shim6 (140).
+        if (next_hdr == 0 || next_hdr == 43 || next_hdr == 60 ||
+            next_hdr == 135 || next_hdr == 139 || next_hdr == 140) {
             if (offset + 8 > total) return res;
             const size_t ext_len = (static_cast<size_t>(pkt[offset + 1]) + 1) * 8;
             if (offset + ext_len > total) return res;
             next_hdr = pkt[offset];
             offset += ext_len;
-        } else if (next_hdr == 51) {  // RFC 4302 AH
+        } else if (next_hdr == 51) {  // RFC 4302 Authentication Header
             if (offset + 8 > total) return res;
             const size_t ext_len = (static_cast<size_t>(pkt[offset + 1]) + 2) * 4;
-            if (offset + ext_len > total) return res;
+            if (ext_len < 8 || offset + ext_len > total) return res;
             next_hdr = pkt[offset];
             offset += ext_len;
         } else if (next_hdr == 44) {  // RFC 8200 Fragment Header (8 bytes)
             if (offset + 8 > total) return res;
             const uint16_t off_flags = read_be16(pkt.data() + offset + 2);
-            res.is_fragmented = true;
-            res.is_non_initial_fragment = (off_flags & 0xFFF8u) != 0;
-            res.frag_id = read_be32(pkt.data() + offset + 4);
+            if (!res.is_fragmented) {
+                res.is_fragmented = true;
+                res.frag_id = read_be32(pkt.data() + offset + 4);
+                res.frag_proto = pkt[offset];
+            }
             next_hdr = pkt[offset];
             offset += 8;
-            // Stop at the Fragment Header boundary so initial and subsequent fragments
-            // always observe the identical `upper_proto` and `frag_id`.
-            break;
+            if ((off_flags & 0xFFF8u) != 0) {
+                res.is_non_initial_fragment = true;
+                break;
+            }
         } else {
             break;
         }
     }
+
     res.valid = true;
     res.upper_proto = next_hdr;
     res.upper_offset = offset;
+
+    if (!res.is_non_initial_fragment) {
+        if (next_hdr == kProtoIcmpV6) {
+            if (offset + 2 <= total) {
+                const uint8_t icmp6_type = pkt[offset];
+                // RFC 4443 §2.1 & §2.4(e): types 0..127 are ICMPv6 errors; type 137 is Redirect.
+                res.upper_confirmed_non_icmpv6_error =
+                    (icmp6_type >= 128 && icmp6_type != 137);
+            }
+        } else if (is_confirmed_non_icmpv6_upper_proto(next_hdr)) {
+            res.upper_confirmed_non_icmpv6_error = true;
+        }
+    }
     return res;
 }
 
@@ -252,11 +293,13 @@ bool should_suppress_icmp_error(std::span<const uint8_t> pkt,
                                 const ip_stack::IpAddr& src_ip,
                                 const ip_stack::IpAddr& dst_ip) noexcept {
     if (!src_ip.valid() || !dst_ip.valid()) return true;
-    if (is_unspecified_addr(src_ip) || is_loopback_addr(src_ip) ||
-        is_multicast_or_broadcast_addr(src_ip)) {
+    if (is_unspecified_addr(src_ip) || is_zero_net_v4(src_ip) ||
+        is_loopback_addr(src_ip) || is_multicast_or_broadcast_addr(src_ip) ||
+        is_reserved_v4(src_ip)) {
         return true;
     }
-    if (is_multicast_or_broadcast_addr(dst_ip)) {
+    if (is_multicast_or_broadcast_addr(dst_ip) || is_loopback_addr(dst_ip) ||
+        is_unspecified_addr(dst_ip) || is_zero_net_v4(dst_ip)) {
         return true;
     }
 
@@ -281,13 +324,9 @@ bool should_suppress_icmp_error(std::span<const uint8_t> pkt,
     }
 
     const auto walk = walk_ipv6_extension_headers(pkt);
-    if (!walk.valid) return true;
-    if (walk.is_non_initial_fragment) return true;
-    if (walk.upper_proto == kProtoIcmpV6) {
-        if (walk.upper_offset + 2 > pkt.size()) return true;
-        const uint8_t icmp6_type = pkt[walk.upper_offset];
-        // RFC 4443 §2.1 & §2.4(e): types 0..127 are ICMPv6 errors; type 137 is Redirect.
-        if (icmp6_type < 128 || icmp6_type == 137) return true;
+    if (!walk.valid || walk.is_non_initial_fragment ||
+        !walk.upper_confirmed_non_icmpv6_error) {
+        return true;
     }
     return false;
 }
@@ -340,9 +379,10 @@ int32_t PrefixTrie::longest_prefix_match(const ip_stack::IpAddr& addr) const noe
 
 bool NeighborIngressPolicy::allows_prefix_and_accepted(
     const ip_stack::IpAddr& src_ip) const noexcept {
-    if (!src_ip.valid() || is_unspecified_addr(src_ip) ||
+    if (!src_ip.valid() || is_unspecified_addr(src_ip) || is_zero_net_v4(src_ip) ||
         is_loopback_addr(src_ip) || is_multicast_or_broadcast_addr(src_ip) ||
-        is_link_local_v6(src_ip)) {
+        is_reserved_v4(src_ip) || is_link_local_v4(src_ip) ||
+        is_link_local_v6(src_ip) || is_ipv4_mapped_v6(src_ip)) {
         return false;
     }
     if (allow_in_prefixes.empty()) return false;
@@ -409,9 +449,20 @@ bool FibSnapshot::validate_ingress_source(const std::string& ingress_neighbor,
                                           const ip_stack::IpAddr& src_ip) const noexcept {
     const auto it = neighbor_ingress_.find(ingress_neighbor);
     if (it == neighbor_ingress_.end()) return false;
+    if ((icmp_source_v4_.has_value() && src_ip == *icmp_source_v4_) ||
+        (icmp_source_v6_.has_value() && src_ip == *icmp_source_v6_)) {
+        return false;
+    }
     if (!it->second.allows_prefix_and_accepted(src_ip)) return false;
+
+    const FibRouteEntry* best = lookup(src_ip);
+    // Reject remote packets spoofing any address belonging to this router's own LocalTun,
+    // even when strict_rpf is disabled and a covering supernet/default route was accepted.
+    if (best != nullptr && best->disposition == FibDisposition::LocalTun) {
+        return false;
+    }
+
     if (it->second.strict_rpf) {
-        const FibRouteEntry* best = lookup(src_ip);
         if (best == nullptr || best->disposition != FibDisposition::PeerLink) {
             return false;
         }
@@ -500,7 +551,8 @@ uint32_t compute_flow_hash(std::span<const uint8_t> pkt) noexcept {
         const uint8_t family_tag = 6;
         h = fnv1a_mix(h, &family_tag, 1);
         h = fnv1a_mix(h, pkt.data() + 8, 32);  // src(16) + dst(16)
-        h = fnv1a_mix(h, &walk.upper_proto, 1);
+        const uint8_t hash_proto = walk.is_fragmented ? walk.frag_proto : walk.upper_proto;
+        h = fnv1a_mix(h, &hash_proto, 1);
 
         const uint8_t frag_tag = walk.is_fragmented ? 1 : 0;
         h = fnv1a_mix(h, &frag_tag, 1);
@@ -698,7 +750,15 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
         }
     }
 
-    // 4. Destination LPM lookup.
+    // 4. Never forward packets destined to loopback, link-local, multicast/broadcast,
+    //    or unspecified addresses (even when an overlay 0.0.0.0/0 or ::/0 default route exists),
+    //    nor packets carrying multicast/broadcast source addresses.
+    if (is_non_routable_packet_dst(dst_ip) || is_multicast_or_broadcast_addr(src_ip)) {
+        fib_drops_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // 5. Destination LPM lookup.
     const FibRouteEntry* route = snap.lookup(dst_ip);
     if (route == nullptr || route->disposition == FibDisposition::Drop) {
         fib_drops_.fetch_add(1, std::memory_order_relaxed);

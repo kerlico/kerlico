@@ -69,6 +69,11 @@ public:
         return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
     }
 
+    static bool cloexec(int fd) {
+        int flags = ::fcntl(fd, F_GETFD);
+        return flags >= 0 && ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
+    }
+
     // The caller holds the flow and table locks through publication.
     void add(const void* owner, uint64_t peer, int fd, const std::shared_ptr<Flow>& flow) {
         const auto id = next_.fetch_add(1, std::memory_order_relaxed);
@@ -131,8 +136,16 @@ private:
         poll_ = ::kqueue();
 #endif
         try {
-            if (poll_ < 0 || ::pipe(pipe_) || !nonblocking(pipe_[0]) || !nonblocking(pipe_[1]) ||
-                !interest(pipe_[0], 0, 0, Read)) throw std::system_error(errno, std::generic_category());
+            if (poll_ < 0 ||
+#ifndef __linux__
+                !cloexec(poll_) ||
+#endif
+                ::pipe(pipe_) ||
+                !cloexec(pipe_[0]) || !cloexec(pipe_[1]) ||
+                !nonblocking(pipe_[0]) || !nonblocking(pipe_[1]) ||
+                !interest(pipe_[0], 0, 0, Read)) {
+                throw std::system_error(errno, std::generic_category());
+            }
             thread_ = CompactThread([this] { run(); }, 1024 * 1024);
         } catch (...) {
             close_poll();
@@ -201,8 +214,8 @@ private:
         it = entries_.find(id);
         if (!it) return;
         auto& e = *it;
-        if (mask == Done || mask == Failed || !interest(e.fd, id, e.mask, mask)) {
-            retire(id, mask != Done);
+        if ((mask & (Done | Failed)) || !interest(e.fd, id, e.mask, mask)) {
+            retire(id, (mask & Failed) != 0 || !(mask & Done));
         } else {
             e.mask = mask;
         }
@@ -231,14 +244,15 @@ private:
                 auto& ev = events[i];
 #ifdef __linux__
                 auto id = ev.data.u64;
-                int mask = (ev.events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP) ? Read : 0) |
-                           (ev.events & (EPOLLOUT | EPOLLHUP) ? Write : 0);
-                if (ev.events & EPOLLERR) mask = Failed;
+                int mask = 0;
+                if (ev.events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) mask |= Read;
+                if (ev.events & (EPOLLOUT | EPOLLHUP)) mask |= Write;
+                if (ev.events & EPOLLERR) mask |= Failed;
                 int64_t hint = -1;
 #else
                 auto id = reinterpret_cast<uintptr_t>(ev.udata);
                 int mask = ev.filter == EVFILT_READ ? Read : Write;
-                if (ev.flags & EV_ERROR) mask = Failed;
+                if (ev.flags & EV_ERROR) mask |= Failed;
                 int64_t hint = ev.data;
 #endif
                 if (id) {

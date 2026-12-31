@@ -174,6 +174,108 @@ int main() {
                     "GET / HTTP/1.1\r\nHost: exact.example.com:8080\r\n\r\n");
     }
 
+    // Regression: `geoip:!cn` vs `geoip:cn`, unknown `geoip:!<tag>` fail-closed behavior,
+    // canonical 16-byte IPv6 `IpExact`, and label-boundary-anchored `GeositeGeneric`.
+    {
+        Outbound routed;
+        std::string hit_endpoint;
+        auto make_ep = [&](const std::string& name) {
+            routed.add_landing_endpoint(
+                {name, [&, name](const Destination&) -> std::shared_ptr<InboundStream> {
+                     hit_endpoint = name;
+                     auto s = std::make_shared<LoopStream>();
+                     s->close_input();
+                     return s;
+                 }});
+        };
+        make_ep("ep-v6-exact");
+        make_ep("ep-gs-ads");
+        make_ep("ep-unknown-neg");
+        make_ep("ep-non-cn");
+        make_ep("ep-cn");
+
+        std::string dns_err;
+        auto dns_cfg = DnsConfig::parse(R"({
+          "hosts": {
+            "v6canon.test": "2001:db8::1",
+            "downloads-myads.example": "223.5.5.5",
+            "notads.example.com": "223.5.5.5",
+            "alidns.cn.test": "223.5.5.5",
+            "alidns6.cn.test": "2400:3200::1",
+            "cf.global.test": "1.1.1.1",
+            "goog.global.test": "8.8.8.8"
+          }
+        })", dns_err);
+        assert(dns_cfg.has_value());
+
+        NodeRoute nr;
+        nr.dns = std::make_shared<DnsResolver>(*dns_cfg);
+        nr.default_choice = OutboundChoice::Landing;
+        nr.landing_policy = "ep-cn";
+        nr.rules = {
+            Rule{{"ip:2001:0db8:0000:0000:0000:0000:0000:0001"},
+                 OutboundChoice::Landing, "ep-v6-exact"},
+            Rule{{"geosite:ads.example"}, OutboundChoice::Landing, "ep-gs-ads"},
+            Rule{{"geoip:!nonexistent_tag"}, OutboundChoice::Landing, "ep-unknown-neg"},
+            Rule{{"geoip:!cn"}, OutboundChoice::Landing, "ep-non-cn"},
+        };
+        routed.set_node_route("n-geo", nr);
+
+        auto check_geo = [&](const std::string& host, const std::string& expected_ep) {
+            hit_endpoint.clear();
+            auto client = std::make_shared<LoopStream>();
+            client->close_input();
+            Handoff h{"n-geo", "alice", Destination{host, 443, Transport::Tcp}, client};
+            assert(routed.dispatch_node(std::move(h), stats));
+            assert(hit_endpoint == expected_ep);
+        };
+
+        // Canonical 16-byte IPv6 IpExact matches compressed literal and DNS-resolved host:
+        check_geo("2001:db8::1", "ep-v6-exact");
+        check_geo("v6canon.test", "ep-v6-exact");
+
+        // GeositeGeneric matches exact domain and `.suffix`, NOT mid-label substring:
+        check_geo("ads.example", "ep-gs-ads");
+        check_geo("tracker.ads.example", "ep-gs-ads");
+        check_geo("downloads-myads.example", "ep-cn");
+        check_geo("notads.example.com", "ep-cn");
+
+        // `geoip:!cn` rejects CN IPs (falling through to `ep-cn`) and matches non-CN public IPs
+        // (also proving `geoip:!nonexistent_tag` above did NOT hijack all IPs!):
+        check_geo("223.5.5.5", "ep-cn");
+        check_geo("114.114.114.114", "ep-cn");
+        check_geo("2400:3200::1", "ep-cn");
+        check_geo("alidns.cn.test", "ep-cn");
+        check_geo("alidns6.cn.test", "ep-cn");
+
+        check_geo("1.1.1.1", "ep-non-cn");
+        check_geo("8.8.8.8", "ep-non-cn");
+        check_geo("2606:4700:4700::1111", "ep-non-cn");
+        check_geo("cf.global.test", "ep-non-cn");
+        check_geo("goog.global.test", "ep-non-cn");
+
+        // Positive `geoip:cn` rule also matches CN IPs and skips non-CN public IPs:
+        NodeRoute nr_pos;
+        nr_pos.dns = nr.dns;
+        nr_pos.default_choice = OutboundChoice::Landing;
+        nr_pos.landing_policy = "ep-non-cn";
+        nr_pos.rules = {Rule{{"geoip:cn"}, OutboundChoice::Landing, "ep-cn"}};
+        routed.set_node_route("n-geo-pos", nr_pos);
+
+        auto check_pos = [&](const std::string& host, const std::string& expected_ep) {
+            hit_endpoint.clear();
+            auto client = std::make_shared<LoopStream>();
+            client->close_input();
+            Handoff h{"n-geo-pos", "alice", Destination{host, 443, Transport::Tcp}, client};
+            assert(routed.dispatch_node(std::move(h), stats));
+            assert(hit_endpoint == expected_ep);
+        };
+        check_pos("223.5.5.5", "ep-cn");
+        check_pos("2400:3200::1", "ep-cn");
+        check_pos("1.1.1.1", "ep-non-cn");
+        check_pos("8.8.8.8", "ep-non-cn");
+    }
+
     std::printf("stats and landing registry tests ok\n");
     return 0;
 }

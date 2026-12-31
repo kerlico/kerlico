@@ -50,9 +50,8 @@ flowchart TB
             N2["Node B socks5:1080<br/>rules/outbound"]
             N3["Node C hy2:8443<br/>rules/outbound"]
         end
-        SCHED["Dispatch thread<br/>polls each node for ready streams"]
-        OUT["Unified outbound module<br/>sdk/kerlico/outbound"]
-        DNS["DNS module<br/>hosts/upstreams/listeners"]
+        OUT["Unified outbound module<br/>sdk/kerlico/outbound<br/>Outbound::dispatch_node"]
+        DNS["DNS module<br/>sdk/kerlico/dns"]
         FAKE["FakeDNS / sniffing"]
         STATS["Stats counters"]
         API["gRPC management API<br/>Users/Stats"]
@@ -64,10 +63,8 @@ flowchart TB
         LAND["Landing client pool<br/>vless/anytls/socks/ss2022/mieru/hy2/wg"]
     end
     PEER["Remote proxy client<br/>(any external implementation)"] -->|"Internet: protocol handshake"| NODES
-    NODES --> SCHED --> OUT
-    SCHED --> FAKE
-    FAKE --> OUT
-    OUT --> DNS
+    NODES -->|"Handoff"| OUT
+    OUT --> FAKE & DNS
     OUT --> E1 & E2
     E3 --> LAND --> NET1["Internet<br/>upstream landing nodes"]
     OUT --> STATS
@@ -86,7 +83,6 @@ Key points:
 sequenceDiagram
     participant C as External proxy client
     participant I as Inbound node
-    participant S as Dispatch thread
     participant R as Routing (FakeDNS/sniffing/rules)
     participant O as Outbound module
     participant L as Landing policy
@@ -94,9 +90,8 @@ sequenceDiagram
 
     C->>I: Protocol handshake + target request
     I->>I: Authenticate, parse target
-    I->>S: Handoff(node, user, target, stream)
-    S->>R: Take ready stream
-    R->>R: Restore FakeDNS address (optional) / sniff hostname
+    I->>O: dispatch_node(Handoff, Stats)
+    O->>R: Restore FakeDNS address (optional) / sniff hostname
     R->>R: Match node rules in order (domain/full/keyword/regexp/geosite/geoip)
     R->>R: No match → node default exit, then built-in private-network rule
     R-->>O: Exit + DialTarget
@@ -245,7 +240,7 @@ outbound>>>exit-name>>>traffic>>>uplink / downlink      (native-v4/native-v6/war
 outbound>>>landing>>>endpoint>>>name>>>traffic>>>uplink / downlink   (extra breakdown per endpoint name)
 ```
 
-When a stream is established, `Traffic::bind` fetches 6 atomic counter handles; the data path then accumulates without locks.
+When a stream is established, `Stats::bind` fetches atomic counter handles (`TrafficCounters`); the data path then accumulates without locks.
 
 ## 4. Server component details
 
@@ -279,19 +274,17 @@ flowchart LR
 flowchart LR
     subgraph CORE["Server core"]
         SRV["Server"]
-        SRV --> ND["Node{tag, protocol, transport,<br/>listen_family, inbound, rules,<br/>outbound, sniff, landing_policy,<br/>landing_access}"]
+        SRV --> ND["NodeConfig + InboundNode"]
         SRV --> OB["Outbound"]
         SRV --> ST["Stats"]
-        SRV --> DM["dns::Config"]
-        SRV --> RT["runtime contexts<br/>(main / landing)"]
+        SRV --> DM["DnsConfig + DnsResolver"]
     end
     subgraph PROTO["Protocol inbounds (one instance per node)"]
         direction TB
-        V["vless"] & A["anytls"] & S["socks"] & M["mieru"] & H["hy2"] & SS["ss2022"] & WG["wireguard"] & OVPN["openvpn"]
+        V["vless"] & A["anytls"] & S["socks"] & M["mieru"] & H["hy2"] & SS["ss2022 / ss"] & WG["wireguard"] & OVPN["openvpn"]
     end
-    ND -.->|"Accept::accept → Handoff"| PROTO
-    PROTO -->|"Handoff"| SCHED["dispatch"]
-    SCHED --> OB
+    ND -.->|"ProtocolModule::make_inbound"| PROTO
+    PROTO -->|"Handoff"| OB
     OB --> NATX["Native TCP/UDP"] & WARPX["WARP tunnel"] & LANDX["Multi-landing registry"]
 ```
 
@@ -308,11 +301,11 @@ flowchart LR
 ```mermaid
 flowchart TB
     U["UDP Handoff (node, user, peer, host, port)"] --> K["Session key"]
-    K --> T["udp::Table"]
+    K --> T["Outbound UDP session table"]
     T --> FST{"First route selection?"}
-    FST -->|"Yes"| SEL["Rules/default pick Exit (+ landing endpoint)<br/>shared with concurrent packets via OnceLock"]
+    FST -->|"Yes"| SEL["Rules/default pick Exit (+ landing endpoint)<br/>recorded under session table lock"]
     FST -->|"No"| KEEP["Reuse the session's first selection<br/>reset after 300s idle"]
-    SEL & KEEP --> DP["Outbound dials per Exit<br/>Native: shared local socket<br/>Landing: shared association"]
+    SEL & KEEP --> DP["Outbound dials per Exit<br/>Native: adopted or local socket<br/>Landing: shared association"]
 ```
 
 ### 4.4 Standalone DNS module (`sdk/kerlico/dns`)
@@ -610,7 +603,7 @@ Guarantees on the core outbound and DNS hot paths:
 
 ## 7. Build requirements and verification
 
-Use C++20 and CMake 3.22 or newer on macOS or Linux. The Kerlico entry points declare CMake 3.21. A clean configuration also runs `sdk/cmake/BuildBoringSSL.cmake`, which configures and builds `sdk/third_party/boringssl` with the same CMake executable. BoringSSL requires 3.22 and supplies the imported `kerlico-crypto` and `kerlico-ssl` targets.
+Use C++20 and CMake 3.22 or newer on macOS or Linux. Both the root and SDK `CMakeLists.txt` entry points require CMake 3.22. A clean configuration also runs `sdk/cmake/BuildBoringSSL.cmake`, which configures and builds `sdk/third_party/boringssl` with the same CMake executable and supplies the imported `kerlico-crypto` and `kerlico-ssl` targets.
 
 Hysteria 2 builds its own lsquic against those targets and zlib. Shared BLAKE3 lives in `sdk/third_party/blake3` (`kerlico-blake3`, used by `shadowsocks` and `vless`). Shared HTTP/2 code uses `sdk/third_party/lshpack`. Tests that need certificates call `kerlico_test_certificate()`, which runs the `openssl` CLI during configuration and writes the test identity under the build directory.
 

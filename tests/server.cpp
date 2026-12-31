@@ -190,20 +190,46 @@ int main() {
 
     Server server;
     std::string error;
-    assert(server.run(config_text, error));
+    const bool server_started = server.run(config_text, error);
+    assert(server_started);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     // Both nodes relay independently, and domain requests invoke standalone DNS by default.
-    assert(socks_connect_relay(plain_port, echo_port, "via plain"));
-    assert(socks_connect_domain_relay(plain_port, "echo.kerlico.internal", echo_port,
-                                      "via standalone dns"));
-    assert(socks_connect_relay(auth_port, echo_port, "via auth", "alice", "secret"));
+    const bool ok_plain = socks_connect_relay(plain_port, echo_port, "via plain");
+    assert(ok_plain);
+    const bool ok_dns = socks_connect_domain_relay(
+        plain_port, "echo.kerlico.internal", echo_port, "via standalone dns");
+    assert(ok_dns);
+    const bool ok_auth = socks_connect_relay(auth_port, echo_port, "via auth", "alice", "secret");
+    assert(ok_auth);
+
+    const uint64_t expected_plain_bytes =
+        std::strlen("via plain") + std::strlen("via standalone dns");
+    const uint64_t expected_auth_bytes = std::strlen("via auth");
+    for (int i = 0; i < 50; ++i) {
+        if (server.stats().get("inbound>>>plain>>>traffic>>>downlink") >= expected_plain_bytes &&
+            server.stats().get("inbound>>>auth>>>traffic>>>downlink") >= expected_auth_bytes) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    assert(server.stats().get("inbound>>>plain>>>traffic>>>uplink") == expected_plain_bytes);
+    assert(server.stats().get("inbound>>>plain>>>traffic>>>downlink") == expected_plain_bytes);
+    assert(server.stats().get("inbound>>>auth>>>traffic>>>uplink") == expected_auth_bytes);
+    assert(server.stats().get("inbound>>>auth>>>traffic>>>downlink") == expected_auth_bytes);
+    assert(server.stats().get("user>>>alice@example>>>traffic>>>uplink") == expected_auth_bytes);
+    assert(server.stats().get("user>>>alice@example>>>traffic>>>downlink") == expected_auth_bytes);
+    assert(server.stats().get("outbound>>>native-v4>>>traffic>>>uplink") ==
+           expected_plain_bytes + expected_auth_bytes);
+    assert(server.stats().get("outbound>>>native-v4>>>traffic>>>downlink") ==
+           expected_plain_bytes + expected_auth_bytes);
 
     // A config naming an uncompiled protocol is rejected without starting.
     Server broken;
-    assert(!broken.run(R"({
+    const bool broken_started = broken.run(R"({
       "inbounds": [{ "tag": "n", "protocol": "uncompiled-test", "listen": "0.0.0.0", "port": 1 }]
-    })", error));
+    })", error);
+    assert(!broken_started);
     assert(error == "protocol not compiled: uncompiled-test");
 
     // Classic Shadowsocks (`ss` / `shadowsocks`) inbound + landing assembly,
@@ -236,19 +262,35 @@ int main() {
             }
           ]
         })";
-        assert(ss_srv.run(ss_cfg, error));
+        const bool ss_started = ss_srv.run(ss_cfg, error);
+        assert(ss_started);
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        assert(socks_connect_domain_relay(socks_entry, "ss-echo.internal", echo_port,
-                                          "via classic ss"));
+        const bool ok_ss = socks_connect_domain_relay(
+            socks_entry, "ss-echo.internal", echo_port, "via classic ss");
+        assert(ok_ss);
+
+        const uint64_t expected_ss_bytes = std::strlen("via classic ss");
+        for (int i = 0; i < 50; ++i) {
+            if (ss_srv.stats().get("inbound>>>entry>>>traffic>>>downlink") >= expected_ss_bytes) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(ss_srv.stats().get("inbound>>>entry>>>traffic>>>uplink") == expected_ss_bytes);
+        assert(ss_srv.stats().get("inbound>>>entry>>>traffic>>>downlink") == expected_ss_bytes);
+        assert(ss_srv.stats().get(
+                   "outbound>>>landing>>>endpoint>>>classic-ss>>>traffic>>>uplink") ==
+               expected_ss_bytes);
 
         // `ss2022` protocol must still reject classic AEAD ciphers.
         Server bad_ss2022;
-        assert(!bad_ss2022.run(R"({
+        const bool bad_ss_started = bad_ss2022.run(R"({
           "inbounds": [{
             "tag": "bad", "protocol": "ss2022", "listen": "127.0.0.1", "port": 1080,
             "settings": { "method": "aes-256-gcm", "password": "pw" }
           }]
-        })", error));
+        })", error);
+        assert(!bad_ss_started);
         assert(error == "node bad failed to start: ss2022 nodes need a 2022-blake3 method");
     }
 

@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -202,6 +203,7 @@ public:
     P2pPunchStatsSnapshot stats() const noexcept;
 
 private:
+    bool init_locked(std::string& error);
     std::shared_ptr<RawTcpStream> run_one_punch_round(bool& timed_out_waiting,
                                                       std::string& error);
 
@@ -211,6 +213,9 @@ private:
     bool single_stream_lowat_{false};
     FallbackDialFn fallback_dial_;
 
+    mutable std::mutex lifecycle_mu_;
+    std::condition_variable lifecycle_cv_;
+    uint32_t active_ops_{0};
     std::array<uint8_t, 32> secret_{};
     std::array<uint8_t, 16> rendezvous_id_{};
     bool initialized_{false};
