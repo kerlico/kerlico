@@ -180,6 +180,9 @@ public:
     // Sweeps expired TTL entries from the DNS cache; returns number of entries removed.
     size_t prune_expired() const;
 
+    // Evicts cached A and AAAA answers for `host` so dynamic DDNS endpoints refresh immediately.
+    void invalidate(const std::string& host) const;
+
     FakeDnsPool& fake_pool() { return fake_pool_; }
     const FakeDnsPool& fake_pool() const { return fake_pool_; }
 

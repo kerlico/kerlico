@@ -5,12 +5,15 @@
 /// §4.0 for node granularity.
 
 #include "api.hpp"
+#include "kerlico/bgp/bgp_config.hpp"
 #include "kerlico/core/domain.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/module/module.hpp"
 #include "kerlico/outbound/outbound.hpp"
+#include "kerlico/outbound/p2p_assist.hpp"
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -62,6 +65,7 @@ struct LinkConfig {
     uint32_t probe_timeout_ms{0};
     uint32_t fast_failover_ms{0};
     bool fast_failover_explicit{false};
+    std::optional<LinkP2pConfig> p2p;
     std::string settings_json{"{}"};
 };
 
@@ -86,7 +90,14 @@ struct BgpNeighborServerConfig {
     uint16_t hold_time_sec{0};  // 0 when omitted (filled from LinkDefaults)
     uint32_t max_prefixes{2000};
     uint32_t local_pref{100};
+    bool local_pref_explicit{false};
+    std::optional<std::string> local_role;
+    bool strict_role{false};
     bool route_reflector_client{false};
+    bgp::BgpAddPathMode add_path{bgp::BgpAddPathMode::None};
+    uint32_t add_path_max{4};
+    std::optional<std::vector<bgp::RouteMapRule>> import_policy;
+    std::optional<std::vector<bgp::RouteMapRule>> export_policy;
     bool aigp{false};
     bool telemetry_routing{false};
     bool strict_rpf{false};
@@ -106,7 +117,14 @@ struct BgpExternalNeighborServerConfig {
     uint16_t hold_time_sec{180};
     uint32_t max_prefixes{2000};
     uint32_t local_pref{100};
+    bool local_pref_explicit{false};
+    std::optional<std::string> local_role;
+    bool strict_role{false};
     bool route_reflector_client{false};
+    bgp::BgpAddPathMode add_path{bgp::BgpAddPathMode::None};
+    uint32_t add_path_max{4};
+    std::optional<std::vector<bgp::RouteMapRule>> import_policy;
+    std::optional<std::vector<bgp::RouteMapRule>> export_policy;
     bool aigp{false};
     bool telemetry_routing{false};
     bool strict_rpf{false};
@@ -118,8 +136,10 @@ struct BgpExternalNeighborServerConfig {
 struct BgpServerConfig {
     uint32_t asn{};
     std::string router_id;
+    uint32_t max_paths{1};
     BgpTunServerConfig tun;
     std::vector<std::string> networks;
+    std::map<std::string, std::vector<bgp::RouteMapRule>> route_maps;
     std::vector<BgpNeighborServerConfig> neighbors;
     std::optional<std::string> listen;
     uint16_t listen_port{179};
@@ -133,6 +153,7 @@ struct ServerConfig {
     std::vector<LandingEndpointConfig> landing_endpoints;
     std::vector<LandingPolicyConfig> landing_policies;
     std::optional<std::string> default_landing_policy;
+    std::optional<P2pAssistConfig> p2p_assist;
     std::vector<LinkConfig> links;
     std::optional<BgpServerConfig> bgp;
 

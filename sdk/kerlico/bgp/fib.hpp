@@ -27,12 +27,20 @@ enum class FibDisposition : uint8_t {
     PeerLink = 3,
 };
 
+struct FibEcmpNextHop {
+    std::string neighbor_name;
+    std::shared_ptr<PeerLink> peer_link;
+    std::shared_ptr<std::atomic<bool>> link_retired;
+    uint64_t hash_seed{0};
+};
+
 struct FibRouteEntry {
     FibDisposition disposition{FibDisposition::Drop};
     ip_stack::IpCidr prefix{};
     std::string neighbor_name;
     std::shared_ptr<PeerLink> peer_link;
     std::shared_ptr<std::atomic<bool>> link_retired;
+    std::vector<FibEcmpNextHop> ecmp_legs;
     std::optional<ip_stack::IpAddr> gateway;
 };
 

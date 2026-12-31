@@ -1,4 +1,5 @@
 #include "kerlico/outbound/outbound.hpp"
+#include "kerlico/outbound/p2p_assist.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -387,6 +389,415 @@ int main() {
             "landing:ep-recursive", Destination{"10.0.0.2", 4500, Transport::Tcp}, "", err);
         assert(rec.stream == nullptr);
         assert(inner_err == "recursive landing dial rejected");
+    }
+
+    // 7. Opt-in P2pAssistServer & P2pPunchCoordinator: 0600 secret hygiene, external endpoint
+    //    probe, wrong-secret rejection, hole-punch stream pairing, and directFallback.
+    {
+        const std::string good_secret_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const std::string bad_secret_b64 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        const std::string good_path =
+            "/tmp/kerlico_p2p_good_" + std::to_string(::getpid()) + ".key";
+        const std::string bad_path =
+            "/tmp/kerlico_p2p_bad_" + std::to_string(::getpid()) + ".key";
+        const std::string perm_path =
+            "/tmp/kerlico_p2p_perm_" + std::to_string(::getpid()) + ".key";
+
+        auto write_key_file = [](const std::string& p, const std::string& body, mode_t mode) {
+            ::unlink(p.c_str());
+            int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+            assert(fd >= 0);
+            assert(::fchmod(fd, mode) == 0);
+            assert(::write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size()));
+            ::close(fd);
+        };
+        write_key_file(good_path, good_secret_b64 + "\n", 0600);
+        write_key_file(bad_path, bad_secret_b64 + "\n", 0600);
+        write_key_file(perm_path, good_secret_b64 + "\n", 0644);
+
+        // (a) 0644 permissions must be rejected WITHOUT leaking file path or secret contents!
+        {
+            std::array<uint8_t, 32> key_out{};
+            std::string kerr;
+            assert(!load_p2p_secret_file(perm_path, key_out, kerr));
+            assert(kerr.find(perm_path) == std::string::npos);
+            assert(kerr.find(good_secret_b64) == std::string::npos);
+        }
+
+        // (b) Start P2pAssistServer on 127.0.0.1:0 (ephemeral port).
+        P2pAssistConfig acfg;
+        acfg.enabled = true;
+        acfg.listen = "127.0.0.1";
+        acfg.port = 0;
+        acfg.secret_file = good_path;
+        P2pAssistServer broker(acfg);
+        std::string err;
+        assert(broker.start(err));
+        const uint16_t assist_port = broker.bound_port();
+        assert(assist_port > 0);
+
+        // (c) External endpoint probe (`ProbeOnly`) and wrong-secret rejection:
+        LinkP2pConfig pcfg_a;
+        pcfg_a.enabled = true;
+        pcfg_a.assist_address = "127.0.0.1";
+        pcfg_a.assist_port = assist_port;
+        pcfg_a.secret_file = good_path;
+        pcfg_a.rendezvous_id_hex = "00112233445566778899aabbccddeeff";
+        pcfg_a.bind_address = "127.0.0.1";
+        pcfg_a.punch_timeout_ms = 3000;
+
+        P2pPunchCoordinator coord_a(pcfg_a, P2pPunchRole::Dial);
+        auto observed = coord_a.probe_external_endpoint(err);
+        assert(observed.has_value());
+        assert(observed->address == "127.0.0.1" && observed->port > 0);
+        assert(broker.stats().probes_served == 1);
+
+        LinkP2pConfig pcfg_wrong = pcfg_a;
+        pcfg_wrong.secret_file = bad_path;
+        P2pPunchCoordinator coord_wrong(pcfg_wrong, P2pPunchRole::Dial);
+        assert(!coord_wrong.probe_external_endpoint(err).has_value());
+        assert(broker.stats().auth_failures >= 1);
+
+        // (d) Concurrent Dial + Listen hole-punch pairing & full-duplex stream verification:
+        LinkP2pConfig pcfg_b = pcfg_a;
+        P2pPunchCoordinator coord_b(pcfg_b, P2pPunchRole::Listen);
+
+        std::shared_ptr<InboundStream> accepted_stream;
+        std::thread listener_thr([&]() {
+            std::string lerr;
+            accepted_stream = coord_b.accept_stream(lerr);
+        });
+
+        std::string derr;
+        DialedLinkStream dialed = coord_a.dial_stream(derr);
+        listener_thr.join();
+
+        assert(dialed.stream != nullptr && accepted_stream != nullptr);
+        assert(dialed.endpoint_name == "p2p");
+        assert(broker.stats().pairs_matched == 1);
+
+        const char ping_msg[] = "p2p-nat1-hole-punch-hello";
+        const char pong_msg[] = "p2p-nat1-hole-punch-world";
+        assert(dialed.stream->write(reinterpret_cast<const uint8_t*>(ping_msg),
+                                    sizeof(ping_msg)) == sizeof(ping_msg));
+        uint8_t rbuf[64]{};
+        assert(accepted_stream->read(rbuf, sizeof(ping_msg)) == sizeof(ping_msg));
+        assert(std::memcmp(rbuf, ping_msg, sizeof(ping_msg)) == 0);
+
+        assert(accepted_stream->write(reinterpret_cast<const uint8_t*>(pong_msg),
+                                      sizeof(pong_msg)) == sizeof(pong_msg));
+        std::memset(rbuf, 0, sizeof(rbuf));
+        assert(dialed.stream->read(rbuf, sizeof(pong_msg)) == sizeof(pong_msg));
+        assert(std::memcmp(rbuf, pong_msg, sizeof(pong_msg)) == 0);
+
+        dialed.stream.reset();
+        accepted_stream.reset();
+        broker.stop();
+
+        // (e) When assist server is offline and `directFallback` is enabled, coordinator falls back!
+        bool fb_called = false;
+        P2pPunchCoordinator coord_fb(
+            pcfg_a, P2pPunchRole::Dial, nullptr, false,
+            [&](std::string&) -> DialedLinkStream {
+                fb_called = true;
+                return DialedLinkStream{std::make_shared<MemoryStream>(-1), "direct-fb",
+                                        CarrierSharing::Dedicated};
+            });
+        DialedLinkStream fb_res = coord_fb.dial_stream(derr);
+        assert(fb_called && fb_res.stream != nullptr && fb_res.endpoint_name == "direct-fb");
+        assert(coord_fb.stats().fallback_dials == 1);
+
+        // (f) Endpoint host:port parser & IPv6 GUA / ULA / link-local / TUN-exclusion classifier:
+        {
+            std::string phost;
+            uint16_t pport = 0;
+            assert(split_p2p_endpoint_host_port("edge-b.dynv6.net:24500", phost, pport));
+            assert(phost == "edge-b.dynv6.net" && pport == 24500);
+            assert(split_p2p_endpoint_host_port("[240e:390:100::8]:24500", phost, pport));
+            assert(phost == "240e:390:100::8" && pport == 24500);
+            assert(split_p2p_endpoint_host_port("198.51.100.9:4500", phost, pport));
+            assert(phost == "198.51.100.9" && pport == 4500);
+            assert(!split_p2p_endpoint_host_port("240e:390:100::8:24500", phost, pport));
+            assert(!split_p2p_endpoint_host_port("edge-b.dynv6.net:0", phost, pport));
+            assert(!split_p2p_endpoint_host_port("edge-b.dynv6.net:70000", phost, pport));
+            assert(!split_p2p_endpoint_host_port("edge-b.dynv6.net:02450", phost, pport));
+            assert(!split_p2p_endpoint_host_port(":24500", phost, pport));
+
+            const std::vector<std::string> tun_ips = {"10.88.1.1/24", "240e:390:100::99/64"};
+            assert(classify_p2p_local_ip_candidate("240e:390:100::1", false, tun_ips) == 3);
+            assert(classify_p2p_local_ip_candidate("fd88:1234::1", false, tun_ips) == 2);
+            assert(classify_p2p_local_ip_candidate("192.168.1.20", false, tun_ips) == 1);
+            assert(classify_p2p_local_ip_candidate("fe80::1", false, tun_ips) == 0);
+            assert(classify_p2p_local_ip_candidate("::ffff:192.168.1.20", false, tun_ips) == 0);
+            assert(classify_p2p_local_ip_candidate("198.18.0.10", false, tun_ips) == 0);
+            assert(classify_p2p_local_ip_candidate("fc00::10", false, tun_ips) == 0);
+            assert(classify_p2p_local_ip_candidate("169.254.1.2", false, tun_ips) == 0);
+            assert(classify_p2p_local_ip_candidate("127.0.0.1", false, tun_ips) == 0);
+            assert(classify_p2p_local_ip_candidate("::1", false, tun_ips) == 0);
+            assert(classify_p2p_local_ip_candidate("127.0.0.1", true, tun_ips) == 1);
+            assert(classify_p2p_local_ip_candidate("::1", true, tun_ips) == 2);
+            // Overlay TUN addresses MUST be excluded even if they look like unicast / GUA IPs!
+            assert(classify_p2p_local_ip_candidate("10.88.1.1", false, tun_ips) == 0);
+            assert(classify_p2p_local_ip_candidate("240e:0390:0100::99", false, tun_ips) == 0);
+        }
+
+        // (g) IPv4-only P2pAssistServer (`127.0.0.1`) coordinating direct native IPv6 (`[::1]`)
+        //     P2P hole punch via multi-candidate exchange + Happy-Eyeballs IPv6 preference,
+        //     plus `enable_ipv6 = false` forcing IPv4!
+        LoopbackServer v6_check(AF_INET6);
+        const bool host_has_ipv6 = (v6_check.listen_fd >= 0);
+        if (host_has_ipv6) {
+            P2pAssistConfig v4_only_assist;
+            v4_only_assist.enabled = true;
+            v4_only_assist.listen = "127.0.0.1";
+            v4_only_assist.port = 0;
+            v4_only_assist.secret_file = good_path;
+            P2pAssistServer v4_broker(v4_only_assist);
+            assert(v4_broker.start(err));
+
+            LinkP2pConfig p6_a;
+            p6_a.enabled = true;
+            p6_a.assist_address = "127.0.0.1";
+            p6_a.assist_port = v4_broker.bound_port();
+            p6_a.secret_file = good_path;
+            p6_a.rendezvous_id_hex = "11223344556677889900aabbccddeeff";
+            p6_a.enable_ipv6 = true;
+            p6_a.punch_timeout_ms = 3000;
+
+            LinkP2pConfig p6_b = p6_a;
+            P2pPunchCoordinator c6_a(p6_a, P2pPunchRole::Dial);
+            P2pPunchCoordinator c6_b(p6_b, P2pPunchRole::Listen);
+
+            std::shared_ptr<InboundStream> acc6;
+            std::thread thr6([&]() {
+                std::string lerr;
+                acc6 = c6_b.accept_stream(lerr);
+            });
+            DialedLinkStream dial6 = c6_a.dial_stream(derr);
+            thr6.join();
+            assert(dial6.stream != nullptr && acc6 != nullptr);
+            assert(c6_a.stats().ipv6_succeeded == 1);
+            assert(c6_b.stats().ipv6_succeeded == 1);
+            assert(c6_a.last_peer_endpoint().has_value() &&
+                   c6_a.last_peer_endpoint()->address == "::1");
+            auto* raw6 = dynamic_cast<RawTcpStream*>(dial6.stream.get());
+            assert(raw6 != nullptr);
+            sockaddr_storage ss6{};
+            socklen_t slen6 = sizeof(ss6);
+            assert(::getsockname(raw6->raw_fd(), reinterpret_cast<sockaddr*>(&ss6), &slen6) == 0);
+            assert(ss6.ss_family == AF_INET6);
+            dial6.stream.reset();
+            acc6.reset();
+
+            // Now disable IPv6 (`enable_ipv6 = false`) and verify IPv4 (`AF_INET`) is used:
+            LinkP2pConfig p4_a = p6_a;
+            p4_a.enable_ipv6 = false;
+            p4_a.rendezvous_id_hex = "ffeeddccbbaa00998877665544332211";
+            LinkP2pConfig p4_b = p4_a;
+            P2pPunchCoordinator c4_a(p4_a, P2pPunchRole::Dial);
+            P2pPunchCoordinator c4_b(p4_b, P2pPunchRole::Listen);
+
+            std::shared_ptr<InboundStream> acc4;
+            std::thread thr4([&]() {
+                std::string lerr;
+                acc4 = c4_b.accept_stream(lerr);
+            });
+            DialedLinkStream dial4 = c4_a.dial_stream(derr);
+            thr4.join();
+            assert(dial4.stream != nullptr && acc4 != nullptr);
+            assert(c4_a.stats().ipv6_succeeded == 0);
+            auto* raw4 = dynamic_cast<RawTcpStream*>(dial4.stream.get());
+            assert(raw4 != nullptr);
+            sockaddr_storage ss4{};
+            socklen_t slen4 = sizeof(ss4);
+            assert(::getsockname(raw4->raw_fd(), reinterpret_cast<sockaddr*>(&ss4), &slen4) == 0);
+            assert(ss4.ss_family == AF_INET);
+            dial4.stream.reset();
+            acc4.reset();
+            v4_broker.stop();
+        }
+
+        // (h) Dual-stack P2pAssistServer (`listen: "::"`, `dualStack: true`) + DDNS
+        //     `mappedEndpoints` with dynamic DDNS IP rotation & stale-TTL cache invalidation!
+        if (host_has_ipv6) {
+            P2pAssistConfig ds_assist;
+            ds_assist.enabled = true;
+            ds_assist.listen = "::";
+            ds_assist.port = 0;
+            ds_assist.secret_file = good_path;
+            ds_assist.dual_stack = true;
+            P2pAssistServer ds_broker(ds_assist);
+            assert(ds_broker.start(err));
+            const uint16_t ds_port = ds_broker.bound_port();
+            assert(ds_port > 0);
+
+            // Mock authoritative DDNS wire responder with a long 300s TTL that rotates from an
+            // unreachable test address (`198.18.0.55`, filtered by FakeDNS pool guard) to `::1`!
+            std::atomic<bool> ddns_rotated{false};
+            std::atomic<int> aaaa_queries{0};
+
+            DnsConfig dyn_dns_cfg;
+            dyn_dns_cfg.hosts["assist-ds.ddns.test"] = {"::1", "127.0.0.1"};
+            DnsUpstream mock_up;
+            mock_up.address = "127.0.0.1";
+            mock_up.port = 53535;
+            dyn_dns_cfg.servers.push_back(mock_up);
+
+            auto dyn_dns = std::make_shared<DnsResolver>(dyn_dns_cfg);
+            dyn_dns->set_exchange_fn(
+                [&](const DnsUpstream&, Transport, const uint8_t* q,
+                    size_t qlen) -> std::optional<std::vector<uint8_t>> {
+                    if (qlen < 12) return std::nullopt;
+                    // Copy header + question section (`QDCOUNT=1`, strip EDNS ARCOUNT).
+                    size_t pos = 12;
+                    while (pos < qlen && q[pos] != 0) {
+                        pos += 1 + q[pos];
+                    }
+                    if (pos + 5 > qlen) return std::nullopt;
+                    const uint16_t qtype =
+                        static_cast<uint16_t>((static_cast<uint16_t>(q[pos + 1]) << 8) | q[pos + 2]);
+                    const size_t qend = pos + 5;
+
+                    std::vector<uint8_t> pkt(q, q + qend);
+                    pkt[2] = 0x81;
+                    pkt[3] = 0x80;  // QR=1, RD=1, RA=1, NOERROR
+                    pkt[10] = 0;
+                    pkt[11] = 0;  // ARCOUNT = 0
+
+                    const bool rotated = ddns_rotated.load(std::memory_order_acquire);
+                    if (qtype == dns_wire::kTypeAAAA) {
+                        aaaa_queries.fetch_add(1, std::memory_order_relaxed);
+                        if (rotated) {
+                            pkt[7] = 1;  // ANCOUNT = 1
+                            pkt.push_back(0xC0);
+                            pkt.push_back(0x0C);  // name pointer to offset 12
+                            pkt.push_back(0x00);
+                            pkt.push_back(28);    // AAAA
+                            pkt.push_back(0x00);
+                            pkt.push_back(1);     // IN
+                            // TTL = 300 seconds
+                            pkt.push_back(0x00);
+                            pkt.push_back(0x00);
+                            pkt.push_back(0x01);
+                            pkt.push_back(0x2C);
+                            pkt.push_back(0x00);
+                            pkt.push_back(16);
+                            in6_addr lo6 = in6addr_loopback;
+                            pkt.insert(pkt.end(), lo6.s6_addr, lo6.s6_addr + 16);
+                        }
+                    } else if (qtype == dns_wire::kTypeA && !rotated) {
+                        // Return 198.18.0.55 (filtered out) with 300s TTL before rotation.
+                        pkt[7] = 1;
+                        pkt.push_back(0xC0);
+                        pkt.push_back(0x0C);
+                        pkt.push_back(0x00);
+                        pkt.push_back(1);
+                        pkt.push_back(0x00);
+                        pkt.push_back(1);
+                        pkt.push_back(0x00);
+                        pkt.push_back(0x00);
+                        pkt.push_back(0x01);
+                        pkt.push_back(0x2C);
+                        pkt.push_back(0x00);
+                        pkt.push_back(4);
+                        pkt.push_back(198);
+                        pkt.push_back(18);
+                        pkt.push_back(0);
+                        pkt.push_back(55);
+                    }
+                    return pkt;
+                });
+
+            // Dual-stack probe against single `::` broker returns BOTH observed IPv6 and IPv4!
+            LinkP2pConfig ds_probe_cfg;
+            ds_probe_cfg.enabled = true;
+            ds_probe_cfg.assist_address = "assist-ds.ddns.test";
+            ds_probe_cfg.assist_port = ds_port;
+            ds_probe_cfg.secret_file = good_path;
+            ds_probe_cfg.rendezvous_id_hex = "abcdef0123456789abcdef0123456789";
+            P2pPunchCoordinator ds_prober(ds_probe_cfg, P2pPunchRole::Dial, dyn_dns);
+            auto all_obs = ds_prober.probe_external_endpoints(err);
+            assert(all_obs.size() == 2);
+            assert(all_obs[0].address == "::1" && all_obs[1].address == "127.0.0.1");
+
+            // Seed stale 300s DNS cache entry before rotation, verify `invalidate()` forces a
+            // fresh wire lookup immediately after DDNS rotation, and punch via `mappedEndpoints`!
+            (void)dyn_dns->resolve("peer-b.dynv6.test");
+            assert(aaaa_queries.load() == 1);
+            // Second resolve hits 300s cache (no new wire query):
+            (void)dyn_dns->resolve("peer-b.dynv6.test");
+            assert(aaaa_queries.load() == 1);
+
+            ddns_rotated.store(true, std::memory_order_release);
+            dyn_dns->invalidate("peer-b.dynv6.test");
+
+            // Reserve an available local TCP port for Peer B's mapped DDNS port-forward test.
+            uint16_t b_mapped_port = 0;
+            {
+                LoopbackServer port_probe(AF_INET6);
+                b_mapped_port = port_probe.port;
+            }
+            assert(b_mapped_port > 0);
+
+            LinkP2pConfig ddns_a = ds_probe_cfg;
+            ddns_a.punch_timeout_ms = 3000;
+            LinkP2pConfig ddns_b = ddns_a;
+            ddns_b.bind_port = b_mapped_port;
+            ddns_b.mapped_endpoints = {
+                "peer-b.dynv6.test:" + std::to_string(b_mapped_port),
+            };
+
+            P2pPunchCoordinator coord_ddns_a(ddns_a, P2pPunchRole::Dial, dyn_dns);
+            P2pPunchCoordinator coord_ddns_b(ddns_b, P2pPunchRole::Listen, dyn_dns);
+
+            std::shared_ptr<InboundStream> ddns_acc;
+            std::thread ddns_thr([&]() {
+                std::string lerr;
+                ddns_acc = coord_ddns_b.accept_stream(lerr);
+            });
+            DialedLinkStream ddns_dial = coord_ddns_a.dial_stream(derr);
+            ddns_thr.join();
+
+            assert(aaaa_queries.load() >= 2);
+            assert(ddns_dial.stream != nullptr && ddns_acc != nullptr);
+            assert(coord_ddns_a.stats().ipv6_succeeded == 1);
+            ddns_dial.stream.reset();
+            ddns_acc.reset();
+            ds_broker.stop();
+        }
+
+        // (i) Failure cooldown circuit-breaker (`max_consecutive_failures` + `cooldown_ms`):
+        {
+            LinkP2pConfig cd_cfg = pcfg_a;
+            cd_cfg.punch_timeout_ms = 500;
+            cd_cfg.max_consecutive_failures = 2;
+            cd_cfg.cooldown_ms = 800;
+            cd_cfg.direct_fallback = true;
+
+            P2pPunchCoordinator coord_cd(
+                cd_cfg, P2pPunchRole::Dial, nullptr, false,
+                [&](std::string&) -> DialedLinkStream {
+                    return DialedLinkStream{std::make_shared<MemoryStream>(-1), "cd-fb",
+                                            CarrierSharing::Dedicated};
+                });
+
+            // Attempts 1 & 2 attempt P2P (broker offline -> fail -> enter 800ms cooldown):
+            assert(coord_cd.dial_stream(derr).stream != nullptr);
+            assert(coord_cd.dial_stream(derr).stream != nullptr);
+            assert(coord_cd.stats().attempts == 2);
+            assert(coord_cd.stats().cooldown_skips == 0);
+
+            // Attempt 3 while in cooldown skips P2P punch immediately (`attempts` stays 2!):
+            DialedLinkStream cd3 = coord_cd.dial_stream(derr);
+            assert(cd3.stream != nullptr && cd3.endpoint_name == "cd-fb");
+            assert(coord_cd.stats().attempts == 2);
+            assert(coord_cd.stats().cooldown_skips == 1);
+            assert(coord_cd.stats().fallback_dials == 3);
+        }
+
+        ::unlink(good_path.c_str());
+        ::unlink(bad_path.c_str());
+        ::unlink(perm_path.c_str());
     }
 
     std::printf("outbound link dial tests ok\n");

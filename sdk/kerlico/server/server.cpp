@@ -85,6 +85,7 @@ LinkSpec make_link_spec_from_config(const LinkConfig& link) {
     spec.probe_timeout_ms = link.probe_timeout_ms;
     spec.fast_failover_ms = link.fast_failover_ms;
     spec.fast_failover_explicit = link.fast_failover_explicit;
+    spec.p2p_enabled = link.p2p.has_value() && link.p2p->enabled;
     spec.settings = parse_object(link.settings_json);
     return spec;
 }
@@ -118,6 +119,8 @@ std::optional<bgp::RouterConfig> build_bgp_router_config(
         return std::nullopt;
     }
     cfg.router_id = *rid;
+    cfg.max_paths = src.max_paths;
+    cfg.route_maps = src.route_maps;
 
     cfg.tun.enabled = src.tun.enabled;
     cfg.tun.name = src.tun.name;
@@ -178,7 +181,20 @@ std::optional<bgp::RouterConfig> build_bgp_router_config(
         }
         dst.max_prefixes = nb.max_prefixes;
         dst.local_pref = nb.local_pref;
+        dst.local_pref_explicit = nb.local_pref_explicit;
+        if (nb.local_role.has_value()) {
+            dst.local_role = bgp::parse_bgp_role(*nb.local_role);
+            if (!dst.local_role.has_value()) {
+                error = "bgp neighbor " + nb.link + " has unknown localRole";
+                return std::nullopt;
+            }
+        }
+        dst.strict_role = nb.strict_role;
         dst.route_reflector_client = nb.route_reflector_client;
+        dst.add_path = nb.add_path;
+        dst.add_path_max = nb.add_path_max;
+        dst.import_policy = nb.import_policy;
+        dst.export_policy = nb.export_policy;
         dst.aigp = nb.aigp;
         dst.telemetry_routing = nb.telemetry_routing;
         dst.strict_rpf = nb.strict_rpf;
@@ -203,7 +219,20 @@ std::optional<bgp::RouterConfig> build_bgp_router_config(
         }
         dst.max_prefixes = ext.max_prefixes;
         dst.local_pref = ext.local_pref;
+        dst.local_pref_explicit = ext.local_pref_explicit;
+        if (ext.local_role.has_value()) {
+            dst.local_role = bgp::parse_bgp_role(*ext.local_role);
+            if (!dst.local_role.has_value()) {
+                error = "bgp externalNeighbor " + ext.address + " has unknown localRole";
+                return std::nullopt;
+            }
+        }
+        dst.strict_role = ext.strict_role;
         dst.route_reflector_client = ext.route_reflector_client;
+        dst.add_path = ext.add_path;
+        dst.add_path_max = ext.add_path_max;
+        dst.import_policy = ext.import_policy;
+        dst.export_policy = ext.export_policy;
         dst.aigp = ext.aigp;
         dst.telemetry_routing = ext.telemetry_routing;
         dst.strict_rpf = ext.strict_rpf;
@@ -270,11 +299,19 @@ void Server::stop() {
         overlay_router_->stop();
         overlay_router_.reset();
     }
-    // 3. Stop and join peer link streams and workers.
+    // 3. Signal any P2P hole-punch coordinators, then stop and join peer link streams and workers.
+    for (auto& [name, coord] : p2p_coordinators_) {
+        if (coord) coord->stop();
+    }
     for (auto& [name, link] : links_) {
         if (link) link->stop();
     }
     links_.clear();
+    p2p_coordinators_.clear();
+    if (p2p_assist_server_) {
+        p2p_assist_server_->stop();
+        p2p_assist_server_.reset();
+    }
     // 4. Stop inbound proxy nodes and DNS listener.
     nodes_.clear();
     {
@@ -287,6 +324,11 @@ void Server::stop() {
 std::shared_ptr<PeerLink> Server::peer_link(const std::string& name) const {
     auto it = links_.find(name);
     return it != links_.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<P2pPunchCoordinator> Server::p2p_coordinator(const std::string& link_name) const {
+    auto it = p2p_coordinators_.find(link_name);
+    return it != p2p_coordinators_.end() ? it->second : nullptr;
 }
 
 void Server::register_user_ops(
@@ -366,17 +408,30 @@ std::vector<ip_stack::IpAddr> Server::collect_protected_underlay_endpoints() con
 
     auto resolver = outbound_.dns();
     for (const auto& host : underlay_endpoint_hosts_) {
-        if (auto literal = ip_stack::IpAddr::parse(host)) {
+        std::string clean_host = host;
+        if (clean_host.size() >= 2 && clean_host.front() == '[' && clean_host.back() == ']') {
+            clean_host = clean_host.substr(1, clean_host.size() - 2);
+        }
+        if (auto literal = ip_stack::IpAddr::parse(clean_host)) {
             push_unique(*literal);
             continue;
         }
         if (resolver) {
-            ResolvedAddresses resolved = resolver->resolve(host);
+            ResolvedAddresses resolved = resolver->resolve(clean_host);
             for (const auto& v4 : resolved.v4) {
                 if (auto ip = ip_stack::IpAddr::parse(v4)) push_unique(*ip);
             }
             for (const auto& v6 : resolved.v6) {
                 if (auto ip = ip_stack::IpAddr::parse(v6)) push_unique(*ip);
+            }
+        }
+    }
+    for (const auto& [link_name, coord] : p2p_coordinators_) {
+        (void)link_name;
+        if (!coord) continue;
+        if (auto peer_ep = coord->last_peer_endpoint(); peer_ep.has_value()) {
+            if (auto ip = ip_stack::IpAddr::parse(peer_ep->address)) {
+                push_unique(*ip);
             }
         }
     }
@@ -457,6 +512,25 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         nodes_.push_back(std::move(started));
     }
 
+    // 3b. Start optional opt-in upstream P2P rendezvous broker (`p2pAssist`) before peer links.
+    if (config.p2p_assist.has_value() && config.p2p_assist->enabled) {
+        auto assist = std::make_unique<P2pAssistServer>(*config.p2p_assist);
+        std::string why;
+        if (!assist->start(why)) {
+            error = "p2pAssist failed to start";
+            if (!why.empty()) error += ": " + why;
+            return fail();
+        }
+        p2p_assist_server_ = std::move(assist);
+    }
+
+    std::vector<std::string> local_tun_ips;
+    if (config.bgp.has_value()) {
+        for (const auto& cidr_text : config.bgp->tun.addresses) {
+            local_tun_ips.push_back(modjson::strip_cidr_prefix(cidr_text));
+        }
+    }
+
     // 4. Start authenticated peer links (after landings and DNS are installed).
     for (const auto& link : config.links) {
         const auto* module = find_link(modules_, link.protocol, error);
@@ -464,7 +538,41 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         LinkSpec spec = make_link_spec_from_config(link);
         const LinkDefaults defs = link_defaults[link.name];
         const uint8_t effective_streams = link.streams_explicit ? link.streams : defs.streams;
-        if (spec.mode == LinkMode::Dial) {
+        const bool low_lowat = (effective_streams == 0);
+        if (spec.p2p_enabled) {
+            P2pPunchCoordinator::FallbackDialFn fallback_fn;
+            if (spec.mode == LinkMode::Dial && !link.address.empty() && link.port != 0) {
+                const std::string fb_host = link.address;
+                const uint16_t fb_port = link.port;
+                fallback_fn = [this, fb_host, fb_port, low_lowat](std::string& ferr) {
+                    return outbound_.dial_direct_tcp_stream(fb_host, fb_port, low_lowat, ferr);
+                };
+            }
+            LinkP2pConfig p2p_cfg = *link.p2p;
+            p2p_cfg.excluded_local_addresses.insert(
+                p2p_cfg.excluded_local_addresses.end(),
+                local_tun_ips.begin(), local_tun_ips.end());
+            auto coord = std::make_shared<P2pPunchCoordinator>(
+                std::move(p2p_cfg),
+                spec.mode == LinkMode::Dial ? P2pPunchRole::Dial : P2pPunchRole::Listen,
+                resolver, low_lowat, std::move(fallback_fn));
+            std::string why;
+            if (!coord->init(why)) {
+                error = "link " + link.name + " p2p setup failed: " + why;
+                return fail();
+            }
+            spec.cancel_io = [coord]() { coord->stop(); };
+            if (spec.mode == LinkMode::Dial) {
+                spec.dial = [coord](const std::string&, std::string& derr) {
+                    return coord->dial_stream(derr);
+                };
+            } else {
+                spec.accept = [coord](std::string& aerr) {
+                    return coord->accept_stream(aerr);
+                };
+            }
+            p2p_coordinators_[link.name] = std::move(coord);
+        } else if (spec.mode == LinkMode::Dial) {
             if (link.via.has_value()) {
                 const std::string via_ref = *link.via;
                 const Destination dst{link.address, link.port, Transport::Tcp};
@@ -474,7 +582,6 @@ bool Server::start(const ServerConfig& config, std::string& error) {
             } else {
                 const std::string host = link.address;
                 const uint16_t port = link.port;
-                const bool low_lowat = (effective_streams == 0);
                 spec.dial = [this, host, port, low_lowat](const std::string&, std::string& derr) {
                     return outbound_.dial_direct_tcp_stream(host, port, low_lowat, derr);
                 };
@@ -496,6 +603,18 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         for (const auto& link : config.links) {
             if (link.mode == LinkMode::Dial && !link.via.has_value() && !link.address.empty()) {
                 underlay_endpoint_hosts_.push_back(link.address);
+            }
+            if (link.p2p.has_value() && link.p2p->enabled) {
+                if (!link.p2p->assist_address.empty()) {
+                    underlay_endpoint_hosts_.push_back(link.p2p->assist_address);
+                }
+                for (const auto& mep : link.p2p->mapped_endpoints) {
+                    std::string mhost;
+                    uint16_t mport = 0;
+                    if (split_p2p_endpoint_host_port(mep, mhost, mport) && !mhost.empty()) {
+                        underlay_endpoint_hosts_.push_back(std::move(mhost));
+                    }
+                }
             }
         }
         for (const auto& ep : config.landing_endpoints) {

@@ -11,6 +11,7 @@
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/module/module.hpp"
 #include "kerlico/outbound/outbound.hpp"
+#include "kerlico/outbound/p2p_assist.hpp"
 
 #include <functional>
 #include <map>
@@ -71,6 +72,12 @@ public:
     bgp::OverlayRouter* overlay_router() noexcept { return overlay_router_.get(); }
     const bgp::OverlayRouter* overlay_router() const noexcept { return overlay_router_.get(); }
     std::shared_ptr<PeerLink> peer_link(const std::string& name) const;
+    P2pAssistServer* p2p_assist_server() noexcept { return p2p_assist_server_.get(); }
+    const P2pAssistServer* p2p_assist_server() const noexcept { return p2p_assist_server_.get(); }
+    uint16_t p2p_assist_bound_port() const noexcept {
+        return p2p_assist_server_ ? p2p_assist_server_->bound_port() : 0;
+    }
+    std::shared_ptr<P2pPunchCoordinator> p2p_coordinator(const std::string& link_name) const;
     uint16_t api_bound_port() const { return api_server_ ? api_server_->bound_port() : 0; }
 
 private:
@@ -91,6 +98,8 @@ private:
     std::mutex user_ops_mutex_;
     std::map<std::string, NodeUserOps> user_ops_;
     std::vector<std::unique_ptr<InboundNode>> nodes_;
+    std::unique_ptr<P2pAssistServer> p2p_assist_server_;
+    std::map<std::string, std::shared_ptr<P2pPunchCoordinator>> p2p_coordinators_;
     std::map<std::string, std::shared_ptr<PeerLink>> links_;
     std::unique_ptr<bgp::OverlayRouter> overlay_router_;
 };
