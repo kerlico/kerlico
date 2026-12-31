@@ -13,6 +13,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <thread>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -174,16 +175,16 @@ bool set_fd_nonblock_cloexec(int fd, std::string& error) {
     return true;
 }
 
+#ifdef __APPLE__
 void build_v4_netmask(int prefix, sockaddr_in& mask) {
     std::memset(&mask, 0, sizeof(mask));
-#ifdef __APPLE__
     mask.sin_len = sizeof(sockaddr_in);
-#endif
     mask.sin_family = AF_INET;
     const uint32_t host_mask =
         (prefix <= 0) ? 0u : (prefix >= 32 ? 0xFFFFFFFFu : (0xFFFFFFFFu << (32 - prefix)));
     mask.sin_addr.s_addr = htonl(host_mask);
 }
+#endif
 
 #if defined(__APPLE__) || defined(__linux__)
 
@@ -192,7 +193,7 @@ public:
     PosixOsTunDevice(int fd, std::string ifname, uint16_t mtu, bool macos_af_header)
         : fd_(fd),
           ifname_(std::move(ifname)),
-          mtu_(mtu),
+          mtu_(mtu == 0 ? 1360 : mtu),
           macos_af_header_(macos_af_header) {}
 
     ~PosixOsTunDevice() override { stop(); }
@@ -221,11 +222,19 @@ public:
     }
 
     bool write_packet(std::span<const uint8_t> ip_packet) override {
-        if (stopped_.load(std::memory_order_acquire) || fd_ < 0) return false;
         if (ip_packet.size() < 20 || ip_packet.size() > mtu_) return false;
         const uint8_t ver = ip_packet[0] >> 4;
         if (ver != 4 && ver != 6) return false;
         if (ver == 6 && ip_packet.size() < 40) return false;
+
+        if (!try_enter_io()) return false;
+        struct IoGuard {
+            PosixOsTunDevice* self;
+            ~IoGuard() { self->leave_io(); }
+        } io_guard{this};
+
+        const int fd = fd_;
+        if (fd < 0) return false;
 
         if (macos_af_header_) {
             const uint32_t af_be = htonl(ver == 4 ? AF_INET : AF_INET6);
@@ -234,10 +243,16 @@ public:
             iov[0].iov_len = 4;
             iov[1].iov_base = const_cast<uint8_t*>(ip_packet.data());
             iov[1].iov_len = ip_packet.size();
-            const ssize_t n = ::writev(fd_, iov, 2);
+            ssize_t n = 0;
+            do {
+                n = ::writev(fd, iov, 2);
+            } while (n < 0 && errno == EINTR);
             return n == static_cast<ssize_t>(4 + ip_packet.size());
         }
-        const ssize_t n = ::write(fd_, ip_packet.data(), ip_packet.size());
+        ssize_t n = 0;
+        do {
+            n = ::write(fd, ip_packet.data(), ip_packet.size());
+        } while (n < 0 && errno == EINTR);
         return n == static_cast<ssize_t>(ip_packet.size());
     }
 
@@ -258,10 +273,11 @@ public:
     }
 
     void stop() override {
-        bool expected = false;
-        if (!stopped_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        const uint32_t prev = io_state_.fetch_or(kStoppingBit, std::memory_order_acq_rel);
+        if ((prev & kStoppingBit) != 0) {
             return;
         }
+        stopped_.store(true, std::memory_order_release);
         stop_pipe_.signal();
         if (rx_thread_.joinable()) {
             rx_thread_.join();
@@ -271,6 +287,9 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             sink_ = {};
         }
+        while ((io_state_.load(std::memory_order_acquire) & ~kStoppingBit) != 0) {
+            std::this_thread::yield();
+        }
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
@@ -278,6 +297,23 @@ public:
     }
 
 private:
+    static constexpr uint32_t kStoppingBit = 0x80000000u;
+
+    bool try_enter_io() noexcept {
+        uint32_t cur = io_state_.load(std::memory_order_acquire);
+        for (;;) {
+            if ((cur & kStoppingBit) != 0) return false;
+            if (io_state_.compare_exchange_weak(cur, cur + 1,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+                return true;
+            }
+        }
+    }
+
+    void leave_io() noexcept {
+        io_state_.fetch_sub(1, std::memory_order_acq_rel);
+    }
     void rx_loop() {
         const size_t buf_cap = static_cast<size_t>(mtu_) + 64;
         std::vector<uint8_t> buf(buf_cap);
@@ -332,6 +368,7 @@ private:
     uint16_t mtu_{1360};
     bool macos_af_header_{false};
     std::atomic<bool> stopped_{false};
+    std::atomic<uint32_t> io_state_{0};
     StopPipe stop_pipe_;
     CompactThread rx_thread_;
 
@@ -351,9 +388,10 @@ bool configure_macos_utun(const std::string& ifname, const TunConfig& cfg, std::
         return false;
     }
 
+    const uint32_t eff_mtu = cfg.mtu > 0 ? cfg.mtu : 1360;
     ifreq ifr{};
     std::strncpy(ifr.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
-    ifr.ifr_mtu = static_cast<int>(cfg.mtu);
+    ifr.ifr_mtu = static_cast<int>(eff_mtu);
     if (::ioctl(s4, SIOCSIFMTU, &ifr) < 0) {
         error = std::string("ioctl(SIOCSIFMTU) failed: ") + std::strerror(errno);
         ::close(s4);
@@ -443,8 +481,8 @@ bool configure_macos_utun(const std::string& ifname, const TunConfig& cfg, std::
 
 #ifdef __linux__
 
-bool netlink_add_interface_addr(int nl_fd, uint32_t ifindex, const ip_stack::IpCidr& cidr,
-                                std::string& error) {
+bool netlink_add_interface_addr(int nl_fd, uint32_t seq, uint32_t ifindex,
+                                const ip_stack::IpCidr& cidr, std::string& error) {
     struct {
         nlmsghdr hdr;
         ifaddrmsg ifa;
@@ -457,12 +495,12 @@ bool netlink_add_interface_addr(int nl_fd, uint32_t ifindex, const ip_stack::IpC
     req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(ifaddrmsg));
     req.hdr.nlmsg_type = RTM_NEWADDR;
     req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
-    req.hdr.nlmsg_seq = 1;
+    req.hdr.nlmsg_seq = seq;
 
     req.ifa.ifa_family = static_cast<uint8_t>(is_v4 ? AF_INET : AF_INET6);
     req.ifa.ifa_prefixlen = static_cast<uint8_t>(std::clamp(cidr.prefix, 0, is_v4 ? 32 : 128));
     req.ifa.ifa_index = ifindex;
-    req.ifa.ifa_scope = RT_SCOPE_UNIVERSE;
+    req.ifa.ifa_scope = static_cast<uint8_t>(RT_SCOPE_UNIVERSE);
 
     auto append_attr = [&](uint16_t type, const void* data, size_t len) {
         auto* rta = reinterpret_cast<rtattr*>(
@@ -476,40 +514,64 @@ bool netlink_add_interface_addr(int nl_fd, uint32_t ifindex, const ip_stack::IpC
     append_attr(IFA_LOCAL, cidr.network.bytes.data(), addr_len);
     append_attr(IFA_ADDRESS, cidr.network.bytes.data(), addr_len);
 
-    if (::send(nl_fd, &req, req.hdr.nlmsg_len, 0) < 0) {
+    ssize_t sent = 0;
+    do {
+        sent = ::send(nl_fd, &req, req.hdr.nlmsg_len, 0);
+    } while (sent < 0 && errno == EINTR);
+    if (sent < 0) {
         error = std::string("netlink RTM_NEWADDR send failed: ") + std::strerror(errno);
         return false;
     }
 
-    uint8_t resp[512]{};
-    const ssize_t n = ::recv(nl_fd, resp, sizeof(resp), 0);
-    if (n < static_cast<ssize_t>(sizeof(nlmsghdr))) {
-        error = "netlink RTM_NEWADDR short ack";
-        return false;
-    }
-    const auto* nh = reinterpret_cast<const nlmsghdr*>(resp);
-    if (nh->nlmsg_type == NLMSG_ERROR &&
-        nh->nlmsg_len >= NLMSG_LENGTH(sizeof(nlmsgerr))) {
-        const auto* nlerr = static_cast<const nlmsgerr*>(NLMSG_DATA(nh));
-        if (nlerr->error != 0 && nlerr->error != -EEXIST) {
-            error = std::string("netlink RTM_NEWADDR failed: ") + std::strerror(-nlerr->error);
+    alignas(nlmsghdr) uint8_t resp[4096]{};
+    for (int tries = 0; tries < 8; ++tries) {
+        ssize_t n = 0;
+        do {
+            n = ::recv(nl_fd, resp, sizeof(resp), 0);
+        } while (n < 0 && errno == EINTR);
+        if (n < static_cast<ssize_t>(sizeof(nlmsghdr))) {
+            error = "netlink RTM_NEWADDR short ack";
             return false;
         }
+        uint32_t rem = static_cast<uint32_t>(n);
+        for (const auto* nh = reinterpret_cast<const nlmsghdr*>(resp);
+             NLMSG_OK(nh, rem);
+             nh = NLMSG_NEXT(nh, rem)) {
+            if (nh->nlmsg_seq != seq) continue;
+            if (nh->nlmsg_type == NLMSG_ERROR) {
+                if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(nlmsgerr))) {
+                    error = "netlink RTM_NEWADDR truncated NLMSG_ERROR";
+                    return false;
+                }
+                const auto* nlerr = static_cast<const nlmsgerr*>(NLMSG_DATA(nh));
+                if (nlerr->error == 0 || nlerr->error == -EEXIST) {
+                    return true;
+                }
+                error = std::string("netlink RTM_NEWADDR failed: ") +
+                        std::strerror(-nlerr->error);
+                return false;
+            }
+            if (nh->nlmsg_type == NLMSG_DONE) {
+                error = "netlink RTM_NEWADDR missing NLMSG_ERROR ack";
+                return false;
+            }
+        }
     }
-    return true;
+    error = "netlink RTM_NEWADDR timed out waiting for matching NLMSG_ERROR ack";
+    return false;
 }
 
 bool configure_linux_tun(const std::string& ifname, const TunConfig& cfg, std::string& error) {
-    (void)build_v4_netmask;
     int s4 = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (s4 < 0) {
         error = std::string("socket(AF_INET) failed: ") + std::strerror(errno);
         return false;
     }
 
+    const uint32_t eff_mtu = cfg.mtu > 0 ? cfg.mtu : 1360;
     ifreq ifr{};
     std::strncpy(ifr.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
-    ifr.ifr_mtu = static_cast<int>(cfg.mtu);
+    ifr.ifr_mtu = static_cast<int>(eff_mtu);
     if (::ioctl(s4, SIOCSIFMTU, &ifr) < 0) {
         error = std::string("ioctl(SIOCSIFMTU) failed: ") + std::strerror(errno);
         ::close(s4);
@@ -552,9 +614,10 @@ bool configure_linux_tun(const std::string& ifname, const TunConfig& cfg, std::s
         return false;
     }
 
+    uint32_t nl_seq = 0;
     for (const auto& cidr : cfg.addresses) {
         if (!cidr.network.valid()) continue;
-        if (!netlink_add_interface_addr(nl, ifindex, cidr, error)) {
+        if (!netlink_add_interface_addr(nl, ++nl_seq, ifindex, cidr, error)) {
             ::close(nl);
             return false;
         }

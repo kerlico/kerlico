@@ -374,8 +374,28 @@ inline std::optional<ip_stack::IpAddr> derive_virtual_link_local(
     return out;
 }
 
+inline bool is_link_local_v4(const ip_stack::IpAddr& addr) noexcept {
+    return addr.is_v4() && addr.bytes[0] == 169 && addr.bytes[1] == 254;
+}
+
 inline bool is_link_local_v6(const ip_stack::IpAddr& addr) {
     return addr.is_v6() && addr.bytes[0] == 0xFE && (addr.bytes[1] & 0xC0u) == 0x80u;
+}
+
+inline bool is_zero_net_v4(const ip_stack::IpAddr& addr) noexcept {
+    return addr.is_v4() && addr.bytes[0] == 0;
+}
+
+inline bool is_reserved_v4(const ip_stack::IpAddr& addr) noexcept {
+    return addr.is_v4() && (addr.bytes[0] & 0xF0u) == 0xF0u;
+}
+
+inline bool is_ipv4_mapped_v6(const ip_stack::IpAddr& addr) noexcept {
+    if (!addr.is_v6()) return false;
+    for (size_t i = 0; i < 10; ++i) {
+        if (addr.bytes[i] != 0) return false;
+    }
+    return addr.bytes[10] == 0xFFu && addr.bytes[11] == 0xFFu;
 }
 
 inline bool is_unspecified_addr(const ip_stack::IpAddr& addr) {
@@ -410,9 +430,20 @@ inline bool is_multicast_or_broadcast_addr(const ip_stack::IpAddr& addr) {
     return false;
 }
 
+inline bool is_invalid_bgp_next_hop_addr(const ip_stack::IpAddr& addr) noexcept {
+    return !addr.valid() || is_unspecified_addr(addr) || is_zero_net_v4(addr) ||
+           is_loopback_addr(addr) || is_multicast_or_broadcast_addr(addr) ||
+           is_reserved_v4(addr) || is_ipv4_mapped_v6(addr);
+}
+
+inline bool is_non_routable_packet_dst(const ip_stack::IpAddr& addr) noexcept {
+    return is_invalid_bgp_next_hop_addr(addr) ||
+           is_link_local_v4(addr) || is_link_local_v6(addr);
+}
+
 /// Returns true if `raw_cidr` is a reserved/bogon NLRI destination that must never be
 /// imported or routed (`0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/4`,
-/// `240.0.0.0/4`, `::/128`, `::1/128`, `fe80::/10`, `ff00::/8`, `::ffff:0:0/96`).
+/// `240.0.0.0/4`, `::/1..::/128`, `::1/128`, `fe80::/10`, `ff00::/8`, `::ffff:0:0/96`).
 /// Note: exact default routes `0.0.0.0/0` and `::/0` are NOT bogons (they are gated by
 /// explicit `PrefixRule` default-route matching).
 inline bool is_bogon_or_reserved_nlri(const ip_stack::IpCidr& raw_cidr) {
@@ -424,14 +455,14 @@ inline bool is_bogon_or_reserved_nlri(const ip_stack::IpCidr& raw_cidr) {
         const uint8_t b0 = cidr.network.bytes[0];
         const uint8_t b1 = cidr.network.bytes[1];
         // Any prefix overlapping 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4, or 240.0.0.0/4
-        // (including supernets like 126.0.0.0/7 or 224.0.0.0/3) or inside them:
+        // (including supernets like 0.0.0.0/1, 126.0.0.0/7, or 224.0.0.0/3) or inside them:
         auto overlaps_v4 = [&](uint32_t block_net, int block_len) {
             const int common = (cidr.prefix < block_len) ? cidr.prefix : block_len;
             if (common == 0) return false;
             const uint32_t mask = 0xFFFFFFFFu << (32 - common);
             return (cidr.network.to_v4_host_u32() & mask) == (block_net & mask);
         };
-        if (cidr.prefix >= 8 && b0 == 0) return true;                      // 0.0.0.0/8
+        if (overlaps_v4(0x00000000u, 8)) return true;                      // 0.0.0.0/8
         if (overlaps_v4(0x7F000000u, 8)) return true;                      // 127.0.0.0/8
         if (cidr.prefix >= 16 && b0 == 169 && b1 == 254) return true;      // 169.254.0.0/16
         if (overlaps_v4(0xE0000000u, 4)) return true;                      // 224.0.0.0/4
@@ -441,43 +472,49 @@ inline bool is_bogon_or_reserved_nlri(const ip_stack::IpCidr& raw_cidr) {
     if (cidr.network.is_v6()) {
         if (cidr.prefix < 0 || cidr.prefix > 128) return true;
         if (cidr.prefix == 0) return false;  // ::/0 gated by PrefixRule
-        if (is_unspecified_addr(cidr.network) && cidr.prefix >= 96) return true;  // ::/128, ::/96
-        if (is_loopback_addr(cidr.network) && cidr.prefix == 128) return true;    // ::1/128
-        // Check ::1/128 containment for narrow prefixes near ::1 without rejecting ::/0:
-        if (cidr.prefix >= 120) {
-            ip_stack::IpAddr lo;
-            lo.family = 6;
-            lo.bytes.fill(0);
-            lo.bytes[15] = 1;
-            if (cidr.contains(lo)) return true;
-        }
-        // fe80::/10 link-local NLRI
-        if (cidr.prefix >= 10) {
-            if (cidr.network.bytes[0] == 0xFE && (cidr.network.bytes[1] & 0xC0u) == 0x80u) {
-                return true;
+
+        ip_stack::IpAddr unspec6;
+        unspec6.family = 6;
+        unspec6.bytes.fill(0);
+        ip_stack::IpAddr lo6 = unspec6;
+        lo6.bytes[15] = 1;
+        // Reject all non-default prefixes covering ::/128 or ::1/128 (including ::/1..::/128).
+        if (cidr.contains(unspec6) || cidr.contains(lo6)) return true;
+
+        auto overlaps_v6 = [&](const ip_stack::IpAddr& block, int block_len) {
+            const int common = (cidr.prefix < block_len) ? cidr.prefix : block_len;
+            if (common <= 0) return false;
+            const int full = common / 8;
+            const int rem = common % 8;
+            if (full > 0 &&
+                std::memcmp(cidr.network.bytes.data(), block.bytes.data(),
+                            static_cast<size_t>(full)) != 0) {
+                return false;
             }
-        } else if (cidr.prefix >= 8 && cidr.network.bytes[0] == 0xFE) {
-            return true;
-        }
-        // ff00::/8 multicast NLRI
-        if (cidr.prefix >= 8 && cidr.network.bytes[0] == 0xFFu) return true;
-        if (cidr.prefix < 8) {
-            const uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - cidr.prefix));
-            if ((cidr.network.bytes[0] & mask) == (0xFFu & mask)) return true;
-        }
-        // ::ffff:0:0/96 IPv4-mapped IPv6
-        if (cidr.prefix >= 96) {
-            bool zeros_0_9 = true;
-            for (size_t i = 0; i < 10; ++i) {
-                if (cidr.network.bytes[i] != 0) {
-                    zeros_0_9 = false;
-                    break;
+            if (rem > 0) {
+                const uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - rem));
+                if ((cidr.network.bytes[static_cast<size_t>(full)] & mask) !=
+                    (block.bytes[static_cast<size_t>(full)] & mask)) {
+                    return false;
                 }
             }
-            if (zeros_0_9 && cidr.network.bytes[10] == 0xFFu && cidr.network.bytes[11] == 0xFFu) {
-                return true;
-            }
-        }
+            return true;
+        };
+
+        ip_stack::IpAddr ll6 = unspec6;
+        ll6.bytes[0] = 0xFE;
+        ll6.bytes[1] = 0x80;
+        if (overlaps_v6(ll6, 10)) return true;  // fe80::/10 link-local NLRI
+
+        ip_stack::IpAddr mc6 = unspec6;
+        mc6.bytes[0] = 0xFF;
+        if (overlaps_v6(mc6, 8)) return true;   // ff00::/8 multicast NLRI
+
+        ip_stack::IpAddr v4map6 = unspec6;
+        v4map6.bytes[10] = 0xFF;
+        v4map6.bytes[11] = 0xFF;
+        if (overlaps_v6(v4map6, 96)) return true;  // ::ffff:0:0/96 IPv4-mapped IPv6
+
         return false;
     }
     return true;

@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -211,7 +213,7 @@ public:
             uint8_t space[512];
         } msg{};
 
-        const uint32_t seq = ++seq_;
+        const uint32_t seq = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
         const pid_t pid = ::getpid();
         msg.hdr.rtm_version = RTM_VERSION;
         msg.hdr.rtm_type = RTM_GET;
@@ -221,11 +223,13 @@ public:
         msg.hdr.rtm_seq = static_cast<int>(seq);
 
         size_t off = 0;
-        auto append_sa = [&](const sockaddr* sa) {
+        auto append_sa = [&](const sockaddr* sa) -> bool {
             const size_t len = sa->sa_len;
             const size_t aligned = darwin_sa_roundup(len);
+            if (len > aligned || off + aligned > sizeof(msg.space)) return false;
             std::memcpy(msg.space + off, sa, len);
             off += aligned;
+            return true;
         };
 
         if (endpoint.is_v4()) {
@@ -233,34 +237,54 @@ public:
             sin.sin_len = sizeof(sin);
             sin.sin_family = AF_INET;
             std::memcpy(&sin.sin_addr, endpoint.bytes.data(), 4);
-            append_sa(reinterpret_cast<const sockaddr*>(&sin));
+            if (!append_sa(reinterpret_cast<const sockaddr*>(&sin))) {
+                error = "PF_ROUTE request overflow";
+                ::close(fd);
+                return std::nullopt;
+            }
         } else {
             sockaddr_in6 sin6{};
             sin6.sin6_len = sizeof(sin6);
             sin6.sin6_family = AF_INET6;
             std::memcpy(&sin6.sin6_addr, endpoint.bytes.data(), 16);
-            append_sa(reinterpret_cast<const sockaddr*>(&sin6));
+            if (!append_sa(reinterpret_cast<const sockaddr*>(&sin6))) {
+                error = "PF_ROUTE request overflow";
+                ::close(fd);
+                return std::nullopt;
+            }
         }
 
         sockaddr_dl sdl{};
         sdl.sdl_len = sizeof(sdl);
         sdl.sdl_family = AF_LINK;
-        append_sa(reinterpret_cast<const sockaddr*>(&sdl));
+        if (!append_sa(reinterpret_cast<const sockaddr*>(&sdl))) {
+            error = "PF_ROUTE request overflow";
+            ::close(fd);
+            return std::nullopt;
+        }
 
         msg.hdr.rtm_msglen = static_cast<u_short>(sizeof(rt_msghdr) + off);
-        if (::write(fd, &msg, msg.hdr.rtm_msglen) < 0) {
+        ssize_t wn = 0;
+        do {
+            wn = ::write(fd, &msg, msg.hdr.rtm_msglen);
+        } while (wn < 0 && errno == EINTR);
+        if (wn < 0) {
             error = std::string("PF_ROUTE RTM_GET failed: ") + std::strerror(errno);
             ::close(fd);
             return std::nullopt;
         }
 
-        uint8_t buf[1024]{};
+        alignas(rt_msghdr) uint8_t buf[2048]{};
         UnderlayPath out;
         bool found = false;
         for (int tries = 0; tries < 8; ++tries) {
-            const ssize_t n = ::read(fd, buf, sizeof(buf));
+            ssize_t n = 0;
+            do {
+                n = ::read(fd, buf, sizeof(buf));
+            } while (n < 0 && errno == EINTR);
             if (n < static_cast<ssize_t>(sizeof(rt_msghdr))) break;
             const auto* rtm = reinterpret_cast<const rt_msghdr*>(buf);
+            if (rtm->rtm_msglen < sizeof(rt_msghdr)) continue;
             if (rtm->rtm_seq != static_cast<int>(seq) || rtm->rtm_pid != pid) continue;
             if (rtm->rtm_errno != 0) {
                 error = std::string("RTM_GET error: ") + std::strerror(rtm->rtm_errno);
@@ -272,19 +296,30 @@ public:
                     out.interface_name = ifbuf;
                 }
             }
+            const size_t msg_end =
+                std::min<size_t>(static_cast<size_t>(n), static_cast<size_t>(rtm->rtm_msglen));
+            if (msg_end < sizeof(rt_msghdr)) break;
             const uint8_t* p = buf + sizeof(rt_msghdr);
-            const uint8_t* end = buf + std::min<size_t>(static_cast<size_t>(n), rtm->rtm_msglen);
-            for (int bit = 0; bit < RTAX_MAX && p + sizeof(sockaddr) <= end; ++bit) {
+            const uint8_t* end = buf + msg_end;
+            for (int bit = 0; bit < RTAX_MAX; ++bit) {
                 if ((rtm->rtm_addrs & (1 << bit)) == 0) continue;
+                const size_t avail = static_cast<size_t>(end - p);
+                if (avail < 2) break;
                 const auto* sa = reinterpret_cast<const sockaddr*>(p);
+                const size_t sa_len = sa->sa_len;
+                const size_t step = darwin_sa_roundup(sa_len);
+                if (sa_len > avail || step > avail) break;
+
                 if (bit == RTAX_GATEWAY && (rtm->rtm_flags & RTF_GATEWAY) != 0) {
-                    if (sa->sa_family == AF_INET && sa->sa_len >= sizeof(sockaddr_in)) {
+                    if (sa->sa_family == AF_INET &&
+                        sa_len >= sizeof(sockaddr_in) && avail >= sizeof(sockaddr_in)) {
                         ip_stack::IpAddr gw;
                         gw.family = 4;
                         std::memcpy(gw.bytes.data(),
                                     &reinterpret_cast<const sockaddr_in*>(sa)->sin_addr, 4);
                         out.gateway = gw;
-                    } else if (sa->sa_family == AF_INET6 && sa->sa_len >= sizeof(sockaddr_in6)) {
+                    } else if (sa->sa_family == AF_INET6 &&
+                               sa_len >= sizeof(sockaddr_in6) && avail >= sizeof(sockaddr_in6)) {
                         ip_stack::IpAddr gw;
                         gw.family = 6;
                         std::memcpy(gw.bytes.data(),
@@ -293,12 +328,16 @@ public:
                     }
                 } else if (bit == RTAX_IFP && sa->sa_family == AF_LINK &&
                            out.interface_name.empty()) {
-                    const auto* dl = reinterpret_cast<const sockaddr_dl*>(sa);
-                    if (dl->sdl_nlen > 0) {
-                        out.interface_name.assign(dl->sdl_data, dl->sdl_nlen);
+                    constexpr size_t kSdlHdr = offsetof(sockaddr_dl, sdl_data);
+                    if (sa_len >= kSdlHdr && avail >= kSdlHdr) {
+                        const auto* dl = reinterpret_cast<const sockaddr_dl*>(sa);
+                        const size_t nlen = dl->sdl_nlen;
+                        if (nlen > 0 && kSdlHdr + nlen <= sa_len && kSdlHdr + nlen <= avail) {
+                            out.interface_name.assign(dl->sdl_data, nlen);
+                        }
                     }
                 }
-                p += darwin_sa_roundup(sa->sa_len);
+                p += step;
             }
             found = !out.interface_name.empty();
             break;
@@ -317,15 +356,33 @@ public:
 
     bool add_route(const OwnedRouteKey& route, RouteKind kind, std::string& error) override {
         (void)kind;
-        return modify_route(RTM_ADD, route, error);
+        int err_code = 0;
+        if (modify_route(RTM_ADD, route, error, &err_code)) {
+            return true;
+        }
+        if (err_code == EEXIST) {
+            error.clear();
+            return modify_route(RTM_CHANGE, route, error, nullptr);
+        }
+        return false;
     }
 
     bool delete_route(const OwnedRouteKey& route, std::string& error) override {
-        return modify_route(RTM_DELETE, route, error);
+        int err_code = 0;
+        if (modify_route(RTM_DELETE, route, error, &err_code)) {
+            return true;
+        }
+        if (err_code == ESRCH) {
+            error.clear();
+            return true;
+        }
+        return false;
     }
 
 private:
-    bool modify_route(uint8_t rtm_type, const OwnedRouteKey& route, std::string& error) {
+    bool modify_route(uint8_t rtm_type, const OwnedRouteKey& route,
+                      std::string& error, int* out_errno) {
+        if (out_errno != nullptr) *out_errno = 0;
         const ip_stack::IpCidr cidr = canonicalize_cidr(route.prefix);
         if (!cidr.network.valid()) {
             error = "invalid route prefix";
@@ -339,6 +396,7 @@ private:
 
         int fd = ::socket(PF_ROUTE, SOCK_RAW, AF_UNSPEC);
         if (fd < 0) {
+            if (out_errno != nullptr) *out_errno = errno;
             error = std::string("socket(PF_ROUTE) failed: ") + std::strerror(errno);
             return false;
         }
@@ -359,14 +417,16 @@ private:
         msg.hdr.rtm_addrs = RTA_DST | RTA_GATEWAY | (is_host ? 0 : RTA_NETMASK);
         msg.hdr.rtm_index = static_cast<u_short>(ifindex);
         msg.hdr.rtm_pid = ::getpid();
-        msg.hdr.rtm_seq = static_cast<int>(++seq_);
+        msg.hdr.rtm_seq = static_cast<int>(seq_.fetch_add(1, std::memory_order_relaxed) + 1);
 
         size_t off = 0;
-        auto append_sa = [&](const sockaddr* sa) {
+        auto append_sa = [&](const sockaddr* sa) -> bool {
             const size_t len = sa->sa_len;
             const size_t aligned = darwin_sa_roundup(len);
+            if (len > aligned || off + aligned > sizeof(msg.space)) return false;
             std::memcpy(msg.space + off, sa, len);
             off += aligned;
+            return true;
         };
 
         // RTA_DST
@@ -375,13 +435,21 @@ private:
             dst.sin_len = sizeof(dst);
             dst.sin_family = AF_INET;
             std::memcpy(&dst.sin_addr, cidr.network.bytes.data(), 4);
-            append_sa(reinterpret_cast<const sockaddr*>(&dst));
+            if (!append_sa(reinterpret_cast<const sockaddr*>(&dst))) {
+                ::close(fd);
+                error = "PF_ROUTE message overflow";
+                return false;
+            }
         } else {
             sockaddr_in6 dst6{};
             dst6.sin6_len = sizeof(dst6);
             dst6.sin6_family = AF_INET6;
             std::memcpy(&dst6.sin6_addr, cidr.network.bytes.data(), 16);
-            append_sa(reinterpret_cast<const sockaddr*>(&dst6));
+            if (!append_sa(reinterpret_cast<const sockaddr*>(&dst6))) {
+                ::close(fd);
+                error = "PF_ROUTE message overflow";
+                return false;
+            }
         }
 
         // RTA_GATEWAY (IP gateway or AF_LINK interface descriptor)
@@ -390,19 +458,31 @@ private:
             gw.sin_len = sizeof(gw);
             gw.sin_family = AF_INET;
             std::memcpy(&gw.sin_addr, route.gateway->bytes.data(), 4);
-            append_sa(reinterpret_cast<const sockaddr*>(&gw));
+            if (!append_sa(reinterpret_cast<const sockaddr*>(&gw))) {
+                ::close(fd);
+                error = "PF_ROUTE message overflow";
+                return false;
+            }
         } else if (route.gateway.has_value() && route.gateway->is_v6()) {
             sockaddr_in6 gw6{};
             gw6.sin6_len = sizeof(gw6);
             gw6.sin6_family = AF_INET6;
             std::memcpy(&gw6.sin6_addr, route.gateway->bytes.data(), 16);
-            append_sa(reinterpret_cast<const sockaddr*>(&gw6));
+            if (!append_sa(reinterpret_cast<const sockaddr*>(&gw6))) {
+                ::close(fd);
+                error = "PF_ROUTE message overflow";
+                return false;
+            }
         } else {
             sockaddr_dl sdl{};
             sdl.sdl_len = sizeof(sdl);
             sdl.sdl_family = AF_LINK;
             sdl.sdl_index = static_cast<u_short>(ifindex);
-            append_sa(reinterpret_cast<const sockaddr*>(&sdl));
+            if (!append_sa(reinterpret_cast<const sockaddr*>(&sdl))) {
+                ::close(fd);
+                error = "PF_ROUTE message overflow";
+                return false;
+            }
         }
 
         // RTA_NETMASK
@@ -414,7 +494,11 @@ private:
                 const uint32_t m =
                     (cidr.prefix <= 0) ? 0u : (0xFFFFFFFFu << (32 - cidr.prefix));
                 mask.sin_addr.s_addr = htonl(m);
-                append_sa(reinterpret_cast<const sockaddr*>(&mask));
+                if (!append_sa(reinterpret_cast<const sockaddr*>(&mask))) {
+                    ::close(fd);
+                    error = "PF_ROUTE message overflow";
+                    return false;
+                }
             } else {
                 sockaddr_in6 mask6{};
                 mask6.sin6_len = sizeof(mask6);
@@ -428,22 +512,30 @@ private:
                     reinterpret_cast<uint8_t*>(&mask6.sin6_addr)[full] =
                         static_cast<uint8_t>(0xFFu << (8 - rem));
                 }
-                append_sa(reinterpret_cast<const sockaddr*>(&mask6));
+                if (!append_sa(reinterpret_cast<const sockaddr*>(&mask6))) {
+                    ::close(fd);
+                    error = "PF_ROUTE message overflow";
+                    return false;
+                }
             }
         }
 
         msg.hdr.rtm_msglen = static_cast<u_short>(sizeof(rt_msghdr) + off);
-        const ssize_t n = ::write(fd, &msg, msg.hdr.rtm_msglen);
+        ssize_t n = 0;
+        do {
+            n = ::write(fd, &msg, msg.hdr.rtm_msglen);
+        } while (n < 0 && errno == EINTR);
         const int saved_err = errno;
         ::close(fd);
         if (n < 0) {
+            if (out_errno != nullptr) *out_errno = saved_err;
             error = std::string("PF_ROUTE write failed: ") + std::strerror(saved_err);
             return false;
         }
         return true;
     }
 
-    uint32_t seq_{0};
+    std::atomic<uint32_t> seq_{0};
 };
 
 #endif  // __APPLE__
@@ -477,10 +569,11 @@ public:
         const bool is_v4 = endpoint.is_v4();
         const size_t alen = is_v4 ? 4 : 16;
 
+        const uint32_t seq = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
         req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
         req.hdr.nlmsg_type = RTM_GETROUTE;
         req.hdr.nlmsg_flags = NLM_F_REQUEST;
-        req.hdr.nlmsg_seq = ++seq_;
+        req.hdr.nlmsg_seq = seq;
         req.rtm.rtm_family = static_cast<uint8_t>(is_v4 ? AF_INET : AF_INET6);
         req.rtm.rtm_dst_len = static_cast<uint8_t>(is_v4 ? 32 : 128);
 
@@ -491,47 +584,81 @@ public:
         std::memcpy(RTA_DATA(rta), endpoint.bytes.data(), alen);
         req.hdr.nlmsg_len = NLMSG_ALIGN(req.hdr.nlmsg_len) + RTA_ALIGN(rta->rta_len);
 
-        if (::send(nl, &req, req.hdr.nlmsg_len, 0) < 0) {
+        ssize_t sent = 0;
+        do {
+            sent = ::send(nl, &req, req.hdr.nlmsg_len, 0);
+        } while (sent < 0 && errno == EINTR);
+        if (sent < 0) {
             error = std::string("RTM_GETROUTE send failed: ") + std::strerror(errno);
             ::close(nl);
             return std::nullopt;
         }
 
-        uint8_t buf[1024]{};
-        const ssize_t n = ::recv(nl, buf, sizeof(buf), 0);
-        ::close(nl);
-        if (n < static_cast<ssize_t>(sizeof(nlmsghdr))) {
-            error = "RTM_GETROUTE short response";
-            return std::nullopt;
-        }
-
-        const auto* nh = reinterpret_cast<const nlmsghdr*>(buf);
-        if (nh->nlmsg_type == NLMSG_ERROR) {
-            error = "RTM_GETROUTE returned NLMSG_ERROR";
-            return std::nullopt;
-        }
-        if (nh->nlmsg_type != RTM_NEWROUTE) {
-            error = "unexpected netlink response type";
-            return std::nullopt;
-        }
-
-        const auto* rtm = static_cast<const rtmsg*>(NLMSG_DATA(nh));
-        int attr_len = static_cast<int>(RTM_PAYLOAD(nh));
+        alignas(nlmsghdr) uint8_t buf[4096]{};
         UnderlayPath out;
-        for (const rtattr* a = RTM_RTA(rtm); RTA_OK(a, attr_len); a = RTA_NEXT(a, attr_len)) {
-            if (a->rta_type == RTA_OIF && RTA_PAYLOAD(a) >= sizeof(uint32_t)) {
-                uint32_t oif = 0;
-                std::memcpy(&oif, RTA_DATA(a), sizeof(uint32_t));
-                char ifbuf[IFNAMSIZ]{};
-                if (::if_indextoname(oif, ifbuf) != nullptr) {
-                    out.interface_name = ifbuf;
-                }
-            } else if (a->rta_type == RTA_GATEWAY && RTA_PAYLOAD(a) == alen) {
-                ip_stack::IpAddr gw;
-                gw.family = is_v4 ? 4 : 6;
-                std::memcpy(gw.bytes.data(), RTA_DATA(a), alen);
-                out.gateway = gw;
+        bool matched_reply = false;
+        for (int tries = 0; tries < 8 && !matched_reply; ++tries) {
+            ssize_t n = 0;
+            do {
+                n = ::recv(nl, buf, sizeof(buf), 0);
+            } while (n < 0 && errno == EINTR);
+            if (n < static_cast<ssize_t>(sizeof(nlmsghdr))) {
+                ::close(nl);
+                error = "RTM_GETROUTE short response";
+                return std::nullopt;
             }
+
+            uint32_t rem = static_cast<uint32_t>(n);
+            for (const auto* nh = reinterpret_cast<const nlmsghdr*>(buf);
+                 NLMSG_OK(nh, rem);
+                 nh = NLMSG_NEXT(nh, rem)) {
+                if (nh->nlmsg_seq != seq) continue;
+                if (nh->nlmsg_type == NLMSG_ERROR) {
+                    if (nh->nlmsg_len >= NLMSG_LENGTH(sizeof(nlmsgerr))) {
+                        const auto* nlerr = static_cast<const nlmsgerr*>(NLMSG_DATA(nh));
+                        error = std::string("RTM_GETROUTE error: ") +
+                                std::strerror(nlerr->error < 0 ? -nlerr->error : nlerr->error);
+                    } else {
+                        error = "RTM_GETROUTE returned truncated NLMSG_ERROR";
+                    }
+                    ::close(nl);
+                    return std::nullopt;
+                }
+                if (nh->nlmsg_type != RTM_NEWROUTE) {
+                    continue;
+                }
+                if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(rtmsg))) {
+                    ::close(nl);
+                    error = "RTM_GETROUTE returned truncated RTM_NEWROUTE";
+                    return std::nullopt;
+                }
+
+                const auto* rtm = static_cast<const rtmsg*>(NLMSG_DATA(nh));
+                int attr_len = static_cast<int>(RTM_PAYLOAD(nh));
+                for (const rtattr* a = RTM_RTA(rtm); RTA_OK(a, attr_len);
+                     a = RTA_NEXT(a, attr_len)) {
+                    if (a->rta_type == RTA_OIF && RTA_PAYLOAD(a) >= sizeof(uint32_t)) {
+                        uint32_t oif = 0;
+                        std::memcpy(&oif, RTA_DATA(a), sizeof(uint32_t));
+                        char ifbuf[IFNAMSIZ]{};
+                        if (::if_indextoname(oif, ifbuf) != nullptr) {
+                            out.interface_name = ifbuf;
+                        }
+                    } else if (a->rta_type == RTA_GATEWAY && RTA_PAYLOAD(a) == alen) {
+                        ip_stack::IpAddr gw;
+                        gw.family = is_v4 ? 4 : 6;
+                        std::memcpy(gw.bytes.data(), RTA_DATA(a), alen);
+                        out.gateway = gw;
+                    }
+                }
+                matched_reply = true;
+                break;
+            }
+        }
+        ::close(nl);
+        if (!matched_reply) {
+            error = "RTM_GETROUTE missing matching netlink response";
+            return std::nullopt;
         }
         if (out.interface_name.empty()) {
             error = "RTM_GETROUTE returned no output interface";
@@ -546,9 +673,9 @@ public:
 
     bool add_route(const OwnedRouteKey& route, RouteKind kind, std::string& error) override {
         (void)kind;
-        // Never pass NLM_F_REPLACE so pre-existing unrelated RTPROT_BGP routes are preserved.
+        // Use NLM_F_REPLACE so leaked routes from a prior SIGKILL never lock out restart.
         return modify_route(RTM_NEWROUTE,
-                            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+                            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
                             route, error);
     }
 
@@ -584,18 +711,22 @@ private:
 
         const bool is_v4 = cidr.network.is_v4();
         const size_t alen = is_v4 ? 4 : 16;
+        const uint32_t seq = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
 
         req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
         req.hdr.nlmsg_type = nlmsg_type;
         req.hdr.nlmsg_flags = nlmsg_flags;
-        req.hdr.nlmsg_seq = ++seq_;
+        req.hdr.nlmsg_seq = seq;
 
         req.rtm.rtm_family = static_cast<uint8_t>(is_v4 ? AF_INET : AF_INET6);
         req.rtm.rtm_dst_len = static_cast<uint8_t>(cidr.prefix);
-        req.rtm.rtm_table = (route.table <= 255) ? static_cast<uint8_t>(route.table) : RT_TABLE_UNSPEC;
+        req.rtm.rtm_table =
+            (route.table <= 255) ? static_cast<uint8_t>(route.table)
+                                 : static_cast<uint8_t>(RT_TABLE_UNSPEC);
         req.rtm.rtm_protocol = 186;  // RTPROT_BGP
-        req.rtm.rtm_scope = route.gateway.has_value() ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
-        req.rtm.rtm_type = RTN_UNICAST;
+        req.rtm.rtm_scope =
+            static_cast<uint8_t>(route.gateway.has_value() ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK);
+        req.rtm.rtm_type = static_cast<uint8_t>(RTN_UNICAST);
 
         auto append_attr = [&](uint16_t type, const void* data, size_t len) {
             auto* rta = reinterpret_cast<rtattr*>(
@@ -620,32 +751,62 @@ private:
             append_attr(RTA_PRIORITY, &route.priority, sizeof(route.priority));
         }
 
-        if (::send(nl, &req, req.hdr.nlmsg_len, 0) < 0) {
+        ssize_t sent = 0;
+        do {
+            sent = ::send(nl, &req, req.hdr.nlmsg_len, 0);
+        } while (sent < 0 && errno == EINTR);
+        if (sent < 0) {
             error = std::string("netlink route send failed: ") + std::strerror(errno);
             ::close(nl);
             return false;
         }
 
-        uint8_t resp[512]{};
-        const ssize_t n = ::recv(nl, resp, sizeof(resp), 0);
-        ::close(nl);
-        if (n < static_cast<ssize_t>(sizeof(nlmsghdr))) {
-            error = "netlink route short ack";
-            return false;
-        }
-        const auto* nh = reinterpret_cast<const nlmsghdr*>(resp);
-        if (nh->nlmsg_type == NLMSG_ERROR &&
-            nh->nlmsg_len >= NLMSG_LENGTH(sizeof(nlmsgerr))) {
-            const auto* nlerr = static_cast<const nlmsgerr*>(NLMSG_DATA(nh));
-            if (nlerr->error != 0) {
-                error = std::string("netlink route error: ") + std::strerror(-nlerr->error);
+        alignas(nlmsghdr) uint8_t resp[4096]{};
+        for (int tries = 0; tries < 8; ++tries) {
+            ssize_t n = 0;
+            do {
+                n = ::recv(nl, resp, sizeof(resp), 0);
+            } while (n < 0 && errno == EINTR);
+            if (n < static_cast<ssize_t>(sizeof(nlmsghdr))) {
+                ::close(nl);
+                error = "netlink route short ack";
                 return false;
             }
+            uint32_t rem = static_cast<uint32_t>(n);
+            for (const auto* nh = reinterpret_cast<const nlmsghdr*>(resp);
+                 NLMSG_OK(nh, rem);
+                 nh = NLMSG_NEXT(nh, rem)) {
+                if (nh->nlmsg_seq != seq) continue;
+                if (nh->nlmsg_type == NLMSG_ERROR) {
+                    if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(nlmsgerr))) {
+                        ::close(nl);
+                        error = "netlink route truncated NLMSG_ERROR";
+                        return false;
+                    }
+                    const auto* nlerr = static_cast<const nlmsgerr*>(NLMSG_DATA(nh));
+                    const int err = nlerr->error;
+                    ::close(nl);
+                    if (err == 0 ||
+                        (nlmsg_type == RTM_NEWROUTE && err == -EEXIST) ||
+                        (nlmsg_type == RTM_DELROUTE && (err == -ESRCH || err == -ENOENT))) {
+                        return true;
+                    }
+                    error = std::string("netlink route error: ") + std::strerror(-err);
+                    return false;
+                }
+                if (nh->nlmsg_type == NLMSG_DONE) {
+                    ::close(nl);
+                    error = "netlink route missing NLMSG_ERROR ack";
+                    return false;
+                }
+            }
         }
-        return true;
+        ::close(nl);
+        error = "netlink route timed out waiting for matching NLMSG_ERROR ack";
+        return false;
     }
 
-    uint32_t seq_{0};
+    std::atomic<uint32_t> seq_{0};
 };
 
 #endif  // __linux__
@@ -803,6 +964,16 @@ bool KernelRouteSync::reconcile_locked(const std::vector<DesiredOverlayRoute>& d
     for (const auto& cand : desired_routes) {
         if (!cand.prefix.network.valid()) continue;
         const ip_stack::IpCidr cidr = canonicalize_cidr(cand.prefix);
+
+        // Never install 0.0.0.0/0 or ::/0 default routes into the host OS kernel routing table;
+        // default routes remain strictly inside user-space FibSnapshot without hijacking host underlay.
+        if (cidr.prefix == 0) {
+            if (cand.resolves_to_peer || cand.egress_interface == tun_interface_) {
+                failures_.push_back(RouteSyncFailure{
+                    cidr, "refusing to install default route into host kernel routing table"});
+            }
+            continue;
+        }
 
         if (!cand.resolves_to_peer) {
             if (cand.gateway.has_value() && cand.egress_interface == tun_interface_) {

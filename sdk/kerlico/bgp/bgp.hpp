@@ -313,12 +313,15 @@ public:
         return bound_listen_port_.load(std::memory_order_acquire);
     }
 
+    size_t local_path_id_count() const;
+
     std::vector<NeighborStatusSnapshot> neighbor_snapshots() const;
     std::vector<LocRibEntrySnapshot> loc_rib_snapshot() const;
 
 private:
     struct LearnedRoute;
     struct NeighborSession;
+    struct PendingChannelReset;
     struct ResolvedCandidate;
 
     uint32_t allocate_local_path_id_locked(const std::string& source_neighbor_id,
@@ -332,10 +335,15 @@ private:
     void accept_pending_tcp_peers(std::chrono::steady_clock::time_point now);
     void drive_external_tcp_session(NeighborSession& sess,
                                     std::chrono::steady_clock::time_point now);
+    void drive_collision_tcp_conn(NeighborSession& sess,
+                                  std::chrono::steady_clock::time_point now);
+    void close_collision_tcp_conn(NeighborSession& sess, bool send_collision_cease) noexcept;
+    bool promote_collision_tcp_conn(NeighborSession& sess,
+                                    std::chrono::steady_clock::time_point now);
     void drive_link_channel_session(NeighborSession& sess,
                                     std::chrono::steady_clock::time_point now);
 
-    void flush_session_tx(NeighborSession& sess);
+    void flush_session_tx(NeighborSession& sess, bool allow_teardown = true);
     void process_session_rx(NeighborSession& sess, std::chrono::steady_clock::time_point now);
     void check_session_timers(NeighborSession& sess, std::chrono::steady_clock::time_point now);
 
@@ -354,6 +362,8 @@ private:
     void teardown_session(NeighborSession& sess,
                           bool reset_transport,
                           std::chrono::steady_clock::time_point now);
+    static void execute_pending_channel_resets(
+        const std::vector<PendingChannelReset>& resets) noexcept;
 
     bool update_telemetry_locked(NeighborSession& sess,
                                  const LinkMetrics& metrics,
@@ -365,7 +375,9 @@ private:
     std::optional<ResolvedCandidate> resolve_candidate_locked(
         const NeighborSession& sess,
         const ip_stack::IpCidr& prefix,
-        const LearnedRoute& route) const;
+        const LearnedRoute& route,
+        const std::map<ip_stack::IpCidr, ResolvedCandidate, IpCidrLess>* direct_nh_rib =
+            nullptr) const;
 
     void recompute_routing_locked();
     void sync_all_exports_locked();
@@ -397,7 +409,7 @@ private:
     std::map<ip_stack::IpCidr, std::vector<std::string>, IpCidrLess> ecmp_links_rib_;
     std::map<std::pair<std::string, uint32_t>, uint32_t> local_path_ids_;
     uint32_t next_local_path_id_{2};
-    std::vector<std::shared_ptr<PeerLink>> pending_channel_resets_;
+    std::vector<PendingChannelReset> pending_channel_resets_;
     bool routing_dirty_{false};
 };
 
@@ -479,6 +491,7 @@ public:
     }
 
 private:
+    struct CallbackGate;
     class OverlayForwardClientTun;
 
     RouterConfig config_;
@@ -490,8 +503,9 @@ private:
     std::optional<ip_stack::IpAddr> local_v4_;
     std::optional<ip_stack::IpAddr> local_v6_;
     std::shared_ptr<RouteBackend> route_backend_;
-    std::unique_ptr<KernelRouteSync> route_sync_;
-    std::unique_ptr<BgpEngine> engine_;
+    std::shared_ptr<KernelRouteSync> route_sync_;
+    std::shared_ptr<BgpEngine> engine_;
+    std::shared_ptr<CallbackGate> callback_gate_;
     std::map<std::string, std::shared_ptr<PeerLink>> attached_links_;
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
