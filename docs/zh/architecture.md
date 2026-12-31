@@ -246,7 +246,9 @@ flowchart TB
 
 顶层 `forwards` 条目包含 `tag`、`listen`、`ports`（单个端口、数组或 `start-end` 范围）、`transport`（`tcp`、`udp` 或 `both`）、`target`，以及可选的 `targetPort` 和 `targetPortMode`（`offset` 或 `fixed`）。最多绑定 16,384 个套接字。源地址取自 `bgp.tun.addresses` 或位于 `bgp.networks` 内的 `bgp.routerId`。远端主机从常规接口接收路由数据包。
 
-管理器可调高 `RLIMIT_NOFILE` 软限制。所有监听器共用一个 `kqueue` 或 `epoll` 事件循环。`IpStackRelayReactor` 接管已接受的 TCP 套接字。`TunnelStream::set_datagram_sink` 交付 UDP 回包，无需为每个会话创建线程。`UserSpaceStack::consume_if_tracked` 根据五元组识别回程流量。
+管理器可调高 `RLIMIT_NOFILE` 软限制。所有监听器共用一个 `kqueue` 或 `epoll` 事件循环。`IpStackRelayReactor` 接管已接受的 TCP 套接字。`TunnelStream::set_datagram_sink` 交付 UDP 回包，无需为每个会话创建线程。`UserSpaceStack::consume_if_tracked` 根据五元组识别回程流量。转发连接关闭后，IP 栈在 2 秒的端口复用等待期内仍会接收与原五元组完全匹配的 TCP 重置报文。最近关闭记录最多保留 2,048 条。其他未跟踪流量仍交给主机。
+
+端口转发按规则缓存正向解析结果 30 秒。经过 24 秒后，UDP 可以继续使用缓存并发起后台刷新。首次解析失败时，转发器丢弃等待中的数据报并在 1 秒后允许重试。已有地址的后台刷新失败时，保留地址并将下次刷新推迟 1 秒。DNS 回调异常与空应答走相同的清理流程。TCP 连接只有在隧道接管成功后才移交套接字，其他路径均关闭连接。
 
 #### 邻居、角色和路由策略
 
@@ -314,6 +316,7 @@ flowchart TB
 | --- | --- |
 | 配置 | `server/config.cpp` 协调校验顺序。`server/config/` 按地址及绑定冲突、代理节点和策略、链路、BGP 和端口转发分工。 |
 | 管理 API | `server/api.cpp` 管理监听和工作线程。`server/api/` 下的 `http2.cpp` 收发帧，`connection.cpp` 维护流与窗口，`rpc.cpp` 解析请求并调用处理程序。 |
+| 端口转发 | `server/port_forward.cpp` 管理绑定和关闭。`server/forward/` 下的 `reactor.cpp` 处理就绪事件，`targets.cpp` 维护解析缓存，`workers.cpp` 管理线程和 TCP 接入，`udp.cpp` 管理数据报与会话。 |
 | DNS | `dns/dns.cpp` 管理解析器、缓存和 FakeDNS。`wire.cpp` 处理 DNS 报文，`io.cpp` 与上游交换数据，`listener.cpp` 管理客户端套接字。 |
 | 代理流量 | `outbound/routing.cpp` 负责选路。`destination.cpp` 检查地址，`sniff.cpp` 探测首批数据，`stats.cpp` 绑定计数器，`outbound.cpp` 管理拨号和转发。 |
 | 对等连接建立 | 在 `outbound/` 下，`p2p_assist.cpp` 解析设置，`p2p_wire.cpp` 处理帧，`p2p_server.cpp` 维护辅助服务，`p2p_coordinator.cpp` 管理对等连接。 |

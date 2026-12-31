@@ -45,6 +45,28 @@ uint16_t free_loopback_port(int socktype = SOCK_STREAM) {
     return port;
 }
 
+// DNS needs the same port for TCP and UDP. A UDP-only probe can select a
+// port still occupied by an earlier TCP connection, even in a serial run.
+uint16_t free_dns_port(uint16_t excluded_port) {
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const uint16_t port = free_loopback_port(SOCK_STREAM);
+        if (port == excluded_port) continue;
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        const int rc = ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        const int error = errno;
+        ::close(fd);
+        if (rc == 0) return port;
+        assert(error == EADDRINUSE);
+    }
+    assert(false && "no shared TCP and UDP port available");
+    return 0;
+}
+
 bool wait_until(const std::function<bool()>& pred, int timeout_ms = 5000) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -585,6 +607,77 @@ std::optional<std::vector<uint8_t>> build_a_record_answer(const uint8_t* query, 
     return resp;
 }
 
+void test_forward_lookup_failure(bgp::OverlayRouter& router, const DnsConfig& config) {
+    Stats stats;
+    std::atomic<int> attempts{0};
+    auto resolver = std::make_shared<DnsResolver>(config);
+    resolver->set_exchange_fn([&](const DnsUpstream&, Transport, const uint8_t*, size_t)
+                                  -> std::optional<std::vector<uint8_t>> {
+        ++attempts;
+        throw std::runtime_error("lookup unavailable");
+    });
+
+    PortForwardManager forwards(router, resolver, stats);
+    ForwardConfig rule;
+    rule.tag = "lookup";
+    rule.listen = "127.0.0.1";
+    rule.target = "unavailable.internal";
+    rule.transport = ForwardTransport::Both;
+    std::string error;
+    // Reserve only UDP so the first TCP binding succeeds and must roll back.
+    int occupied = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(occupied >= 0);
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(::bind(occupied, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) == 0);
+    socklen_t local_len = sizeof(local);
+    assert(::getsockname(occupied, reinterpret_cast<sockaddr*>(&local), &local_len) == 0);
+    const auto busy = ntohs(local.sin_port);
+    rule.port_ranges = {{busy, busy}};
+    assert(!forwards.start({rule}, error));
+    assert(forwards.bound_socket_count() == 0);
+    ::close(occupied);
+    error.clear();
+    uint16_t port = 0;
+    for (int i = 0; i < 8; ++i) {
+        port = i == 0 ? busy : free_loopback_port();
+        rule.port_ranges = {{port, port}};
+        if (forwards.start({rule}, error)) break;
+    }
+    assert(forwards.bound_socket_count() == 2);
+
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    peer.sin_port = htons(port);
+    const auto* to = reinterpret_cast<const sockaddr*>(&peer);
+
+    // A failed TCP lookup must close the accepted descriptor before shutdown.
+    int client = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(client >= 0 && ::connect(client, to, sizeof(peer)) == 0);
+    pollfd event{client, POLLIN, 0};
+    char byte;
+    const bool closed = ::poll(&event, 1, 1500) == 1 &&
+                        ::recv(client, &byte, 1, MSG_DONTWAIT) == 0;
+    ::close(client);
+    assert(attempts.load() == 1);
+
+    // A failed refresh must release the pending state so another datagram can
+    // start a new lookup once the one-second negative cache entry expires.
+    int sender = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(sender >= 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (attempts.load() < 3 && std::chrono::steady_clock::now() < deadline) {
+        assert(::sendto(sender, "x", 1, 0, to, sizeof(peer)) == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ::close(sender);
+    forwards.stop();
+    assert(attempts.load() >= 3);
+    assert(closed);
+}
+
 void test_port_forward_async_dns_and_shutdown_race() {
     auto pipe = std::make_shared<LoopPipeState>();
     auto link_a = std::make_shared<LoopPeerLink>(pipe, /*side_a=*/true);
@@ -683,6 +776,7 @@ void test_port_forward_async_dns_and_shutdown_race() {
     up.address = "198.51.100.53";
     up.port = 53;
     dcfg.servers.push_back(up);
+    test_forward_lookup_failure(router_a, dcfg);
     auto dns = std::make_shared<DnsResolver>(dcfg);
     std::atomic<int> dns_queries{0};
     dns->set_exchange_fn([&](const DnsUpstream&, Transport, const uint8_t* q, size_t qlen) {
@@ -899,8 +993,8 @@ void test_server_start_stop_ordering() {
     opts.custom_route_backend = std::make_shared<bgp::MockRouteBackend>();
     server.set_overlay_options(std::move(opts));
 
-    const uint16_t dns_port = free_loopback_port(SOCK_DGRAM);
     const uint16_t in_port = free_loopback_port(SOCK_STREAM);
+    const uint16_t dns_port = free_dns_port(in_port);
     const std::string cfg = R"({
       "dns": { "listen": "127.0.0.1", "port": )" + std::to_string(dns_port) + R"( },
       "inbounds": [
@@ -928,6 +1022,7 @@ void test_server_start_stop_ordering() {
 
     std::string err;
     const bool ok = server.run(cfg, err);
+    if (!ok || !err.empty()) std::fprintf(stderr, "Server startup failed: %s\n", err.c_str());
     assert(ok && err.empty());
     server.stop();
 

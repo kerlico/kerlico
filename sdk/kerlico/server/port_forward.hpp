@@ -63,13 +63,15 @@ private:
         TrafficCounters normal_counters;
         TrafficCounters adopted_tcp_counters;
 
-        mutable std::mutex dns_mu;
-        mutable std::vector<std::string> cached_v4;
-        mutable std::vector<std::string> cached_v6;
-        mutable int64_t cache_expires_ns{0};
-        mutable int64_t cache_refresh_ns{0};
-        mutable bool dns_resolving{false};
-        mutable std::vector<PendingUdpDatagram> waiting_udp;
+        // Hold dns_mu after publishing the rule to the reactor and workers.
+        void cache_answer(ResolvedAddresses result, int64_t now_ns);
+        std::mutex dns_mu;
+        std::vector<std::string> cached_v4;
+        std::vector<std::string> cached_v6;
+        int64_t cache_expires_ns{0};
+        int64_t cache_refresh_ns{0};
+        bool dns_resolving{false};
+        std::vector<PendingUdpDatagram> waiting_udp;
     };
 
     struct Binding {
@@ -120,6 +122,9 @@ private:
 
     static void retire_udp_session(UdpSession& sess) noexcept;
 
+    bool prepare_bindings(const std::vector<ForwardConfig>& rules, std::string& error);
+    bool bind_listener(const ForwardConfig& rule, const sockaddr_storage& addr,
+                       socklen_t len, Binding binding, std::string& error);
     bool register_poll_read(int fd, uint32_t token);
     bool set_poll_read_enabled(int fd, uint32_t token, bool enabled) noexcept;
     void pause_tcp_accepts(int64_t resume_ns) noexcept;
@@ -136,6 +141,8 @@ private:
                               size_t len,
                               bool allow_async_dns);
     void drain_ready_udp_packets();
+    void initialize_target(RuleState& rule, int64_t start_ns);
+    ResolvedAddresses resolve_target(const std::string& target) const;
     void resolve_rule_target_blocking(RuleState& rule,
                                       std::vector<std::string>& v4,
                                       std::vector<std::string>& v6) const;

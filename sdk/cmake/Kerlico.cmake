@@ -22,6 +22,15 @@
 #   kerlico_add_test(<name> SOURCES <files...> LIBS <targets...>)
 #       One assert-based test executable registered with CTest.
 
+# Let CMake remove repeated archives only when the target linker can rescan
+# them. Older versions retain the order needed by traditional Unix linkers.
+if(POLICY CMP0156)
+    cmake_policy(SET CMP0156 NEW)
+endif()
+if(POLICY CMP0179)
+    cmake_policy(SET CMP0179 NEW)
+endif()
+
 set(KERLICO_SDK_DIR_INTERNAL "${CMAKE_CURRENT_LIST_DIR}/.." CACHE INTERNAL "")
 
 function(kerlico_add_protocol)

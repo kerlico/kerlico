@@ -246,7 +246,9 @@ Transit traffic moves between `PeerLink` instances through the user-space FIB. A
 
 A top-level `forwards` entry specifies `tag`, `listen`, `ports` (single port, array or `start-end` range), `transport` (`tcp`, `udp` or `both`), `target` and optional `targetPort` and `targetPortMode` (`offset` or `fixed`). The limit is 16,384 socket bindings. The source comes from `bgp.tun.addresses` or a `bgp.routerId` within `bgp.networks`. The remote host receives routed packets through its usual interface.
 
-The manager can raise the soft `RLIMIT_NOFILE` limit. One `kqueue` or `epoll` reactor monitors listeners. `IpStackRelayReactor` adopts accepted TCP sockets. `TunnelStream::set_datagram_sink` delivers UDP replies without a thread per session. `UserSpaceStack::consume_if_tracked` identifies return traffic by five-tuple.
+The manager can raise the soft `RLIMIT_NOFILE` limit. One `kqueue` or `epoll` reactor monitors listeners. `IpStackRelayReactor` adopts accepted TCP sockets. `TunnelStream::set_datagram_sink` delivers UDP replies without a thread per session. `UserSpaceStack::consume_if_tracked` identifies return traffic by five-tuple. During the two-second port reuse delay the stack also consumes late TCP resets that match a retired client tuple. The history holds at most 2,048 entries. Other untracked traffic still reaches the host.
+
+Each rule caches successful lookups for 30 seconds. After 24 seconds UDP can serve a cached address while a worker refreshes it. A failed initial lookup drops queued datagrams and permits a retry after one second. A failed background refresh retains the address and delays the next refresh by one second. Exceptions from DNS callbacks follow the same cleanup path as empty answers. A TCP worker closes its client socket unless the tunnel accepts ownership.
 
 #### Neighbors, roles and routing policy
 
@@ -314,6 +316,7 @@ The executable and integration tests link the server library and the generated r
 | --- | --- |
 | Configuration | `server/config.cpp` coordinates validation. `server/config/` separates addresses and bind conflicts, proxy nodes and policies, links, BGP and port forwards. |
 | Management API | `server/api.cpp` owns the listener and workers. In `server/api/`, `http2.cpp` handles frame I/O, `connection.cpp` tracks streams and windows, and `rpc.cpp` parses and dispatches requests. |
+| Port forwarding | `server/port_forward.cpp` owns binding and shutdown. In `server/forward/`, `reactor.cpp` handles readiness, `targets.cpp` maintains the DNS cache, `workers.cpp` owns workers and TCP admission, and `udp.cpp` manages datagram sessions. |
 | DNS | `dns/dns.cpp` owns the resolver, cache and FakeDNS. `wire.cpp` handles DNS messages, `io.cpp` handles upstream exchanges and `listener.cpp` owns client sockets. |
 | Proxy traffic | `outbound/routing.cpp` selects routes. `destination.cpp` checks addresses, `sniff.cpp` inspects the first bytes, `stats.cpp` binds counters and `outbound.cpp` manages dialing and relay. |
 | Peer connection setup | In `outbound/`, `p2p_assist.cpp` parses settings, `p2p_wire.cpp` handles frames, `p2p_server.cpp` owns the broker and `p2p_coordinator.cpp` manages peer connections. |

@@ -181,8 +181,9 @@ public:
     // callbacks may run synchronously and may close the stack.
     void receive_ip_packet(uint64_t peer_id, const uint8_t* data, size_t len);
 
-    // Returns false for untracked packets. Once a tuple matches a live flow,
-    // a malformed segment is consumed and dropped without a second lookup.
+    // Consume packets for live flows and late resets for recently retired
+    // client tuples. Leave other packets for the host. A malformed segment
+    // matching a live flow is dropped without a second lookup.
     bool consume_if_tracked(uint64_t peer_id, const uint8_t* data, size_t len);
 
     // Periodic timer tick (~25-50ms): handles TCP SYN/DATA/FIN retransmissions,
