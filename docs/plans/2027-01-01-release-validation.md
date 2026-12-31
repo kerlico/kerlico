@@ -28,7 +28,7 @@ A release uses only merged commit IDs. Keep the protocol pins in a separate comm
 
 ## Steps
 
-- [ ] Review the management API, configuration, routing and protocol lifetimes. Exercise full and single-module targets against one SDK.
+- [x] Review the management API, configuration, routing and protocol lifetimes. Exercise full and single-module targets against one SDK.
 - [ ] Publish the first set of tags and verify the downloads.
 - [ ] Review the first release, improve remaining ownership and failure paths, and repeat the tests.
 - [ ] Publish and verify the second set of tags.
