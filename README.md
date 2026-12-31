@@ -30,7 +30,7 @@ flowchart LR
 | [`hysteria2`](https://github.com/kerlico/hysteria2) | Hysteria 2 (QUIC/HTTP3, UDP datagrams, Salamander) | yes | no |
 | [`wireguard`](https://github.com/kerlico/wireguard) | WireGuard Noise_IKpsk2 + user-space IPv4/IPv6 stack | yes | no |
 | [`openvpn`](https://github.com/kerlico/openvpn) | `openvpn + tcp` (TLS-Crypt, AEAD data channel) | no | no |
-| [`nitrogen`](https://github.com/kerlico/nitrogen) | no (top-level `links` TCP responder) | no (top-level `links` dialer, direct or `via` landing) | yes (`noise`, `ipsec-tcp`, `gm-ipsec-tcp`) |
+| [`nitrogen`](https://github.com/kerlico/nitrogen) | no (top-level `links` TCP responder) | no (top-level `links` dialer, direct or `via` landing) | yes (low-entropy polymorphic TCP carrier) |
 
 Landings are named endpoints with ordered failover policies (`landingPolicies`), plus node-level `landingAccess` isolation. Peer links (`links`) carry L3 IPv4/IPv6 packets and multiplexed control channels for the SDK's protocol-agnostic MP-BGP router (`bgp`).
 
