@@ -8,12 +8,246 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace kerlico::bgp {
+
+// RFC 1997 & RFC 3765 Well-Known BGP Communities.
+inline constexpr uint32_t kBgpCommunityNoExport = 0xFFFFFF01u;
+inline constexpr uint32_t kBgpCommunityNoAdvertise = 0xFFFFFF02u;
+inline constexpr uint32_t kBgpCommunityNoExportSubconfed = 0xFFFFFF03u;
+inline constexpr uint32_t kBgpCommunityNoPeer = 0xFFFFFF04u;
+
+struct BgpLargeCommunity {
+    uint32_t global_admin{0};
+    uint32_t local_data1{0};
+    uint32_t local_data2{0};
+
+    bool operator==(const BgpLargeCommunity& o) const noexcept {
+        return global_admin == o.global_admin &&
+               local_data1 == o.local_data1 &&
+               local_data2 == o.local_data2;
+    }
+    bool operator!=(const BgpLargeCommunity& o) const noexcept { return !(*this == o); }
+};
+
+struct BgpAsPathSegment {
+    uint8_t segment_type{2};  // 1 = AS_SET, 2 = AS_SEQUENCE
+    std::vector<uint32_t> asns;
+};
+
+/// RFC 7911 §4 ADD-PATH Send/Receive capability modes per `<AFI, SAFI>`.
+enum class BgpAddPathMode : uint8_t {
+    None = 0,
+    Receive = 1,
+    Send = 2,
+    Both = 3,
+};
+
+inline constexpr bool add_path_allows_rx(BgpAddPathMode m) noexcept {
+    return (static_cast<uint8_t>(m) & 1u) != 0;
+}
+
+inline constexpr bool add_path_allows_tx(BgpAddPathMode m) noexcept {
+    return (static_cast<uint8_t>(m) & 2u) != 0;
+}
+
+inline constexpr const char* bgp_add_path_mode_to_string(BgpAddPathMode m) noexcept {
+    switch (m) {
+        case BgpAddPathMode::None: return "none";
+        case BgpAddPathMode::Receive: return "receive";
+        case BgpAddPathMode::Send: return "send";
+        case BgpAddPathMode::Both: return "both";
+    }
+    return "none";
+}
+
+inline std::optional<BgpAddPathMode> parse_bgp_add_path_mode(std::string_view text) noexcept {
+    if (text == "none") return BgpAddPathMode::None;
+    if (text == "receive") return BgpAddPathMode::Receive;
+    if (text == "send") return BgpAddPathMode::Send;
+    if (text == "both") return BgpAddPathMode::Both;
+    return std::nullopt;
+}
+
+inline std::optional<BgpAddPathMode> bgp_add_path_mode_from_wire(uint8_t raw) noexcept {
+    if (raw >= 1 && raw <= 3) return static_cast<BgpAddPathMode>(raw);
+    return std::nullopt;
+}
+
+inline bool parse_strict_u32_decimal(std::string_view s, uint32_t& out) noexcept {
+    if (s.empty() || s.size() > 10) return false;
+    uint64_t acc = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        acc = acc * 10 + static_cast<uint64_t>(c - '0');
+        if (acc > 0xFFFFFFFFULL) return false;
+    }
+    out = static_cast<uint32_t>(acc);
+    return true;
+}
+
+/// Parses a standard 32-bit BGP community from `"ASN:VAL"`, well-known name
+/// (`"no-export"`, `"no-advertise"`, `"no-export-subconfed"`, `"nopeer"`), or `uint32` JSON.
+inline std::optional<uint32_t> parse_bgp_community_json(const nlohmann::json& j,
+                                                        std::string* error = nullptr) {
+    if (j.is_number_unsigned()) {
+        const uint64_t v = j.get<uint64_t>();
+        if (v > 0xFFFFFFFFULL) {
+            if (error) *error = "community value exceeds uint32";
+            return std::nullopt;
+        }
+        return static_cast<uint32_t>(v);
+    }
+    if (!j.is_string()) {
+        if (error) *error = "community must be an 'ASN:VAL' string or unsigned 32-bit integer";
+        return std::nullopt;
+    }
+    const std::string s = j.get<std::string>();
+    if (s == "no-export") return kBgpCommunityNoExport;
+    if (s == "no-advertise") return kBgpCommunityNoAdvertise;
+    if (s == "no-export-subconfed") return kBgpCommunityNoExportSubconfed;
+    if (s == "nopeer") return kBgpCommunityNoPeer;
+
+    const auto colon = s.find(':');
+    if (colon == std::string::npos || s.find(':', colon + 1) != std::string::npos) {
+        if (error) *error = "invalid community '" + s + "' (expected 'ASN:VAL' or well-known name)";
+        return std::nullopt;
+    }
+    uint32_t hi = 0;
+    uint32_t lo = 0;
+    if (!parse_strict_u32_decimal(std::string_view(s).substr(0, colon), hi) ||
+        !parse_strict_u32_decimal(std::string_view(s).substr(colon + 1), lo) ||
+        hi > 65535u || lo > 65535u) {
+        if (error) *error = "community 'ASN:VAL' parts must be in 0..65535: " + s;
+        return std::nullopt;
+    }
+    return (hi << 16) | lo;
+}
+
+/// Parses an RFC 8092 12-octet Large Community from `"GLOBAL:DATA1:DATA2"`.
+inline std::optional<BgpLargeCommunity> parse_bgp_large_community_json(
+    const nlohmann::json& j,
+    std::string* error = nullptr) {
+    if (!j.is_string()) {
+        if (error) *error = "large community must be a 'GLOBAL:DATA1:DATA2' string";
+        return std::nullopt;
+    }
+    const std::string s = j.get<std::string>();
+    const auto c1 = s.find(':');
+    if (c1 == std::string::npos) {
+        if (error) *error = "invalid large community '" + s + "'";
+        return std::nullopt;
+    }
+    const auto c2 = s.find(':', c1 + 1);
+    if (c2 == std::string::npos || s.find(':', c2 + 1) != std::string::npos) {
+        if (error) *error = "invalid large community '" + s + "' (expected 3 parts)";
+        return std::nullopt;
+    }
+    BgpLargeCommunity lc;
+    if (!parse_strict_u32_decimal(std::string_view(s).substr(0, c1), lc.global_admin) ||
+        !parse_strict_u32_decimal(std::string_view(s).substr(c1 + 1, c2 - c1 - 1),
+                                  lc.local_data1) ||
+        !parse_strict_u32_decimal(std::string_view(s).substr(c2 + 1), lc.local_data2)) {
+        if (error) *error = "large community parts must be valid uint32 values: " + s;
+        return std::nullopt;
+    }
+    return lc;
+}
+
+inline std::optional<uint8_t> parse_bgp_origin_string(std::string_view text) noexcept {
+    if (text == "igp") return uint8_t(0);
+    if (text == "egp") return uint8_t(1);
+    if (text == "incomplete") return uint8_t(2);
+    return std::nullopt;
+}
+
+/// RFC 9234 §4.1 Table 1 predefined BGP Role values for the local AS on an eBGP session.
+enum class BgpRole : uint8_t {
+    Provider = 0,  // Local AS is transit provider of remote AS (remote is Customer)
+    Rs = 1,        // Local AS is Route Server (remote is RS-Client)
+    RsClient = 2,  // Local AS is RS-Client (remote is Route Server)
+    Customer = 3,  // Local AS is transit customer of remote AS (remote is Provider)
+    Peer = 4,      // Local and remote ASes are lateral Peers
+};
+
+inline constexpr const char* bgp_role_to_string(BgpRole role) noexcept {
+    switch (role) {
+        case BgpRole::Provider: return "provider";
+        case BgpRole::Rs: return "rs";
+        case BgpRole::RsClient: return "rs-client";
+        case BgpRole::Customer: return "customer";
+        case BgpRole::Peer: return "peer";
+    }
+    return "unknown";
+}
+
+inline std::optional<BgpRole> parse_bgp_role(std::string_view text) noexcept {
+    if (text == "provider") return BgpRole::Provider;
+    if (text == "rs") return BgpRole::Rs;
+    if (text == "rs-client") return BgpRole::RsClient;
+    if (text == "customer") return BgpRole::Customer;
+    if (text == "peer") return BgpRole::Peer;
+    return std::nullopt;
+}
+
+inline std::optional<BgpRole> bgp_role_from_wire(uint8_t raw) noexcept {
+    if (raw <= static_cast<uint8_t>(BgpRole::Peer)) {
+        return static_cast<BgpRole>(raw);
+    }
+    return std::nullopt;
+}
+
+/// Returns the remote AS's implied role given `local_role` per RFC 9234 §4.2 Table 2.
+inline constexpr BgpRole implied_remote_bgp_role(BgpRole local_role) noexcept {
+    switch (local_role) {
+        case BgpRole::Provider: return BgpRole::Customer;
+        case BgpRole::Customer: return BgpRole::Provider;
+        case BgpRole::Rs: return BgpRole::RsClient;
+        case BgpRole::RsClient: return BgpRole::Rs;
+        case BgpRole::Peer: return BgpRole::Peer;
+    }
+    return BgpRole::Peer;
+}
+
+/// RFC 9234 §4.2 Table 2 allowed pairs of BGP Role Capabilities.
+inline bool are_bgp_roles_compatible(BgpRole local_role, uint8_t remote_wire_role) noexcept {
+    const auto remote = bgp_role_from_wire(remote_wire_role);
+    return remote.has_value() && *remote == implied_remote_bgp_role(local_role);
+}
+
+/// Gao-Rexford default `LOCAL_PREF` when `local_role` is configured and `localPref` was not
+/// explicitly overridden: downstream Customer / RS-Client (`150`) > lateral Peer / RS (`100`)
+/// > upstream Provider (`50`).
+inline constexpr uint32_t default_local_pref_for_role(BgpRole local_role) noexcept {
+    switch (local_role) {
+        case BgpRole::Provider:
+        case BgpRole::Rs:
+            return 150;
+        case BgpRole::Peer:
+        case BgpRole::RsClient:
+            return 100;
+        case BgpRole::Customer:
+            return 50;
+    }
+    return 100;
+}
+
+inline constexpr uint32_t effective_neighbor_local_pref(
+    uint32_t local_pref,
+    bool local_pref_explicit,
+    std::optional<BgpRole> local_role) noexcept {
+    if (!local_pref_explicit && local_pref == 100 && local_role.has_value()) {
+        return default_local_pref_for_role(*local_role);
+    }
+    return local_pref;
+}
 
 struct IpCidrLess {
     bool operator()(const ip_stack::IpCidr& a, const ip_stack::IpCidr& b) const noexcept {
@@ -351,6 +585,397 @@ struct TunConfig {
     uint16_t mtu{1360};
 };
 
+enum class RouteMapAction : uint8_t {
+    Permit = 0,
+    Deny = 1,
+};
+
+/// Ordered programmable BGP `route-map` clause evaluated on `importPolicy` or `exportPolicy`.
+struct RouteMapRule {
+    RouteMapAction action{RouteMapAction::Permit};
+    bool continue_next{false};
+
+    // Match predicates (all specified fields must match; empty/nullopt matches all).
+    std::vector<PrefixRule> match_prefixes;
+    std::vector<uint32_t> match_communities_all;
+    std::vector<uint32_t> match_communities_any;
+    std::vector<BgpLargeCommunity> match_large_communities_all;
+    std::vector<BgpLargeCommunity> match_large_communities_any;
+    std::vector<uint32_t> match_as_path_contains;
+    std::optional<uint32_t> match_first_as;
+    std::optional<uint32_t> match_min_as_path_len;
+    std::optional<uint32_t> match_max_as_path_len;
+    std::optional<uint8_t> match_origin;
+    std::optional<bool> match_has_otc;
+
+    // Mutation actions (valid strictly when `action == RouteMapAction::Permit`).
+    std::optional<uint32_t> set_local_pref;
+    std::optional<uint32_t> set_med;
+    bool clear_med{false};
+    std::optional<uint8_t> set_origin;
+    uint8_t prepend_count{0};                 // 0..16 copies of remote_asn (import) / local_asn (export)
+    std::vector<uint32_t> prepend_asns;       // explicit 1..16 ASNs prepended in order
+    bool clear_communities{false};
+    std::optional<std::vector<uint32_t>> set_communities;
+    std::vector<uint32_t> add_communities;
+    std::vector<uint32_t> remove_communities;
+    bool clear_large_communities{false};
+    std::optional<std::vector<BgpLargeCommunity>> set_large_communities;
+    std::vector<BgpLargeCommunity> add_large_communities;
+    std::vector<BgpLargeCommunity> remove_large_communities;
+    std::optional<uint64_t> add_aigp_us;
+
+    bool has_mutations() const noexcept {
+        return set_local_pref.has_value() || set_med.has_value() || clear_med ||
+               set_origin.has_value() || prepend_count > 0 || !prepend_asns.empty() ||
+               clear_communities || set_communities.has_value() ||
+               !add_communities.empty() || !remove_communities.empty() ||
+               clear_large_communities || set_large_communities.has_value() ||
+               !add_large_communities.empty() || !remove_large_communities.empty() ||
+               add_aigp_us.has_value();
+    }
+
+    static std::optional<RouteMapRule> parse(const nlohmann::json& j, std::string& error) {
+        if (!j.is_object()) {
+            error = "route-map rule must be a JSON object";
+            return std::nullopt;
+        }
+        static const std::set<std::string> kAllowedKeys = {
+            "action", "continue",
+            "prefixes", "communities", "anyCommunities",
+            "largeCommunities", "anyLargeCommunities",
+            "asPathContains", "firstAs", "minAsPathLength", "maxAsPathLength",
+            "origin", "hasOtc",
+            "setLocalPref", "setMed", "clearMed", "setOrigin",
+            "prependCount", "prependAsns",
+            "clearCommunities", "setCommunities", "addCommunities", "removeCommunities",
+            "clearLargeCommunities", "setLargeCommunities",
+            "addLargeCommunities", "removeLargeCommunities",
+            "addAigpUs",
+        };
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (kAllowedKeys.count(it.key()) == 0) {
+                error = "unknown key in route-map rule: " + it.key();
+                return std::nullopt;
+            }
+        }
+
+        auto read_strict_uint = [&](const nlohmann::json& val, uint64_t max_v,
+                                    uint64_t& dst) -> bool {
+            if (!val.is_number_unsigned() &&
+                !(val.is_number_integer() && val.get<int64_t>() >= 0)) {
+                return false;
+            }
+            const uint64_t u = val.get<uint64_t>();
+            if (u > max_v) return false;
+            dst = u;
+            return true;
+        };
+
+        RouteMapRule r;
+        if (j.contains("action")) {
+            if (!j["action"].is_string()) {
+                error = "route-map 'action' must be 'permit' or 'deny'";
+                return std::nullopt;
+            }
+            const std::string act = j["action"].get<std::string>();
+            if (act == "permit") {
+                r.action = RouteMapAction::Permit;
+            } else if (act == "deny") {
+                r.action = RouteMapAction::Deny;
+            } else {
+                error = "unknown route-map 'action': " + act;
+                return std::nullopt;
+            }
+        }
+        if (j.contains("continue")) {
+            if (!j["continue"].is_boolean()) {
+                error = "route-map 'continue' must be boolean";
+                return std::nullopt;
+            }
+            r.continue_next = j["continue"].get<bool>();
+        }
+
+        if (j.contains("prefixes")) {
+            if (!j["prefixes"].is_array() || j["prefixes"].empty()) {
+                error = "route-map 'prefixes' must be a non-empty array";
+                return std::nullopt;
+            }
+            for (const auto& item : j["prefixes"]) {
+                auto pr = PrefixRule::parse(item, &error);
+                if (!pr.has_value()) return std::nullopt;
+                r.match_prefixes.push_back(*pr);
+            }
+        }
+
+        auto parse_comm_vec = [&](const char* key, std::vector<uint32_t>& dst,
+                                  bool require_non_empty) -> bool {
+            if (!j.contains(key)) return true;
+            if (!j[key].is_array() || (require_non_empty && j[key].empty())) {
+                error = std::string("route-map '") + key + "' must be a" +
+                        (require_non_empty ? " non-empty" : "n") + " array";
+                return false;
+            }
+            for (const auto& item : j[key]) {
+                auto c = parse_bgp_community_json(item, &error);
+                if (!c.has_value()) return false;
+                dst.push_back(*c);
+            }
+            return true;
+        };
+
+        auto parse_lcomm_vec = [&](const char* key, std::vector<BgpLargeCommunity>& dst,
+                                   bool require_non_empty) -> bool {
+            if (!j.contains(key)) return true;
+            if (!j[key].is_array() || (require_non_empty && j[key].empty())) {
+                error = std::string("route-map '") + key + "' must be a" +
+                        (require_non_empty ? " non-empty" : "n") + " array";
+                return false;
+            }
+            for (const auto& item : j[key]) {
+                auto lc = parse_bgp_large_community_json(item, &error);
+                if (!lc.has_value()) return false;
+                dst.push_back(*lc);
+            }
+            return true;
+        };
+
+        if (!parse_comm_vec("communities", r.match_communities_all, true)) return std::nullopt;
+        if (!parse_comm_vec("anyCommunities", r.match_communities_any, true)) return std::nullopt;
+        if (!parse_lcomm_vec("largeCommunities", r.match_large_communities_all, true)) {
+            return std::nullopt;
+        }
+        if (!parse_lcomm_vec("anyLargeCommunities", r.match_large_communities_any, true)) {
+            return std::nullopt;
+        }
+
+        if (j.contains("asPathContains")) {
+            if (!j["asPathContains"].is_array() || j["asPathContains"].empty()) {
+                error = "route-map 'asPathContains' must be a non-empty array";
+                return std::nullopt;
+            }
+            for (const auto& item : j["asPathContains"]) {
+                uint64_t asn = 0;
+                if (!read_strict_uint(item, 0xFFFFFFFFULL, asn) || asn == 0) {
+                    error = "route-map 'asPathContains' requires nonzero 32-bit ASNs";
+                    return std::nullopt;
+                }
+                r.match_as_path_contains.push_back(static_cast<uint32_t>(asn));
+            }
+        }
+        if (j.contains("firstAs")) {
+            uint64_t asn = 0;
+            if (!read_strict_uint(j["firstAs"], 0xFFFFFFFFULL, asn) || asn == 0) {
+                error = "route-map 'firstAs' requires nonzero 32-bit ASN";
+                return std::nullopt;
+            }
+            r.match_first_as = static_cast<uint32_t>(asn);
+        }
+        if (j.contains("minAsPathLength")) {
+            uint64_t v = 0;
+            if (!read_strict_uint(j["minAsPathLength"], 0xFFFFFFFFULL, v)) {
+                error = "invalid route-map 'minAsPathLength'";
+                return std::nullopt;
+            }
+            r.match_min_as_path_len = static_cast<uint32_t>(v);
+        }
+        if (j.contains("maxAsPathLength")) {
+            uint64_t v = 0;
+            if (!read_strict_uint(j["maxAsPathLength"], 0xFFFFFFFFULL, v)) {
+                error = "invalid route-map 'maxAsPathLength'";
+                return std::nullopt;
+            }
+            r.match_max_as_path_len = static_cast<uint32_t>(v);
+        }
+        if (r.match_min_as_path_len.has_value() && r.match_max_as_path_len.has_value() &&
+            *r.match_min_as_path_len > *r.match_max_as_path_len) {
+            error = "route-map 'minAsPathLength' exceeds 'maxAsPathLength'";
+            return std::nullopt;
+        }
+        if (j.contains("origin")) {
+            if (!j["origin"].is_string()) {
+                error = "route-map 'origin' must be string";
+                return std::nullopt;
+            }
+            auto orig = parse_bgp_origin_string(j["origin"].get<std::string>());
+            if (!orig.has_value()) {
+                error = "route-map 'origin' must be 'igp', 'egp', or 'incomplete'";
+                return std::nullopt;
+            }
+            r.match_origin = *orig;
+        }
+        if (j.contains("hasOtc")) {
+            if (!j["hasOtc"].is_boolean()) {
+                error = "route-map 'hasOtc' must be boolean";
+                return std::nullopt;
+            }
+            r.match_has_otc = j["hasOtc"].get<bool>();
+        }
+
+        if (j.contains("setLocalPref")) {
+            uint64_t v = 0;
+            if (!read_strict_uint(j["setLocalPref"], 0xFFFFFFFFULL, v)) {
+                error = "invalid route-map 'setLocalPref'";
+                return std::nullopt;
+            }
+            r.set_local_pref = static_cast<uint32_t>(v);
+        }
+        if (j.contains("setMed")) {
+            uint64_t v = 0;
+            if (!read_strict_uint(j["setMed"], 0xFFFFFFFFULL, v)) {
+                error = "invalid route-map 'setMed'";
+                return std::nullopt;
+            }
+            r.set_med = static_cast<uint32_t>(v);
+        }
+        if (j.contains("clearMed")) {
+            if (!j["clearMed"].is_boolean()) {
+                error = "route-map 'clearMed' must be boolean";
+                return std::nullopt;
+            }
+            r.clear_med = j["clearMed"].get<bool>();
+        }
+        if (r.set_med.has_value() && r.clear_med) {
+            error = "route-map rule cannot combine 'setMed' and 'clearMed'";
+            return std::nullopt;
+        }
+        if (j.contains("setOrigin")) {
+            if (!j["setOrigin"].is_string()) {
+                error = "route-map 'setOrigin' must be string";
+                return std::nullopt;
+            }
+            auto orig = parse_bgp_origin_string(j["setOrigin"].get<std::string>());
+            if (!orig.has_value()) {
+                error = "route-map 'setOrigin' must be 'igp', 'egp', or 'incomplete'";
+                return std::nullopt;
+            }
+            r.set_origin = *orig;
+        }
+        if (j.contains("prependCount")) {
+            uint64_t v = 0;
+            if (!read_strict_uint(j["prependCount"], 16, v) || v == 0) {
+                error = "route-map 'prependCount' must be in 1..16";
+                return std::nullopt;
+            }
+            r.prepend_count = static_cast<uint8_t>(v);
+        }
+        if (j.contains("prependAsns")) {
+            if (!j["prependAsns"].is_array() || j["prependAsns"].empty() ||
+                j["prependAsns"].size() > 16) {
+                error = "route-map 'prependAsns' must be an array of 1..16 ASNs";
+                return std::nullopt;
+            }
+            for (const auto& item : j["prependAsns"]) {
+                uint64_t asn = 0;
+                if (!read_strict_uint(item, 0xFFFFFFFFULL, asn) || asn == 0) {
+                    error = "route-map 'prependAsns' requires nonzero 32-bit ASNs";
+                    return std::nullopt;
+                }
+                r.prepend_asns.push_back(static_cast<uint32_t>(asn));
+            }
+        }
+
+        if (j.contains("clearCommunities")) {
+            if (!j["clearCommunities"].is_boolean()) {
+                error = "route-map 'clearCommunities' must be boolean";
+                return std::nullopt;
+            }
+            r.clear_communities = j["clearCommunities"].get<bool>();
+        }
+        if (j.contains("setCommunities")) {
+            std::vector<uint32_t> sc;
+            if (!parse_comm_vec("setCommunities", sc, false)) return std::nullopt;
+            r.set_communities = std::move(sc);
+        }
+        if (r.clear_communities && r.set_communities.has_value()) {
+            error = "route-map rule cannot combine 'clearCommunities' and 'setCommunities'";
+            return std::nullopt;
+        }
+        if (!parse_comm_vec("addCommunities", r.add_communities, false)) return std::nullopt;
+        if (!parse_comm_vec("removeCommunities", r.remove_communities, false)) return std::nullopt;
+
+        if (j.contains("clearLargeCommunities")) {
+            if (!j["clearLargeCommunities"].is_boolean()) {
+                error = "route-map 'clearLargeCommunities' must be boolean";
+                return std::nullopt;
+            }
+            r.clear_large_communities = j["clearLargeCommunities"].get<bool>();
+        }
+        if (j.contains("setLargeCommunities")) {
+            std::vector<BgpLargeCommunity> slc;
+            if (!parse_lcomm_vec("setLargeCommunities", slc, false)) return std::nullopt;
+            r.set_large_communities = std::move(slc);
+        }
+        if (r.clear_large_communities && r.set_large_communities.has_value()) {
+            error = "route-map rule cannot combine 'clearLargeCommunities' and 'setLargeCommunities'";
+            return std::nullopt;
+        }
+        if (!parse_lcomm_vec("addLargeCommunities", r.add_large_communities, false)) {
+            return std::nullopt;
+        }
+        if (!parse_lcomm_vec("removeLargeCommunities", r.remove_large_communities, false)) {
+            return std::nullopt;
+        }
+
+        if (j.contains("addAigpUs")) {
+            uint64_t v = 0;
+            if (!read_strict_uint(j["addAigpUs"], UINT64_MAX, v)) {
+                error = "invalid route-map 'addAigpUs'";
+                return std::nullopt;
+            }
+            r.add_aigp_us = v;
+        }
+
+        if (r.action == RouteMapAction::Deny && (r.continue_next || r.has_mutations())) {
+            error = "route-map 'deny' rule cannot set 'continue' or route mutations";
+            return std::nullopt;
+        }
+        return r;
+    }
+};
+
+inline bool parse_route_map_rule_array(const nlohmann::json& arr,
+                                       std::vector<RouteMapRule>& out,
+                                       std::string& error) {
+    if (!arr.is_array()) {
+        error = "route-map policy must be a JSON array of rule objects";
+        return false;
+    }
+    out.clear();
+    out.reserve(arr.size());
+    for (const auto& item : arr) {
+        auto r = RouteMapRule::parse(item, error);
+        if (!r.has_value()) return false;
+        out.push_back(std::move(*r));
+    }
+    return true;
+}
+
+inline bool resolve_neighbor_policy_json(
+    const nlohmann::json& val,
+    const std::map<std::string, std::vector<RouteMapRule>>& named_maps,
+    std::optional<std::vector<RouteMapRule>>& out,
+    std::string& error) {
+    if (val.is_string()) {
+        const std::string name = val.get<std::string>();
+        const auto it = named_maps.find(name);
+        if (it == named_maps.end()) {
+            error = "unknown routeMap reference: " + name;
+            return false;
+        }
+        out = it->second;
+        return true;
+    }
+    if (val.is_array()) {
+        std::vector<RouteMapRule> rules;
+        if (!parse_route_map_rule_array(val, rules, error)) return false;
+        out = std::move(rules);
+        return true;
+    }
+    error = "neighbor policy must be a routeMap name string or an inline rule array";
+    return false;
+}
+
 struct LinkNeighborConfig {
     std::string link;
     uint32_t remote_asn{0};
@@ -361,7 +986,14 @@ struct LinkNeighborConfig {
     std::vector<PrefixRule> allow_out_prefixes;
     uint32_t max_prefixes{2000};
     uint32_t local_pref{100};
+    bool local_pref_explicit{false};
+    std::optional<BgpRole> local_role;
+    bool strict_role{false};
     bool route_reflector_client{false};
+    BgpAddPathMode add_path{BgpAddPathMode::None};
+    uint32_t add_path_max{4};
+    std::optional<std::vector<RouteMapRule>> import_policy;
+    std::optional<std::vector<RouteMapRule>> export_policy;
     bool aigp{false};
     bool telemetry_routing{false};
     bool strict_rpf{false};
@@ -382,7 +1014,14 @@ struct ExternalNeighborConfig {
     std::vector<PrefixRule> allow_out_prefixes;
     uint32_t max_prefixes{2000};
     uint32_t local_pref{100};
+    bool local_pref_explicit{false};
+    std::optional<BgpRole> local_role;
+    bool strict_role{false};
     bool route_reflector_client{false};
+    BgpAddPathMode add_path{BgpAddPathMode::None};
+    uint32_t add_path_max{4};
+    std::optional<std::vector<RouteMapRule>> import_policy;
+    std::optional<std::vector<RouteMapRule>> export_policy;
     bool aigp{false};
     bool telemetry_routing{false};
     bool strict_rpf{false};
@@ -394,8 +1033,10 @@ struct ExternalNeighborConfig {
 struct RouterConfig {
     uint32_t asn{0};
     ip_stack::IpAddr router_id{};
+    uint32_t max_paths{1};
     TunConfig tun{};
     std::vector<ip_stack::IpCidr> networks;
+    std::map<std::string, std::vector<RouteMapRule>> route_maps;
     std::optional<std::string> listen;
     uint16_t listen_port{179};
     std::vector<LinkNeighborConfig> neighbors;

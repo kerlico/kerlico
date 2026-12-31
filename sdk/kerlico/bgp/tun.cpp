@@ -653,14 +653,13 @@ std::unique_ptr<TunDevice> create_os_tun(const TunConfig& cfg, std::string& erro
 
     ifreq ifr{};
     ifr.ifr_flags = static_cast<short>(IFF_TUN | IFF_NO_PI);
-    if (!cfg.name.empty()) {
-        if (cfg.name.size() >= IFNAMSIZ) {
-            error = "Linux TUN interface name exceeds IFNAMSIZ";
-            ::close(fd);
-            return nullptr;
-        }
-        std::strncpy(ifr.ifr_name, cfg.name.c_str(), IFNAMSIZ - 1);
+    const std::string desired_name = cfg.name.empty() ? "kerlico%d" : cfg.name;
+    if (desired_name.size() >= IFNAMSIZ) {
+        error = "Linux TUN interface name exceeds IFNAMSIZ";
+        ::close(fd);
+        return nullptr;
     }
+    std::strncpy(ifr.ifr_name, desired_name.c_str(), IFNAMSIZ - 1);
     if (::ioctl(fd, TUNSETIFF, &ifr) < 0) {
         error = std::string("ioctl(TUNSETIFF) failed: ") + std::strerror(errno);
         ::close(fd);

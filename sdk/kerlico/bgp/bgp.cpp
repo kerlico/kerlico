@@ -34,11 +34,15 @@ constexpr uint8_t kAttrMpUnreachNlri = 15;
 constexpr uint8_t kAttrAs4Path = 17;
 constexpr uint8_t kAttrAs4Aggregator = 18;
 constexpr uint8_t kAttrAigp = 26;
+constexpr uint8_t kAttrLargeCommunities = 32;
+constexpr uint8_t kAttrOtc = 35;
 
 constexpr uint8_t kCapMpBgp = 1;
 constexpr uint8_t kCapExtendedNextHop = 5;
 constexpr uint8_t kCapExtendedMessage = 6;
+constexpr uint8_t kCapBgpRole = 9;
 constexpr uint8_t kCapFourOctetAsn = 65;
+constexpr uint8_t kCapAddPath = 69;
 constexpr uint8_t kCapLinkLocalNextHop = 71;
 
 uint16_t read_u16(const uint8_t* p) noexcept {
@@ -111,13 +115,32 @@ void encode_nlri_prefix(std::vector<uint8_t>& out, const ip_stack::IpCidr& raw) 
     }
 }
 
-bool decode_nlri_list(const uint8_t* data,
-                      size_t len,
-                      uint8_t family,
-                      std::vector<ip_stack::IpCidr>& out) {
+void encode_nlri_entry(std::vector<uint8_t>& out,
+                       const ip_stack::IpCidr& raw,
+                       bool with_path_id,
+                       uint32_t path_id) {
+    if (with_path_id) {
+        push_u32(out, path_id);
+    }
+    encode_nlri_prefix(out, raw);
+}
+
+bool decode_nlri_entries(const uint8_t* data,
+                         size_t len,
+                         uint8_t family,
+                         bool with_path_id,
+                         std::vector<ip_stack::IpCidr>& out_prefixes,
+                         std::vector<BgpNlriEntry>& out_paths) {
     const uint8_t max_bits = (family == 4) ? 32 : 128;
     size_t pos = 0;
     while (pos < len) {
+        uint32_t path_id = 0;
+        if (with_path_id) {
+            if (pos + 4 > len) return false;
+            path_id = read_u32(data + pos);
+            pos += 4;
+        }
+        if (pos >= len) return false;
         const uint8_t bit_len = data[pos++];
         if (bit_len > max_bits) return false;
         const size_t octets = (static_cast<size_t>(bit_len) + 7u) / 8u;
@@ -130,7 +153,9 @@ bool decode_nlri_list(const uint8_t* data,
             std::memcpy(cidr.network.bytes.data(), data + pos, octets);
         }
         cidr.prefix = bit_len;
-        out.push_back(canonicalize_cidr(cidr));
+        const ip_stack::IpCidr canon = canonicalize_cidr(cidr);
+        out_prefixes.push_back(canon);
+        out_paths.push_back(BgpNlriEntry{path_id, canon});
         pos += octets;
     }
     return true;
@@ -221,9 +246,11 @@ bool is_link_data_usable(const LinkMetrics& m) noexcept {
 
 // Common JSON helper for LinkNeighborConfig & ExternalNeighborConfig policy keys.
 template <typename NeighborCfg>
-bool parse_common_neighbor_policy_json(const nlohmann::json& j,
-                                       NeighborCfg& out,
-                                       std::string& error) {
+bool parse_common_neighbor_policy_json(
+    const nlohmann::json& j,
+    const std::map<std::string, std::vector<RouteMapRule>>& route_maps,
+    NeighborCfg& out,
+    std::string& error) {
     if (!j.contains("remoteAsn") || !j["remoteAsn"].is_number_unsigned()) {
         error = "neighbor requires unsigned 'remoteAsn'";
         return false;
@@ -290,6 +317,29 @@ bool parse_common_neighbor_policy_json(const nlohmann::json& j,
             return false;
         }
         out.local_pref = static_cast<uint32_t>(j["localPref"].get<uint64_t>());
+        out.local_pref_explicit = true;
+    }
+    if (j.contains("localRole")) {
+        if (!j["localRole"].is_string()) {
+            error = "'localRole' must be a string";
+            return false;
+        }
+        auto role = parse_bgp_role(j["localRole"].get<std::string>());
+        if (!role.has_value()) {
+            error = "invalid 'localRole' (expected provider, rs, rs-client, customer, or peer)";
+            return false;
+        }
+        out.local_role = *role;
+        if (!out.local_pref_explicit) {
+            out.local_pref = default_local_pref_for_role(*role);
+        }
+    }
+    if (j.contains("strictRole")) {
+        if (!j["strictRole"].is_boolean()) {
+            error = "invalid 'strictRole'";
+            return false;
+        }
+        out.strict_role = j["strictRole"].get<bool>();
     }
     if (j.contains("routeReflectorClient")) {
         if (!j["routeReflectorClient"].is_boolean()) {
@@ -297,6 +347,42 @@ bool parse_common_neighbor_policy_json(const nlohmann::json& j,
             return false;
         }
         out.route_reflector_client = j["routeReflectorClient"].get<bool>();
+    }
+    if (j.contains("addPath")) {
+        if (!j["addPath"].is_string()) {
+            error = "'addPath' must be a string";
+            return false;
+        }
+        auto ap = parse_bgp_add_path_mode(j["addPath"].get<std::string>());
+        if (!ap.has_value()) {
+            error = "invalid 'addPath' (expected none, receive, send, or both)";
+            return false;
+        }
+        out.add_path = *ap;
+    }
+    if (j.contains("addPathMax")) {
+        if (!j["addPathMax"].is_number_unsigned()) {
+            error = "invalid 'addPathMax'";
+            return false;
+        }
+        const uint64_t apm = j["addPathMax"].get<uint64_t>();
+        if (apm < 1 || apm > 64) {
+            error = "'addPathMax' must be in 1..64";
+            return false;
+        }
+        out.add_path_max = static_cast<uint32_t>(apm);
+    }
+    if (j.contains("importPolicy")) {
+        if (!resolve_neighbor_policy_json(j["importPolicy"], route_maps,
+                                          out.import_policy, error)) {
+            return false;
+        }
+    }
+    if (j.contains("exportPolicy")) {
+        if (!resolve_neighbor_policy_json(j["exportPolicy"], route_maps,
+                                          out.export_policy, error)) {
+            return false;
+        }
     }
     if (j.contains("aigp")) {
         if (!j["aigp"].is_boolean()) {
@@ -363,8 +449,8 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
         return std::nullopt;
     }
     static const std::set<std::string> kAllowedTopKeys = {
-        "asn", "routerId", "tun", "networks", "listen",
-        "listenPort", "neighbors", "externalNeighbors",
+        "asn", "routerId", "maxPaths", "tun", "networks", "routeMaps",
+        "listen", "listenPort", "neighbors", "externalNeighbors",
     };
     for (auto it = j.begin(); it != j.end(); ++it) {
         if (kAllowedTopKeys.count(it.key()) == 0) {
@@ -395,6 +481,37 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
         return std::nullopt;
     }
     cfg.router_id = *rid;
+
+    if (j.contains("maxPaths")) {
+        if (!j["maxPaths"].is_number_unsigned()) {
+            error = "'bgp.maxPaths' must be an unsigned integer";
+            return std::nullopt;
+        }
+        const uint64_t mp = j["maxPaths"].get<uint64_t>();
+        if (mp < 1 || mp > 64) {
+            error = "'bgp.maxPaths' must be in 1..64";
+            return std::nullopt;
+        }
+        cfg.max_paths = static_cast<uint32_t>(mp);
+    }
+
+    if (j.contains("routeMaps")) {
+        if (!j["routeMaps"].is_object()) {
+            error = "'bgp.routeMaps' must be a JSON object";
+            return std::nullopt;
+        }
+        for (auto it = j["routeMaps"].begin(); it != j["routeMaps"].end(); ++it) {
+            if (it.key().empty()) {
+                error = "'bgp.routeMaps' name must not be empty";
+                return std::nullopt;
+            }
+            std::vector<RouteMapRule> rules;
+            if (!parse_route_map_rule_array(it.value(), rules, error)) {
+                return std::nullopt;
+            }
+            cfg.route_maps[it.key()] = std::move(rules);
+        }
+    }
 
     if (j.contains("tun")) {
         const auto& jt = j["tun"];
@@ -486,8 +603,9 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
 
     static const std::set<std::string> kCommonNeighborKeys = {
         "remoteAsn", "keepaliveSec", "holdTimeSec", "allowInPrefixes", "allowOutPrefixes",
-        "maxPrefixes", "localPref", "routeReflectorClient", "aigp", "telemetryRouting",
-        "strictRpf", "linkCostUs", "nextHopV4", "nextHopV6",
+        "maxPrefixes", "localPref", "localRole", "strictRole", "routeReflectorClient",
+        "addPath", "addPathMax", "importPolicy", "exportPolicy",
+        "aigp", "telemetryRouting", "strictRpf", "linkCostUs", "nextHopV4", "nextHopV6",
     };
 
     if (j.contains("neighbors")) {
@@ -513,7 +631,9 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
             }
             LinkNeighborConfig lnc;
             lnc.link = jn["link"].get<std::string>();
-            if (!parse_common_neighbor_policy_json(jn, lnc, error)) return std::nullopt;
+            if (!parse_common_neighbor_policy_json(jn, cfg.route_maps, lnc, error)) {
+                return std::nullopt;
+            }
             cfg.neighbors.push_back(std::move(lnc));
         }
     }
@@ -557,7 +677,9 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
                 }
                 enc.passive = je["passive"].get<bool>();
             }
-            if (!parse_common_neighbor_policy_json(je, enc, error)) return std::nullopt;
+            if (!parse_common_neighbor_policy_json(je, cfg.route_maps, enc, error)) {
+                return std::nullopt;
+            }
             cfg.external_neighbors.push_back(std::move(enc));
         }
     }
@@ -575,6 +697,10 @@ bool validate_router_config(const RouterConfig& cfg, std::string& error) {
         cfg.router_id.to_v4_host_u32() == 0 ||
         is_multicast_or_broadcast_addr(cfg.router_id)) {
         error = "BGP 'routerId' must be a valid nonzero unicast IPv4 identifier";
+        return false;
+    }
+    if (cfg.max_paths < 1 || cfg.max_paths > 64) {
+        error = "BGP 'maxPaths' must be in 1..64";
         return false;
     }
     if (cfg.tun.mtu < 1280 || cfg.tun.mtu > 9000) {
@@ -622,6 +748,28 @@ bool validate_router_config(const RouterConfig& cfg, std::string& error) {
         }
         if (n.route_reflector_client && n.remote_asn != cfg.asn) {
             error = label + ": 'routeReflectorClient' requires an iBGP neighbor (same ASN)";
+            return false;
+        }
+        if (n.local_role.has_value()) {
+            if (!bgp_role_from_wire(static_cast<uint8_t>(*n.local_role)).has_value()) {
+                error = label + ": invalid 'localRole'";
+                return false;
+            }
+            if (n.remote_asn == cfg.asn) {
+                error = label + ": 'localRole' requires an eBGP neighbor (remoteAsn != asn)";
+                return false;
+            }
+        }
+        if (n.strict_role && !n.local_role.has_value()) {
+            error = label + ": 'strictRole' requires 'localRole'";
+            return false;
+        }
+        if (static_cast<uint8_t>(n.add_path) > 3) {
+            error = label + ": invalid 'addPath' mode";
+            return false;
+        }
+        if (n.add_path_max < 1 || n.add_path_max > 64) {
+            error = label + ": 'addPathMax' must be in 1..64";
             return false;
         }
         if (n.next_hop_v4.has_value() &&
@@ -784,10 +932,33 @@ std::vector<uint8_t> encode_bgp_open(const BgpOpenMessage& open) {
     if (open.capabilities.extended_message) {
         add_cap(kCapExtendedMessage, {});
     }
+    if (open.capabilities.bgp_role.has_value()) {
+        const uint8_t v[1] = {static_cast<uint8_t>(*open.capabilities.bgp_role)};
+        add_cap(kCapBgpRole, v);
+    } else if (open.capabilities.bgp_role_raw.has_value()) {
+        const uint8_t v[1] = {*open.capabilities.bgp_role_raw};
+        add_cap(kCapBgpRole, v);
+    }
     if (open.capabilities.four_octet_asn.has_value()) {
         std::vector<uint8_t> v;
         push_u32(v, *open.capabilities.four_octet_asn);
         add_cap(kCapFourOctetAsn, v);
+    }
+    if (open.capabilities.add_path_ipv4 != BgpAddPathMode::None ||
+        open.capabilities.add_path_ipv6 != BgpAddPathMode::None) {
+        // RFC 7911 §4: advertise multiple <AFI, SAFI, Send/Receive> tuples in one Cap 69 instance.
+        std::vector<uint8_t> ap;
+        if (open.capabilities.add_path_ipv4 != BgpAddPathMode::None) {
+            push_u16(ap, kAfiIpv4);
+            ap.push_back(kSafiUnicast);
+            ap.push_back(static_cast<uint8_t>(open.capabilities.add_path_ipv4));
+        }
+        if (open.capabilities.add_path_ipv6 != BgpAddPathMode::None) {
+            push_u16(ap, kAfiIpv6);
+            ap.push_back(kSafiUnicast);
+            ap.push_back(static_cast<uint8_t>(open.capabilities.add_path_ipv6));
+        }
+        add_cap(kCapAddPath, ap);
     }
     if (open.capabilities.link_local_nexthop) {
         add_cap(kCapLinkLocalNextHop, {});
@@ -850,7 +1021,11 @@ std::optional<BgpOpenMessage> decode_bgp_open(std::span<const uint8_t> frame,
     out.capabilities.mp_ipv6_unicast = false;
     out.capabilities.ext_nexthop_ipv4_via_ipv6 = false;
     out.capabilities.extended_message = false;
+    out.capabilities.bgp_role = std::nullopt;
+    out.capabilities.bgp_role_raw = std::nullopt;
     out.capabilities.four_octet_asn = std::nullopt;
+    out.capabilities.add_path_ipv4 = BgpAddPathMode::None;
+    out.capabilities.add_path_ipv6 = BgpAddPathMode::None;
     out.capabilities.link_local_nexthop = false;
 
     out.version = body[0];
@@ -963,6 +1138,25 @@ std::optional<BgpOpenMessage> decode_bgp_open(std::span<const uint8_t> frame,
                     return std::nullopt;
                 }
                 out.capabilities.extended_message = true;
+            } else if (cap_code == kCapBgpRole) {
+                if (cap_len != 1) {
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = 0;
+                    if (diag) *diag = "OPEN BGP Role capability must have length 1";
+                    return std::nullopt;
+                }
+                const uint8_t raw_role = cval[0];
+                if (out.capabilities.bgp_role_raw.has_value() &&
+                    *out.capabilities.bgp_role_raw != raw_role) {
+                    // RFC 9234 §4.2: multiple BGP Role capabilities with differing values
+                    // MUST be rejected with Role Mismatch Notification (code 2, subcode 11).
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = kBgpOpenSubcodeRoleMismatch;
+                    if (diag) *diag = "OPEN carries conflicting BGP Role capabilities";
+                    return std::nullopt;
+                }
+                out.capabilities.bgp_role_raw = raw_role;
+                out.capabilities.bgp_role = bgp_role_from_wire(raw_role);
             } else if (cap_code == kCapFourOctetAsn) {
                 if (cap_len != 4) {
                     err_code = BgpErrorCode::OpenMessageError;
@@ -970,6 +1164,26 @@ std::optional<BgpOpenMessage> decode_bgp_open(std::span<const uint8_t> frame,
                     return std::nullopt;
                 }
                 out.capabilities.four_octet_asn = read_u32(cval);
+            } else if (cap_code == kCapAddPath) {
+                // RFC 7911 §4: multiples of 4-octet <AFI(2), SAFI(1), Send/Receive(1)> tuples.
+                if ((cap_len % 4) != 0) {
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = 0;
+                    if (diag) *diag = "OPEN ADD-PATH capability length must be a multiple of 4";
+                    return std::nullopt;
+                }
+                for (size_t off = 0; off < cap_len; off += 4) {
+                    const uint16_t afi = read_u16(cval + off);
+                    const uint8_t safi = cval[off + 2];
+                    const auto mode = bgp_add_path_mode_from_wire(cval[off + 3]);
+                    // RFC 7911 §4: unknown Send/Receive values outside 1..3 SHOULD be ignored.
+                    if (!mode.has_value() || safi != kSafiUnicast) continue;
+                    if (afi == kAfiIpv4) {
+                        out.capabilities.add_path_ipv4 = *mode;
+                    } else if (afi == kAfiIpv6) {
+                        out.capabilities.add_path_ipv6 = *mode;
+                    }
+                }
             } else if (cap_code == kCapLinkLocalNextHop) {
                 if (cap_len != 0) {
                     err_code = BgpErrorCode::OpenMessageError;
@@ -1034,10 +1248,13 @@ std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& clas
                                        const BgpSessionEncodeParams& params) {
     std::vector<uint8_t> withdrawn_bytes;
     for (const auto& p : classic_withdrawn_v4) {
-        if (p.network.is_v4()) encode_nlri_prefix(withdrawn_bytes, p);
+        if (p.network.is_v4()) {
+            encode_nlri_entry(withdrawn_bytes, p, params.add_path_ipv4, attrs.nlri_path_id);
+        }
     }
 
-    const bool has_reachable = !classic_nlri_v4.empty() || !attrs.mp_reach_nlri.empty();
+    const bool has_mp_reach = !attrs.mp_reach_paths.empty() || !attrs.mp_reach_nlri.empty();
+    const bool has_reachable = !classic_nlri_v4.empty() || has_mp_reach;
 
     std::vector<uint8_t> attr_bytes;
     if (has_reachable) {
@@ -1126,12 +1343,16 @@ std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& clas
         }
 
         // 14. MP_REACH_NLRI (Optional Non-transitive = 0x80)
-        if (!attrs.mp_reach_nlri.empty() && attrs.mp_next_hop.has_value()) {
+        if (has_mp_reach && attrs.mp_next_hop.has_value()) {
             std::vector<uint8_t> mp;
+            const ip_stack::IpCidr& first_pfx =
+                !attrs.mp_reach_paths.empty() ? attrs.mp_reach_paths.front().prefix
+                                              : attrs.mp_reach_nlri.front();
             const uint16_t afi =
                 (attrs.mp_reach_afi != 0)
                     ? attrs.mp_reach_afi
-                    : (attrs.mp_reach_nlri.front().network.is_v4() ? kAfiIpv4 : kAfiIpv6);
+                    : (first_pfx.network.is_v4() ? kAfiIpv4 : kAfiIpv6);
+            const bool use_ap = (afi == kAfiIpv4) ? params.add_path_ipv4 : params.add_path_ipv6;
             push_u16(mp, afi);
             mp.push_back(kSafiUnicast);
             if (attrs.mp_next_hop->is_v4()) {
@@ -1150,8 +1371,14 @@ std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& clas
                 }
             }
             mp.push_back(0);  // Reserved SNPA count = 0
-            for (const auto& p : attrs.mp_reach_nlri) {
-                encode_nlri_prefix(mp, p);
+            if (!attrs.mp_reach_paths.empty()) {
+                for (const auto& entry : attrs.mp_reach_paths) {
+                    encode_nlri_entry(mp, entry.prefix, use_ap, entry.path_id);
+                }
+            } else {
+                for (const auto& p : attrs.mp_reach_nlri) {
+                    encode_nlri_entry(mp, p, use_ap, attrs.nlri_path_id);
+                }
             }
             append_attr(attr_bytes, kAttrFlagOptional, kAttrMpReachNlri, mp);
         }
@@ -1172,6 +1399,27 @@ std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& clas
             push_u64(tlv, *attrs.aigp_metric);
             append_attr(attr_bytes, kAttrFlagOptional, kAttrAigp, tlv);
         }
+
+        // 32. LARGE_COMMUNITIES (RFC 8092: Optional Transitive = 0xC0, 12 octets per tuple)
+        if (!attrs.large_communities.empty()) {
+            std::vector<uint8_t> v;
+            v.reserve(attrs.large_communities.size() * 12);
+            for (const auto& lc : attrs.large_communities) {
+                push_u32(v, lc.global_admin);
+                push_u32(v, lc.local_data1);
+                push_u32(v, lc.local_data2);
+            }
+            append_attr(attr_bytes, kAttrFlagOptional | kAttrFlagTransitive,
+                        kAttrLargeCommunities, v);
+        }
+
+        // 35. OTC — Only to Customer (RFC 9234 §5: Optional Transitive = 0xC0, 4-octet ASN)
+        if (attrs.otc.has_value()) {
+            std::vector<uint8_t> v;
+            v.reserve(4);
+            push_u32(v, *attrs.otc);
+            append_attr(attr_bytes, kAttrFlagOptional | kAttrFlagTransitive, kAttrOtc, v);
+        }
     }
 
     // 15. MP_UNREACH_NLRI
@@ -1181,17 +1429,20 @@ std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& clas
             (mp_unreach_afi != 0)
                 ? mp_unreach_afi
                 : (mp_unreach.front().network.is_v4() ? kAfiIpv4 : kAfiIpv6);
+        const bool use_ap = (afi == kAfiIpv4) ? params.add_path_ipv4 : params.add_path_ipv6;
         push_u16(unreach, afi);
         unreach.push_back(kSafiUnicast);
         for (const auto& p : mp_unreach) {
-            encode_nlri_prefix(unreach, p);
+            encode_nlri_entry(unreach, p, use_ap, attrs.nlri_path_id);
         }
         append_attr(attr_bytes, kAttrFlagOptional, kAttrMpUnreachNlri, unreach);
     }
 
     std::vector<uint8_t> nlri_bytes;
     for (const auto& p : classic_nlri_v4) {
-        if (p.network.is_v4()) encode_nlri_prefix(nlri_bytes, p);
+        if (p.network.is_v4()) {
+            encode_nlri_entry(nlri_bytes, p, params.add_path_ipv4, attrs.nlri_path_id);
+        }
     }
 
     const size_t body_len = 2 + withdrawn_bytes.size() + 2 + attr_bytes.size() + nlri_bytes.size();
@@ -1203,6 +1454,45 @@ std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& clas
     push_u16(out, static_cast<uint16_t>(attr_bytes.size()));
     out.insert(out.end(), attr_bytes.begin(), attr_bytes.end());
     out.insert(out.end(), nlri_bytes.begin(), nlri_bytes.end());
+    return out;
+}
+
+std::vector<uint8_t> encode_bgp_withdraw_paths(
+    const std::vector<BgpNlriEntry>& classic_withdrawn_v4,
+    const std::vector<BgpNlriEntry>& mp_unreach,
+    uint16_t mp_unreach_afi,
+    const BgpSessionEncodeParams& params) {
+    std::vector<uint8_t> withdrawn_bytes;
+    for (const auto& entry : classic_withdrawn_v4) {
+        if (entry.prefix.network.is_v4()) {
+            encode_nlri_entry(withdrawn_bytes, entry.prefix, params.add_path_ipv4, entry.path_id);
+        }
+    }
+
+    std::vector<uint8_t> attr_bytes;
+    if (!mp_unreach.empty()) {
+        std::vector<uint8_t> unreach;
+        const uint16_t afi =
+            (mp_unreach_afi != 0)
+                ? mp_unreach_afi
+                : (mp_unreach.front().prefix.network.is_v4() ? kAfiIpv4 : kAfiIpv6);
+        const bool use_ap = (afi == kAfiIpv4) ? params.add_path_ipv4 : params.add_path_ipv6;
+        push_u16(unreach, afi);
+        unreach.push_back(kSafiUnicast);
+        for (const auto& entry : mp_unreach) {
+            encode_nlri_entry(unreach, entry.prefix, use_ap, entry.path_id);
+        }
+        append_attr(attr_bytes, kAttrFlagOptional, kAttrMpUnreachNlri, unreach);
+    }
+
+    const size_t body_len = 2 + withdrawn_bytes.size() + 2 + attr_bytes.size();
+    std::vector<uint8_t> out;
+    out.reserve(kBgpHeaderSize + body_len);
+    append_bgp_header(out, BgpMessageType::Update, body_len);
+    push_u16(out, static_cast<uint16_t>(withdrawn_bytes.size()));
+    out.insert(out.end(), withdrawn_bytes.begin(), withdrawn_bytes.end());
+    push_u16(out, static_cast<uint16_t>(attr_bytes.size()));
+    out.insert(out.end(), attr_bytes.begin(), attr_bytes.end());
     return out;
 }
 
@@ -1239,7 +1529,8 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
         return fail_reset(BgpErrorCode::UpdateMessageError, 1,
                           "Withdrawn Routes Length overflows UPDATE");
     }
-    if (!decode_nlri_list(body + 2, withdrawn_len, 4, res.withdrawn)) {
+    if (!decode_nlri_entries(body + 2, withdrawn_len, 4, params.add_path_ipv4,
+                             res.withdrawn, res.withdrawn_paths)) {
         return fail_reset(BgpErrorCode::UpdateMessageError, 10,
                           "malformed IPv4 prefix in Withdrawn Routes");
     }
@@ -1252,9 +1543,13 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
     }
 
     const size_t nlri_offset = attr_offset + static_cast<size_t>(attr_len);
-    if (!decode_nlri_list(body + nlri_offset, body_len - nlri_offset, 4, res.classic_nlri_v4)) {
+    if (!decode_nlri_entries(body + nlri_offset, body_len - nlri_offset, 4, params.add_path_ipv4,
+                             res.classic_nlri_v4, res.classic_nlri_v4_paths)) {
         return fail_reset(BgpErrorCode::UpdateMessageError, 10,
                           "malformed IPv4 prefix in classic NLRI");
+    }
+    if (!res.classic_nlri_v4_paths.empty()) {
+        res.attrs.nlri_path_id = res.classic_nlri_v4_paths.front().path_id;
     }
 
     // Parse Path Attributes applying RFC 7606 error classification.
@@ -1503,11 +1798,15 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
 
                 const size_t nlri_pos = 4 + static_cast<size_t>(nh_len) + 1;
                 const uint8_t fam = (afi == kAfiIpv4) ? 4 : 6;
+                const bool use_ap = (afi == kAfiIpv4) ? params.add_path_ipv4 : params.add_path_ipv6;
                 res.attrs.mp_reach_afi = afi;
-                if (!decode_nlri_list(aval + nlri_pos, alen - nlri_pos, fam,
-                                      res.attrs.mp_reach_nlri)) {
+                if (!decode_nlri_entries(aval + nlri_pos, alen - nlri_pos, fam, use_ap,
+                                         res.attrs.mp_reach_nlri, res.attrs.mp_reach_paths)) {
                     return fail_reset(BgpErrorCode::UpdateMessageError, 9,
                                       "malformed NLRI inside MP_REACH_NLRI");
+                }
+                if (!res.attrs.mp_reach_paths.empty() && res.classic_nlri_v4_paths.empty()) {
+                    res.attrs.nlri_path_id = res.attrs.mp_reach_paths.front().path_id;
                 }
                 if (is_unspecified_addr(*res.attrs.mp_next_hop) ||
                     is_multicast_or_broadcast_addr(*res.attrs.mp_next_hop)) {
@@ -1527,7 +1826,9 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                                       "unsupported AFI/SAFI in MP_UNREACH_NLRI");
                 }
                 const uint8_t fam = (afi == kAfiIpv4) ? 4 : 6;
-                if (!decode_nlri_list(aval + 3, alen - 3, fam, res.withdrawn)) {
+                const bool use_ap = (afi == kAfiIpv4) ? params.add_path_ipv4 : params.add_path_ipv6;
+                if (!decode_nlri_entries(aval + 3, alen - 3, fam, use_ap,
+                                         res.withdrawn, res.withdrawn_paths)) {
                     return fail_reset(BgpErrorCode::UpdateMessageError, 9,
                                       "malformed NLRI inside MP_UNREACH_NLRI");
                 }
@@ -1593,6 +1894,36 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                 }
                 break;
             }
+            case kAttrLargeCommunities: {
+                if ((flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen == 0 || (alen % 12) != 0) {
+                    // RFC 8092 §4 / RFC 7606: malformed LARGE_COMMUNITIES -> attribute discard.
+                    ++res.discarded_attributes;
+                    break;
+                }
+                res.attrs.large_communities.reserve(alen / 12);
+                for (size_t off = 0; off < alen; off += 12) {
+                    BgpLargeCommunity lc;
+                    lc.global_admin = read_u32(aval + off);
+                    lc.local_data1 = read_u32(aval + off + 4);
+                    lc.local_data2 = read_u32(aval + off + 8);
+                    res.attrs.large_communities.push_back(lc);
+                }
+                break;
+            }
+            case kAttrOtc: {
+                // RFC 9234 §5: OTC is Optional Transitive (Type 35) with length == 4 octets;
+                // a malformed OTC attribute SHALL be handled using RFC 7606 "treat-as-withdraw".
+                if ((flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen != 4) {
+                    mark_taw("RFC 9234 §5: malformed OTC attribute");
+                    break;
+                }
+                res.attrs.otc = read_u32(aval);
+                break;
+            }
             default: {
                 // Unrecognized attribute: if Well-known (Optional bit clear) -> treat-as-withdraw
                 // when NLRIs present, else ignore optional transitive/non-transitive safely.
@@ -1652,8 +1983,12 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
             res.diagnostic = taw_reason;
             for (const auto& p : res.classic_nlri_v4) res.withdrawn.push_back(p);
             for (const auto& p : res.attrs.mp_reach_nlri) res.withdrawn.push_back(p);
+            for (const auto& ep : res.classic_nlri_v4_paths) res.withdrawn_paths.push_back(ep);
+            for (const auto& ep : res.attrs.mp_reach_paths) res.withdrawn_paths.push_back(ep);
             res.classic_nlri_v4.clear();
+            res.classic_nlri_v4_paths.clear();
             res.attrs.mp_reach_nlri.clear();
+            res.attrs.mp_reach_paths.clear();
         } else {
             // Pure withdrawal UPDATE with stray malformed attribute: apply withdrawals cleanly.
             ++res.discarded_attributes;
@@ -1662,10 +1997,227 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
     return res;
 }
 
+// --------------------------------------------------------- Route-Map Eval ---
+
+bool apply_route_map(const std::vector<RouteMapRule>& rules,
+                     RouteMapDirection direction,
+                     uint32_t local_asn,
+                     uint32_t remote_asn,
+                     const ip_stack::IpCidr& raw_prefix,
+                     RouteMapMutableRoute& route) {
+    const ip_stack::IpCidr prefix = canonicalize_cidr(raw_prefix);
+
+    auto has_comm = [&](uint32_t c) noexcept {
+        return std::find(route.communities.begin(), route.communities.end(), c) !=
+               route.communities.end();
+    };
+    auto has_lcomm = [&](const BgpLargeCommunity& lc) noexcept {
+        return std::find(route.large_communities.begin(), route.large_communities.end(), lc) !=
+               route.large_communities.end();
+    };
+
+    for (const auto& rule : rules) {
+        if (!rule.match_prefixes.empty() && !prefix_list_allows(rule.match_prefixes, prefix)) {
+            continue;
+        }
+        bool all_comm_ok = true;
+        for (uint32_t c : rule.match_communities_all) {
+            if (!has_comm(c)) {
+                all_comm_ok = false;
+                break;
+            }
+        }
+        if (!all_comm_ok) continue;
+
+        if (!rule.match_communities_any.empty()) {
+            bool any_comm_ok = false;
+            for (uint32_t c : rule.match_communities_any) {
+                if (has_comm(c)) {
+                    any_comm_ok = true;
+                    break;
+                }
+            }
+            if (!any_comm_ok) continue;
+        }
+
+        bool all_lcomm_ok = true;
+        for (const auto& lc : rule.match_large_communities_all) {
+            if (!has_lcomm(lc)) {
+                all_lcomm_ok = false;
+                break;
+            }
+        }
+        if (!all_lcomm_ok) continue;
+
+        if (!rule.match_large_communities_any.empty()) {
+            bool any_lcomm_ok = false;
+            for (const auto& lc : rule.match_large_communities_any) {
+                if (has_lcomm(lc)) {
+                    any_lcomm_ok = true;
+                    break;
+                }
+            }
+            if (!any_lcomm_ok) continue;
+        }
+
+        bool as_contains_ok = true;
+        for (uint32_t asn : rule.match_as_path_contains) {
+            if (!as_path_contains(route.as_path, asn)) {
+                as_contains_ok = false;
+                break;
+            }
+        }
+        if (!as_contains_ok) continue;
+
+        if (rule.match_first_as.has_value() &&
+            first_neighbor_as(route.as_path) != rule.match_first_as) {
+            continue;
+        }
+
+        if (rule.match_min_as_path_len.has_value() || rule.match_max_as_path_len.has_value()) {
+            const uint32_t plen = compute_as_path_length(route.as_path);
+            if (rule.match_min_as_path_len.has_value() && plen < *rule.match_min_as_path_len) {
+                continue;
+            }
+            if (rule.match_max_as_path_len.has_value() && plen > *rule.match_max_as_path_len) {
+                continue;
+            }
+        }
+
+        if (rule.match_origin.has_value() && route.origin != *rule.match_origin) {
+            continue;
+        }
+        if (rule.match_has_otc.has_value() && route.otc.has_value() != *rule.match_has_otc) {
+            continue;
+        }
+
+        if (rule.action == RouteMapAction::Deny) {
+            return false;
+        }
+
+        // Apply Permit mutations in deterministic order.
+        if (rule.set_local_pref.has_value()) {
+            route.local_pref = *rule.set_local_pref;
+        }
+        if (rule.clear_med) {
+            route.med.reset();
+            route.med_explicitly_set = false;
+        }
+        if (rule.set_med.has_value()) {
+            route.med = *rule.set_med;
+            route.med_explicitly_set = true;
+        }
+        if (rule.set_origin.has_value()) {
+            route.origin = *rule.set_origin;
+        }
+
+        if (!rule.prepend_asns.empty() || rule.prepend_count > 0) {
+            std::vector<uint32_t> to_prepend;
+            to_prepend.reserve(rule.prepend_asns.size() + rule.prepend_count);
+            for (uint32_t asn : rule.prepend_asns) {
+                to_prepend.push_back(asn);
+            }
+            const uint32_t auto_asn =
+                (direction == RouteMapDirection::Import) ? remote_asn : local_asn;
+            if (auto_asn != 0) {
+                for (uint8_t i = 0; i < rule.prepend_count; ++i) {
+                    to_prepend.push_back(auto_asn);
+                }
+            }
+            if (!to_prepend.empty()) {
+                if (!route.as_path.empty() && route.as_path.front().segment_type == 2 &&
+                    route.as_path.front().asns.size() + to_prepend.size() <= 255) {
+                    route.as_path.front().asns.insert(route.as_path.front().asns.begin(),
+                                                      to_prepend.begin(), to_prepend.end());
+                } else {
+                    BgpAsPathSegment seg;
+                    seg.segment_type = 2;
+                    seg.asns = std::move(to_prepend);
+                    route.as_path.insert(route.as_path.begin(), std::move(seg));
+                }
+            }
+        }
+
+        if (rule.clear_communities) {
+            route.communities.clear();
+        }
+        if (rule.set_communities.has_value()) {
+            route.communities.clear();
+            for (uint32_t c : *rule.set_communities) {
+                if (!has_comm(c)) route.communities.push_back(c);
+            }
+        }
+        if (!rule.remove_communities.empty()) {
+            route.communities.erase(
+                std::remove_if(route.communities.begin(), route.communities.end(),
+                               [&](uint32_t c) {
+                                   return std::find(rule.remove_communities.begin(),
+                                                    rule.remove_communities.end(),
+                                                    c) != rule.remove_communities.end();
+                               }),
+                route.communities.end());
+        }
+        for (uint32_t c : rule.add_communities) {
+            if (!has_comm(c)) route.communities.push_back(c);
+        }
+
+        if (rule.clear_large_communities) {
+            route.large_communities.clear();
+        }
+        if (rule.set_large_communities.has_value()) {
+            route.large_communities.clear();
+            for (const auto& lc : *rule.set_large_communities) {
+                if (!has_lcomm(lc)) route.large_communities.push_back(lc);
+            }
+        }
+        if (!rule.remove_large_communities.empty()) {
+            route.large_communities.erase(
+                std::remove_if(route.large_communities.begin(), route.large_communities.end(),
+                               [&](const BgpLargeCommunity& lc) {
+                                   return std::find(rule.remove_large_communities.begin(),
+                                                    rule.remove_large_communities.end(),
+                                                    lc) != rule.remove_large_communities.end();
+                               }),
+                route.large_communities.end());
+        }
+        for (const auto& lc : rule.add_large_communities) {
+            if (!has_lcomm(lc)) route.large_communities.push_back(lc);
+        }
+
+        if (rule.add_aigp_us.has_value()) {
+            route.aigp_metric = sat_add_u64(route.aigp_metric.value_or(0), *rule.add_aigp_us);
+        }
+
+        if (!rule.continue_next) {
+            return true;
+        }
+    }
+    return false;  // Implicit end-of-map deny
+}
+
 // ------------------------------------------------------------- BgpEngine ---
+
+struct AdjRibKey {
+    ip_stack::IpCidr prefix{};
+    uint32_t path_id{0};
+
+    bool operator==(const AdjRibKey& o) const noexcept {
+        return prefix == o.prefix && path_id == o.path_id;
+    }
+};
+
+struct AdjRibKeyLess {
+    bool operator()(const AdjRibKey& a, const AdjRibKey& b) const noexcept {
+        IpCidrLess cl;
+        if (cl(a.prefix, b.prefix)) return true;
+        if (cl(b.prefix, a.prefix)) return false;
+        return a.path_id < b.path_id;
+    }
+};
 
 struct BgpEngine::LearnedRoute {
     ip_stack::IpCidr prefix{};
+    uint32_t remote_path_id{0};
     ip_stack::IpAddr next_hop{};
     std::string next_hop_link_scope;  // non-empty when `next_hop` is link-local on a PeerLink
     uint32_t local_pref{100};
@@ -1674,6 +2226,8 @@ struct BgpEngine::LearnedRoute {
     std::optional<uint32_t> med;
     std::optional<uint64_t> received_aigp;
     std::vector<uint32_t> communities;
+    std::vector<BgpLargeCommunity> large_communities;
+    std::optional<uint32_t> otc;
     std::optional<ip_stack::IpAddr> originator_id;
     std::vector<ip_stack::IpAddr> cluster_list;
     ip_stack::IpAddr sender_router_id{};
@@ -1684,6 +2238,8 @@ struct BgpEngine::LearnedRoute {
 struct BgpEngine::ResolvedCandidate {
     bool is_local_origin{false};
     ip_stack::IpCidr prefix{};
+    uint32_t remote_path_id{0};
+    uint32_t local_path_id{0};
     FibDisposition disposition{FibDisposition::Drop};
     std::string source_neighbor_id;
     std::string egress_link_name;
@@ -1711,6 +2267,8 @@ struct BgpEngine::ResolvedCandidate {
     ip_stack::IpAddr original_next_hop{};
     std::string original_next_hop_scope;
     std::vector<uint32_t> communities;
+    std::vector<BgpLargeCommunity> large_communities;
+    std::optional<uint32_t> otc;
     std::optional<ip_stack::IpAddr> originator_id;
     std::vector<ip_stack::IpAddr> cluster_list;
     ip_stack::IpAddr sender_router_id{};
@@ -1726,6 +2284,8 @@ struct ExportedRouteSignature {
     std::optional<ip_stack::IpAddr> originator_id;
     std::vector<ip_stack::IpAddr> cluster_list;
     std::vector<uint32_t> communities;
+    std::vector<BgpLargeCommunity> large_communities;
+    std::optional<uint32_t> otc;
     bool via_mp_reach{false};
 
     bool operator==(const ExportedRouteSignature& o) const {
@@ -1733,6 +2293,7 @@ struct ExportedRouteSignature {
             med != o.med || local_pref != o.local_pref ||
             aigp_metric != o.aigp_metric || originator_id != o.originator_id ||
             cluster_list != o.cluster_list || communities != o.communities ||
+            large_communities != o.large_communities || otc != o.otc ||
             via_mp_reach != o.via_mp_reach || as_path.size() != o.as_path.size()) {
             return false;
         }
@@ -1777,7 +2338,14 @@ struct BgpEngine::NeighborSession {
     std::vector<PrefixRule> allow_out_prefixes;
     uint32_t max_prefixes{2000};
     uint32_t local_pref{100};
+    bool local_pref_explicit{false};
+    std::optional<BgpRole> local_role;
+    bool strict_role{false};
     bool route_reflector_client{false};
+    BgpAddPathMode cfg_add_path{BgpAddPathMode::None};
+    uint32_t add_path_max{4};
+    std::optional<std::vector<RouteMapRule>> import_policy;
+    std::optional<std::vector<RouteMapRule>> export_policy;
     bool aigp{false};
     bool telemetry_routing{false};
     bool strict_rpf{false};
@@ -1801,6 +2369,11 @@ struct BgpEngine::NeighborSession {
     bool neg_mp_ipv6{false};
     bool neg_rfc8950{false};
     bool neg_link_local_nh{false};
+    bool neg_add_path_rx_v4{false};
+    bool neg_add_path_tx_v4{false};
+    bool neg_add_path_rx_v6{false};
+    bool neg_add_path_tx_v6{false};
+    std::optional<BgpRole> neg_remote_role;
 
     std::chrono::steady_clock::time_point last_valid_bgp_rx{};
     std::chrono::steady_clock::time_point last_bgp_tx{};
@@ -1810,10 +2383,10 @@ struct BgpEngine::NeighborSession {
     std::vector<uint8_t> tx_buf;
     size_t tx_off{0};
 
-    std::map<ip_stack::IpCidr, LearnedRoute, IpCidrLess> adj_rib_in;
+    std::map<AdjRibKey, LearnedRoute, AdjRibKeyLess> adj_rib_in;
     size_t adj_in_v4_count{0};
     size_t adj_in_v6_count{0};
-    std::map<ip_stack::IpCidr, ExportedRouteSignature, IpCidrLess> adj_rib_out;
+    std::map<AdjRibKey, ExportedRouteSignature, AdjRibKeyLess> adj_rib_out;
 
     uint64_t updates_received{0};
     uint64_t updates_sent{0};
@@ -1821,6 +2394,9 @@ struct BgpEngine::NeighborSession {
     uint64_t notifications_received{0};
     uint64_t treat_as_withdraw_count{0};
     uint64_t attribute_discard_count{0};
+    uint64_t route_leaks_rejected{0};
+    uint64_t policy_rejects_in{0};
+    uint64_t policy_rejects_out{0};
 
     uint64_t effective_hop_cost_us() const noexcept {
         if (aigp && telemetry_routing && committed_data_rtt_us > 0) {
@@ -1856,7 +2432,14 @@ BgpEngine::BgpEngine(RouterConfig config,
         s->allow_out_prefixes = lnc.allow_out_prefixes;
         s->max_prefixes = lnc.max_prefixes;
         s->local_pref = lnc.local_pref;
+        s->local_pref_explicit = lnc.local_pref_explicit;
+        s->local_role = lnc.local_role;
+        s->strict_role = lnc.strict_role;
         s->route_reflector_client = lnc.route_reflector_client;
+        s->cfg_add_path = lnc.add_path;
+        s->add_path_max = lnc.add_path_max;
+        s->import_policy = lnc.import_policy;
+        s->export_policy = lnc.export_policy;
         s->aigp = lnc.aigp;
         s->telemetry_routing = lnc.telemetry_routing;
         s->strict_rpf = lnc.strict_rpf;
@@ -1884,7 +2467,14 @@ BgpEngine::BgpEngine(RouterConfig config,
         s->allow_out_prefixes = enc.allow_out_prefixes;
         s->max_prefixes = enc.max_prefixes;
         s->local_pref = enc.local_pref;
+        s->local_pref_explicit = enc.local_pref_explicit;
+        s->local_role = enc.local_role;
+        s->strict_role = enc.strict_role;
         s->route_reflector_client = enc.route_reflector_client;
+        s->cfg_add_path = enc.add_path;
+        s->add_path_max = enc.add_path_max;
+        s->import_policy = enc.import_policy;
+        s->export_policy = enc.export_policy;
         s->aigp = enc.aigp;
         s->telemetry_routing = enc.telemetry_routing;
         s->strict_rpf = enc.strict_rpf;
@@ -1893,6 +2483,24 @@ BgpEngine::BgpEngine(RouterConfig config,
         s->next_hop_v6 = enc.next_hop_v6;
         sessions_.push_back(std::move(s));
     }
+}
+
+uint32_t BgpEngine::allocate_local_path_id_locked(const std::string& source_neighbor_id,
+                                                  uint32_t remote_path_id) {
+    if (source_neighbor_id.empty()) {
+        return 1;  // Reserved local-origin Path Identifier
+    }
+    const auto key = std::make_pair(source_neighbor_id, remote_path_id);
+    const auto it = local_path_ids_.find(key);
+    if (it != local_path_ids_.end()) {
+        return it->second;
+    }
+    const uint32_t allocated = next_local_path_id_++;
+    if (next_local_path_id_ < 2) {
+        next_local_path_id_ = 2;
+    }
+    local_path_ids_.emplace(key, allocated);
+    return allocated;
 }
 
 BgpEngine::~BgpEngine() {
@@ -2432,8 +3040,10 @@ void BgpEngine::drive_external_tcp_session(NeighborSession& sess,
 void BgpEngine::drive_link_channel_session(NeighborSession& sess,
                                            std::chrono::steady_clock::time_point now) {
     if (!sess.link) return;
+    const bool was_usable = is_link_data_usable(sess.latest_metrics);
     sess.latest_metrics = sess.link->metrics();
-    if (update_telemetry_locked(sess, sess.latest_metrics, now)) {
+    const bool now_usable = is_link_data_usable(sess.latest_metrics);
+    if (was_usable != now_usable || update_telemetry_locked(sess, sess.latest_metrics, now)) {
         routing_dirty_ = true;
     }
 
@@ -2530,7 +3140,12 @@ void BgpEngine::start_bgp_open(NeighborSession& sess,
     open.capabilities.ext_nexthop_ipv4_via_ipv6 = true;
     open.capabilities.extended_message = true;
     open.capabilities.four_octet_asn = config_.asn;
+    open.capabilities.add_path_ipv4 = sess.cfg_add_path;
+    open.capabilities.add_path_ipv6 = sess.cfg_add_path;
     open.capabilities.link_local_nexthop = sess.is_link;
+    if (sess.remote_asn != config_.asn && sess.local_role.has_value()) {
+        open.capabilities.bgp_role = sess.local_role;
+    }
 
     const auto frame = encode_bgp_open(open);
     sess.tx_buf.insert(sess.tx_buf.end(), frame.begin(), frame.end());
@@ -2539,6 +3154,10 @@ void BgpEngine::start_bgp_open(NeighborSession& sess,
     sess.negotiated_hold_sec = (sess.cfg_hold_time_sec > 0) ? sess.cfg_hold_time_sec : 180;
     sess.negotiated_keepalive_sec = sess.cfg_keepalive_sec;
     sess.neg_extended_msg = false;
+    sess.neg_add_path_rx_v4 = false;
+    sess.neg_add_path_tx_v4 = false;
+    sess.neg_add_path_rx_v6 = false;
+    sess.neg_add_path_tx_v6 = false;
     sess.last_valid_bgp_rx = now;
     sess.last_bgp_tx = now;
     flush_session_tx(sess);
@@ -2628,6 +3247,28 @@ void BgpEngine::handle_open_frame(NeighborSession& sess,
         return;
     }
 
+    // RFC 9234 §4.2: BGP Role capability agreement on eBGP sessions.
+    sess.neg_remote_role.reset();
+    if (sess.remote_asn != config_.asn) {
+        if (sess.local_role.has_value()) {
+            if (open->capabilities.bgp_role_raw.has_value()) {
+                if (!are_bgp_roles_compatible(*sess.local_role,
+                                              *open->capabilities.bgp_role_raw)) {
+                    send_notification_and_reset(sess, BgpErrorCode::OpenMessageError,
+                                                kBgpOpenSubcodeRoleMismatch, {}, now);
+                    return;
+                }
+                sess.neg_remote_role = open->capabilities.bgp_role;
+            } else if (sess.strict_role) {
+                send_notification_and_reset(sess, BgpErrorCode::OpenMessageError,
+                                            kBgpOpenSubcodeRoleMismatch, {}, now);
+                return;
+            }
+        } else if (open->capabilities.bgp_role.has_value()) {
+            sess.neg_remote_role = open->capabilities.bgp_role;
+        }
+    }
+
     sess.peer_router_id = open->bgp_identifier;
     sess.negotiated_hold_sec = std::min(sess.cfg_hold_time_sec, open->hold_time_sec);
     if (sess.negotiated_hold_sec == 0) {
@@ -2643,6 +3284,18 @@ void BgpEngine::handle_open_frame(NeighborSession& sess,
     sess.neg_mp_ipv6 = open->capabilities.mp_ipv6_unicast;
     sess.neg_rfc8950 = sess.neg_mp_ipv4 && open->capabilities.ext_nexthop_ipv4_via_ipv6;
     sess.neg_link_local_nh = sess.is_link && open->capabilities.link_local_nexthop;
+    // RFC 7911 §4 directional negotiation: RX requires local Receive + peer Send;
+    // TX requires local Send + peer Receive.
+    sess.neg_add_path_rx_v4 = add_path_allows_rx(sess.cfg_add_path) &&
+                              add_path_allows_tx(open->capabilities.add_path_ipv4);
+    sess.neg_add_path_tx_v4 = add_path_allows_tx(sess.cfg_add_path) &&
+                              add_path_allows_rx(open->capabilities.add_path_ipv4);
+    sess.neg_add_path_rx_v6 = sess.neg_mp_ipv6 &&
+                              add_path_allows_rx(sess.cfg_add_path) &&
+                              add_path_allows_tx(open->capabilities.add_path_ipv6);
+    sess.neg_add_path_tx_v6 = sess.neg_mp_ipv6 &&
+                              add_path_allows_tx(sess.cfg_add_path) &&
+                              add_path_allows_rx(open->capabilities.add_path_ipv6);
 
     sess.last_valid_bgp_rx = now;
     sess.state = BgpFsmState::OpenConfirm;
@@ -2660,6 +3313,8 @@ void BgpEngine::handle_update_frame(NeighborSession& sess,
     params.is_ebgp = (sess.remote_asn != config_.asn);
     params.four_byte_asn = sess.neg_four_byte_asn;
     params.extended_message = sess.neg_extended_msg;
+    params.add_path_ipv4 = sess.neg_add_path_rx_v4;
+    params.add_path_ipv6 = sess.neg_add_path_rx_v6;
 
     DecodedBgpUpdate dec = decode_bgp_update(frame, params);
     if (dec.action == UpdateErrorAction::SessionReset) {
@@ -2679,9 +3334,10 @@ void BgpEngine::handle_update_frame(NeighborSession& sess,
     bool rib_changed = false;
 
     // 1. Apply withdrawals first so replacement routes don't double-count against `max_prefixes`.
-    for (const auto& raw_w : dec.withdrawn) {
-        const ip_stack::IpCidr w = canonicalize_cidr(raw_w);
-        const auto it = sess.adj_rib_in.find(w);
+    for (const auto& wp : dec.withdrawn_paths) {
+        const ip_stack::IpCidr w = canonicalize_cidr(wp.prefix);
+        const AdjRibKey key{w, wp.path_id};
+        const auto it = sess.adj_rib_in.find(key);
         if (it != sess.adj_rib_in.end()) {
             if (w.network.is_v4()) {
                 if (sess.adj_in_v4_count > 0) --sess.adj_in_v4_count;
@@ -2694,12 +3350,14 @@ void BgpEngine::handle_update_frame(NeighborSession& sess,
     }
 
     // 2. Process reachable NLRIs (both classic IPv4 and MP_REACH_NLRI).
-    auto admit_prefix = [&](const ip_stack::IpCidr& raw_p,
+    auto admit_prefix = [&](const BgpNlriEntry& raw_entry,
                             const ip_stack::IpAddr& nh) -> bool {
-        const ip_stack::IpCidr p = canonicalize_cidr(raw_p);
+        const ip_stack::IpCidr p = canonicalize_cidr(raw_entry.prefix);
+        const AdjRibKey key{p, raw_entry.path_id};
 
         LearnedRoute lr;
         lr.prefix = p;
+        lr.remote_path_id = raw_entry.path_id;
         lr.next_hop = nh;
         if (is_link_local_v6(nh)) {
             if (!sess.is_link) {
@@ -2710,9 +3368,11 @@ void BgpEngine::handle_update_frame(NeighborSession& sess,
         }
         lr.from_ebgp = (sess.remote_asn != config_.asn);
         lr.from_rr_client = (!lr.from_ebgp && sess.route_reflector_client);
+        const uint32_t eff_sess_lp = effective_neighbor_local_pref(
+            sess.local_pref, sess.local_pref_explicit, sess.local_role);
         lr.local_pref = lr.from_ebgp
-                            ? sess.local_pref
-                            : (sess.local_pref != 100
+                            ? eff_sess_lp
+                            : ((sess.local_pref_explicit || sess.local_pref != 100)
                                    ? sess.local_pref
                                    : dec.attrs.local_pref.value_or(100));
         lr.origin = dec.attrs.origin;
@@ -2722,24 +3382,82 @@ void BgpEngine::handle_update_frame(NeighborSession& sess,
             lr.received_aigp = dec.attrs.aigp_metric;
         }
         lr.communities = dec.attrs.communities;
+        lr.large_communities = dec.attrs.large_communities;
+        lr.otc = dec.attrs.otc;
         lr.originator_id = dec.attrs.originator_id;
         lr.cluster_list = dec.attrs.cluster_list;
         lr.sender_router_id = sess.peer_router_id;
 
-        if (!validate_import_route_locked(sess, p, lr)) {
-            // If an updated advertisement for an existing prefix now violates policy/loop rules,
-            // withdraw the previously accepted entry!
-            const auto existing = sess.adj_rib_in.find(p);
+        // RFC 9234 §5 Ingress OTC leak detection and missing-OTC stamping (IPv4/IPv6 Unicast).
+        bool otc_leak = false;
+        if (lr.from_ebgp && sess.local_role.has_value()) {
+            const BgpRole remote_role = implied_remote_bgp_role(*sess.local_role);
+            if (remote_role == BgpRole::Customer || remote_role == BgpRole::RsClient) {
+                if (lr.otc.has_value()) {
+                    otc_leak = true;
+                }
+            } else if (remote_role == BgpRole::Peer) {
+                if (lr.otc.has_value() && *lr.otc != sess.remote_asn) {
+                    otc_leak = true;
+                } else if (!lr.otc.has_value()) {
+                    lr.otc = sess.remote_asn;
+                }
+            } else if (remote_role == BgpRole::Provider || remote_role == BgpRole::Rs) {
+                if (!lr.otc.has_value()) {
+                    lr.otc = sess.remote_asn;
+                }
+            }
+        }
+
+        auto withdraw_existing_key = [&]() {
+            const auto existing = sess.adj_rib_in.find(key);
             if (existing != sess.adj_rib_in.end()) {
                 if (p.network.is_v4()) --sess.adj_in_v4_count;
                 else --sess.adj_in_v6_count;
                 sess.adj_rib_in.erase(existing);
                 rib_changed = true;
             }
+        };
+
+        if (otc_leak || !validate_import_route_locked(sess, p, lr)) {
+            if (otc_leak) {
+                ++sess.route_leaks_rejected;
+            }
+            // If an updated advertisement for an existing path now violates policy/loop rules,
+            // withdraw the previously accepted entry!
+            withdraw_existing_key();
             return true;
         }
 
-        const auto existing = sess.adj_rib_in.find(p);
+        if (sess.import_policy.has_value()) {
+            RouteMapMutableRoute mut;
+            mut.local_pref = lr.local_pref;
+            mut.med = lr.med;
+            mut.origin = lr.origin;
+            mut.as_path = lr.as_path;
+            mut.communities = lr.communities;
+            mut.large_communities = lr.large_communities;
+            mut.aigp_metric = lr.received_aigp;
+            mut.otc = lr.otc;
+            if (!apply_route_map(*sess.import_policy, RouteMapDirection::Import,
+                                 config_.asn, sess.remote_asn, p, mut) ||
+                as_path_contains(mut.as_path, config_.asn)) {
+                ++sess.policy_rejects_in;
+                withdraw_existing_key();
+                return true;
+            }
+            lr.local_pref = mut.local_pref;
+            lr.med = mut.med;
+            lr.origin = mut.origin;
+            lr.as_path = std::move(mut.as_path);
+            lr.communities = std::move(mut.communities);
+            lr.large_communities = std::move(mut.large_communities);
+            if (sess.aigp || mut.aigp_metric.has_value()) {
+                lr.received_aigp = mut.aigp_metric;
+            }
+        }
+
+        const auto existing = sess.adj_rib_in.find(key);
         if (existing == sess.adj_rib_in.end()) {
             const size_t new_fam_count =
                 (p.network.is_v4() ? sess.adj_in_v4_count : sess.adj_in_v6_count) + 1;
@@ -2757,28 +3475,28 @@ void BgpEngine::handle_update_frame(NeighborSession& sess,
             else ++sess.adj_in_v6_count;
         }
 
-        sess.adj_rib_in[p] = std::move(lr);
+        sess.adj_rib_in[key] = std::move(lr);
         rib_changed = true;
         return true;
     };
 
-    if (!dec.classic_nlri_v4.empty() && dec.attrs.next_hop_v4.has_value()) {
-        for (const auto& p : dec.classic_nlri_v4) {
-            if (!admit_prefix(p, *dec.attrs.next_hop_v4)) return;
+    if (!dec.classic_nlri_v4_paths.empty() && dec.attrs.next_hop_v4.has_value()) {
+        for (const auto& entry : dec.classic_nlri_v4_paths) {
+            if (!admit_prefix(entry, *dec.attrs.next_hop_v4)) return;
         }
     }
 
-    if (!dec.attrs.mp_reach_nlri.empty() && dec.attrs.mp_next_hop.has_value()) {
+    if (!dec.attrs.mp_reach_paths.empty() && dec.attrs.mp_next_hop.has_value()) {
         const ip_stack::IpAddr& mp_nh = *dec.attrs.mp_next_hop;
-        for (const auto& p : dec.attrs.mp_reach_nlri) {
+        for (const auto& entry : dec.attrs.mp_reach_paths) {
             // IPv4 NLRI with IPv6 next hop requires negotiated RFC 8950!
-            if (p.network.is_v4() && mp_nh.is_v6() && !sess.neg_rfc8950) {
+            if (entry.prefix.network.is_v4() && mp_nh.is_v6() && !sess.neg_rfc8950) {
                 continue;
             }
-            if (p.network.is_v6() && !sess.neg_mp_ipv6) {
+            if (entry.prefix.network.is_v6() && !sess.neg_mp_ipv6) {
                 continue;
             }
-            if (!admit_prefix(p, mp_nh)) return;
+            if (!admit_prefix(entry, mp_nh)) return;
         }
     }
 
@@ -2848,6 +3566,11 @@ void BgpEngine::teardown_session(NeighborSession& sess,
     }
 
     sess.state = BgpFsmState::Idle;
+    sess.neg_remote_role.reset();
+    sess.neg_add_path_rx_v4 = false;
+    sess.neg_add_path_tx_v4 = false;
+    sess.neg_add_path_rx_v6 = false;
+    sess.neg_add_path_tx_v6 = false;
     sess.rx_buf.clear();
     sess.tx_buf.clear();
     sess.tx_off = 0;
@@ -2918,6 +3641,7 @@ std::optional<BgpEngine::ResolvedCandidate> BgpEngine::resolve_candidate_locked(
         ResolvedCandidate rc;
         rc.is_local_origin = false;
         rc.prefix = prefix;
+        rc.remote_path_id = route.remote_path_id;
         rc.source_neighbor_id = sess.id;
         rc.local_pref = route.local_pref;
         rc.received_aigp = route.received_aigp;
@@ -2935,6 +3659,8 @@ std::optional<BgpEngine::ResolvedCandidate> BgpEngine::resolve_candidate_locked(
         rc.original_next_hop = route.next_hop;
         rc.original_next_hop_scope = route.next_hop_link_scope;
         rc.communities = route.communities;
+        rc.large_communities = route.large_communities;
+        rc.otc = route.otc;
         rc.originator_id = route.originator_id;
         rc.cluster_list = route.cluster_list;
         rc.sender_router_id = route.sender_router_id;
@@ -3087,7 +3813,10 @@ bool better_post_med(const auto& a, const auto& b) noexcept {
     if (a.cluster_list_len != b.cluster_list_len) {
         return a.cluster_list_len < b.cluster_list_len;  // shorter CLUSTER_LIST
     }
-    return a.tie_neighbor_key < b.tie_neighbor_key;  // deterministic neighbor address
+    if (a.tie_neighbor_key != b.tie_neighbor_key) {
+        return a.tie_neighbor_key < b.tie_neighbor_key;  // deterministic neighbor address
+    }
+    return a.remote_path_id < b.remote_path_id;  // deterministic ADD-PATH tie-break
 }
 
 }  // namespace
@@ -3104,6 +3833,8 @@ void BgpEngine::recompute_routing_locked() {
             ResolvedCandidate rc;
             rc.is_local_origin = true;
             rc.prefix = net;
+            rc.remote_path_id = 0;
+            rc.local_path_id = 1;
             rc.disposition = FibDisposition::LocalTun;
             rc.local_pref = UINT32_MAX;
             rc.received_aigp = 0;
@@ -3120,57 +3851,123 @@ void BgpEngine::recompute_routing_locked() {
     // 2. Resolve next hops for every learned route across all Established sessions.
     for (const auto& sp : sessions_) {
         if (sp->state != BgpFsmState::Established) continue;
-        for (const auto& [pfx, lr] : sp->adj_rib_in) {
-            auto resolved = resolve_candidate_locked(*sp, pfx, lr);
+        for (const auto& [akey, lr] : sp->adj_rib_in) {
+            auto resolved = resolve_candidate_locked(*sp, akey.prefix, lr);
             if (resolved.has_value()) {
-                candidates_by_prefix[pfx].push_back(std::move(*resolved));
+                resolved->local_path_id = allocate_local_path_id_locked(sp->id, lr.remote_path_id);
+                candidates_by_prefix[akey.prefix].push_back(std::move(*resolved));
             }
         }
     }
 
-    // 3. Best-path selection per prefix.
+    // 3. Best-path ranking + Multi-Peer ECMP (`config_.max_paths`) selection per prefix.
     loc_rib_.clear();
-    for (auto& [pfx, cands] : candidates_by_prefix) {
-        if (cands.empty()) continue;
+    ranked_rib_.clear();
+    ecmp_links_rib_.clear();
+    std::map<ip_stack::IpCidr, std::vector<FibEcmpNextHop>, IpCidrLess> ecmp_legs_by_prefix;
 
-        // Keep top tier up to ORIGIN.
-        size_t best_pre_idx = 0;
-        for (size_t i = 1; i < cands.size(); ++i) {
-            if (compare_pre_med(cands[i], cands[best_pre_idx]) < 0) {
-                best_pre_idx = i;
+    auto extract_best_index = [](const std::vector<ResolvedCandidate>& pool,
+                                 const std::vector<uint8_t>& used,
+                                 std::map<uint32_t, uint32_t>* min_med_out) -> size_t {
+        size_t best_pre = pool.size();
+        for (size_t i = 0; i < pool.size(); ++i) {
+            if (used[i]) continue;
+            if (best_pre == pool.size() || compare_pre_med(pool[i], pool[best_pre]) < 0) {
+                best_pre = i;
             }
         }
-        std::vector<const ResolvedCandidate*> tied;
-        for (const auto& c : cands) {
-            if (compare_pre_med(c, cands[best_pre_idx]) == 0) {
-                tied.push_back(&c);
+        if (best_pre == pool.size()) return pool.size();
+
+        std::vector<size_t> tied_idx;
+        for (size_t i = 0; i < pool.size(); ++i) {
+            if (!used[i] && compare_pre_med(pool[i], pool[best_pre]) == 0) {
+                tied_idx.push_back(i);
             }
         }
 
         // Order-independent same-neighbor-AS MED filtering (RFC 4271 §9.1.2.2: missing MED == 0).
         std::map<uint32_t, uint32_t> min_med_by_as;
-        for (const auto* c : tied) {
-            if (c->first_as.has_value()) {
-                const uint32_t m = c->med.value_or(0);
-                const auto it = min_med_by_as.find(*c->first_as);
+        for (size_t idx : tied_idx) {
+            const auto& c = pool[idx];
+            if (c.first_as.has_value()) {
+                const uint32_t m = c.med.value_or(0);
+                const auto it = min_med_by_as.find(*c.first_as);
                 if (it == min_med_by_as.end() || m < it->second) {
-                    min_med_by_as[*c->first_as] = m;
+                    min_med_by_as[*c.first_as] = m;
                 }
             }
         }
+        if (min_med_out != nullptr) {
+            *min_med_out = min_med_by_as;
+        }
 
-        const ResolvedCandidate* winner = nullptr;
-        for (const auto* c : tied) {
-            if (c->first_as.has_value()) {
-                if (c->med.value_or(0) > min_med_by_as[*c->first_as]) continue;
+        size_t win_idx = pool.size();
+        for (size_t idx : tied_idx) {
+            const auto& c = pool[idx];
+            if (c.first_as.has_value() && c.med.value_or(0) > min_med_by_as[*c.first_as]) {
+                continue;
             }
-            if (winner == nullptr || better_post_med(*c, *winner)) {
-                winner = c;
+            if (win_idx == pool.size() || better_post_med(c, pool[win_idx])) {
+                win_idx = idx;
             }
         }
-        if (winner != nullptr) {
-            loc_rib_.emplace(pfx, *winner);
+        return win_idx;
+    };
+
+    const uint32_t eff_max_paths = std::clamp<uint32_t>(config_.max_paths, 1, 64);
+
+    for (auto& [pfx, cands] : candidates_by_prefix) {
+        if (cands.empty()) continue;
+
+        std::vector<uint8_t> used(cands.size(), 0);
+        std::map<uint32_t, uint32_t> top_tier_min_med;
+        std::vector<ResolvedCandidate> ranked;
+        ranked.reserve(cands.size());
+
+        for (size_t step = 0; step < cands.size(); ++step) {
+            const size_t win =
+                extract_best_index(cands, used, (step == 0) ? &top_tier_min_med : nullptr);
+            if (win == cands.size()) break;
+            used[win] = 1;
+            ranked.push_back(cands[win]);
         }
+        if (ranked.empty()) continue;
+
+        const ResolvedCandidate& winner = ranked.front();
+        loc_rib_.emplace(pfx, winner);
+
+        if (winner.disposition == FibDisposition::PeerLink && winner.egress_peer_link) {
+            std::vector<FibEcmpNextHop> legs;
+            std::vector<std::string> leg_names;
+            std::set<std::string> seen_links;
+            for (const auto& cand : ranked) {
+                if (legs.size() >= eff_max_paths) break;
+                if (cand.disposition != FibDisposition::PeerLink || !cand.egress_peer_link) {
+                    continue;
+                }
+                if (compare_pre_med(cand, winner) != 0) continue;
+                if (cand.from_ebgp != winner.from_ebgp) continue;
+                if (cand.next_hop_cost_us != winner.next_hop_cost_us) continue;
+                if (cand.first_as.has_value()) {
+                    const auto mit = top_tier_min_med.find(*cand.first_as);
+                    if (mit != top_tier_min_med.end() && cand.med.value_or(0) > mit->second) {
+                        continue;
+                    }
+                }
+                if (!seen_links.insert(cand.egress_link_name).second) continue;
+
+                FibEcmpNextHop leg;
+                leg.neighbor_name = cand.egress_link_name;
+                leg.peer_link = cand.egress_peer_link;
+                leg.link_retired = cand.egress_link_retired;
+                legs.push_back(std::move(leg));
+                leg_names.push_back(cand.egress_link_name);
+            }
+            ecmp_legs_by_prefix.emplace(pfx, std::move(legs));
+            ecmp_links_rib_.emplace(pfx, std::move(leg_names));
+        }
+
+        ranked_rib_.emplace(pfx, std::move(ranked));
     }
 
     // 4. Build and atomically publish immutable `FibSnapshot`.
@@ -3215,6 +4012,9 @@ void BgpEngine::recompute_routing_locked() {
         fe.neighbor_name = best.egress_link_name;
         fe.peer_link = best.egress_peer_link;
         fe.link_retired = best.egress_link_retired;
+        if (const auto lit = ecmp_legs_by_prefix.find(pfx); lit != ecmp_legs_by_prefix.end()) {
+            fe.ecmp_legs = lit->second;
+        }
         fe.gateway = best.gateway;
         snap->add_route(std::move(fe));
 
@@ -3242,12 +4042,15 @@ void BgpEngine::recompute_routing_locked() {
             !sp->link_retired->load(std::memory_order_acquire) &&
             is_link_data_usable(sp->latest_metrics)) {
             int32_t idx = 0;
-            for (const auto& [apfx, alr] : sp->adj_rib_in) {
+            std::optional<ip_stack::IpCidr> prev_pfx;
+            for (const auto& [akey, alr] : sp->adj_rib_in) {
                 (void)alr;
-                if (apfx.network.is_v4()) {
-                    pol.accepted_v4.insert(apfx, idx++);
-                } else if (apfx.network.is_v6()) {
-                    pol.accepted_v6.insert(apfx, idx++);
+                if (prev_pfx.has_value() && *prev_pfx == akey.prefix) continue;
+                prev_pfx = akey.prefix;
+                if (akey.prefix.network.is_v4()) {
+                    pol.accepted_v4.insert(akey.prefix, idx++);
+                } else if (akey.prefix.network.is_v6()) {
+                    pol.accepted_v6.insert(akey.prefix, idx++);
                 }
             }
         }
@@ -3279,148 +4082,250 @@ void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
          is_link_data_usable(target.latest_metrics));
 
     const bool target_is_ebgp = (target.remote_asn != config_.asn);
-    std::map<ip_stack::IpCidr, ExportedRouteSignature, IpCidrLess> desired_out;
+    std::map<AdjRibKey, ExportedRouteSignature, AdjRibKeyLess> desired_out;
 
     if (target_link_usable && !target.allow_out_prefixes.empty()) {
-        for (const auto& [pfx, best] : loc_rib_) {
-            // Pure transit router suppresses any route it cannot forward.
-            if (best.disposition == FibDisposition::Drop) continue;
-            if (!config_.tun.enabled && best.disposition != FibDisposition::PeerLink) continue;
+        for (const auto& [pfx, ranked_cands] : ranked_rib_) {
+            if (ranked_cands.empty()) continue;
 
-            // Split horizon: never export a route back to the neighbor it was learned from.
-            if (!best.is_local_origin && best.source_neighbor_id == target.id) continue;
-
-            // iBGP mesh & RFC 4456 Route Reflection rules.
-            const bool learned_from_ibgp = (!best.is_local_origin && !best.from_ebgp);
-            const bool is_reflecting = (learned_from_ibgp && !target_is_ebgp);
-            if (learned_from_ibgp && !target_is_ebgp) {
-                if (!best.from_rr_client && !target.route_reflector_client) {
-                    continue;  // non-client iBGP -> non-client iBGP: do not reflect
-                }
-            }
+            // Family capability guard.
+            if (pfx.network.is_v6() && !target.neg_mp_ipv6) continue;
 
             // Explicit export allowlist & bogon guard.
             if (!prefix_list_allows(target.allow_out_prefixes, pfx)) continue;
             if (is_bogon_or_reserved_nlri(pfx)) continue;
 
-            // Family capability guard.
-            if (pfx.network.is_v6() && !target.neg_mp_ipv6) continue;
+            const bool use_add_path_tx =
+                pfx.network.is_v4() ? target.neg_add_path_tx_v4 : target.neg_add_path_tx_v6;
+            const size_t max_candidates_to_inspect =
+                use_add_path_tx ? ranked_cands.size() : size_t(1);
+            const size_t max_paths_to_export =
+                use_add_path_tx ? static_cast<size_t>(std::clamp<uint32_t>(target.add_path_max, 1, 64))
+                                : size_t(1);
+            size_t exported_for_prefix = 0;
 
-            // Determine export Next Hop & whether next-hop-self rewrite applies:
-            // Never export an interface-scoped / link-local next hop unchanged to another peer!
-            const bool orig_nh_is_scoped =
-                !best.original_next_hop_scope.empty() || is_link_local_v6(best.original_next_hop);
-            const bool rewrite_nh_to_self =
-                best.is_local_origin || target_is_ebgp || orig_nh_is_scoped ||
-                (pfx.network.is_v4() && target.next_hop_v4.has_value()) ||
-                (pfx.network.is_v6() && target.next_hop_v6.has_value());
+            for (size_t cidx = 0;
+                 cidx < max_candidates_to_inspect && exported_for_prefix < max_paths_to_export;
+                 ++cidx) {
+                const ResolvedCandidate& best = ranked_cands[cidx];
 
-            std::optional<ip_stack::IpAddr> export_nh;
-            bool via_mp_reach = pfx.network.is_v6();
+                // Pure transit router suppresses any route it cannot forward.
+                if (best.disposition == FibDisposition::Drop) continue;
+                if (!config_.tun.enabled && best.disposition != FibDisposition::PeerLink) continue;
 
-            if (!rewrite_nh_to_self) {
-                // Preserving numbered original next hop on iBGP / route reflection:
-                if (pfx.network.is_v4() && best.original_next_hop.is_v6()) {
-                    if (!target.neg_rfc8950) continue;
-                    via_mp_reach = true;
+                // Split horizon: never export a route back to the neighbor it was learned from.
+                if (!best.is_local_origin && best.source_neighbor_id == target.id) continue;
+
+                // iBGP mesh & RFC 4456 Route Reflection rules.
+                const bool learned_from_ibgp = (!best.is_local_origin && !best.from_ebgp);
+                const bool is_reflecting = (learned_from_ibgp && !target_is_ebgp);
+                if (learned_from_ibgp && !target_is_ebgp) {
+                    if (!best.from_rr_client && !target.route_reflector_client) {
+                        continue;  // non-client iBGP -> non-client iBGP: do not reflect
+                    }
                 }
-                export_nh = best.original_next_hop;
-            } else if (pfx.network.is_v4()) {
-                if (target.next_hop_v4.has_value()) {
-                    export_nh = *target.next_hop_v4;
-                    via_mp_reach = false;
-                } else if (target.is_link && target.neg_rfc8950) {
-                    if (target.next_hop_v6.has_value() &&
-                        (!is_link_local_v6(*target.next_hop_v6) || target.neg_link_local_nh)) {
+
+                // RFC 1997 (NO_EXPORT / NO_ADVERTISE / NO_EXPORT_SUBCONFED) & RFC 3765 (NOPEER).
+                bool suppress_by_community = false;
+                for (uint32_t comm : best.communities) {
+                    if (comm == kBgpCommunityNoAdvertise) {
+                        suppress_by_community = true;
+                        break;
+                    }
+                    if (target_is_ebgp &&
+                        (comm == kBgpCommunityNoExport ||
+                         comm == kBgpCommunityNoExportSubconfed)) {
+                        suppress_by_community = true;
+                        break;
+                    }
+                    if (target_is_ebgp && comm == kBgpCommunityNoPeer &&
+                        target.local_role.has_value()) {
+                        const BgpRole target_remote = implied_remote_bgp_role(*target.local_role);
+                        if (target_remote == BgpRole::Peer ||
+                            target_remote == BgpRole::Rs ||
+                            target_remote == BgpRole::RsClient) {
+                            suppress_by_community = true;
+                            break;
+                        }
+                    }
+                }
+                if (suppress_by_community) continue;
+
+                // RFC 9234 §5 Egress OTC leak prevention and stamping (IPv4/IPv6 Unicast).
+                std::optional<uint32_t> export_otc = best.otc;
+                if (target_is_ebgp && target.local_role.has_value()) {
+                    const BgpRole target_remote = implied_remote_bgp_role(*target.local_role);
+                    // Egress (2): never propagate an OTC-marked route to Providers, Peers, or RSes.
+                    if (export_otc.has_value() &&
+                        (target_remote == BgpRole::Provider ||
+                         target_remote == BgpRole::Peer ||
+                         target_remote == BgpRole::Rs)) {
+                        continue;
+                    }
+                    // Egress (1): stamp OTC = local ASN when advertising to Customer, Peer, or RS-Client.
+                    if (!export_otc.has_value() &&
+                        (target_remote == BgpRole::Customer ||
+                         target_remote == BgpRole::Peer ||
+                         target_remote == BgpRole::RsClient)) {
+                        export_otc = config_.asn;
+                    }
+                }
+
+                // Determine export Next Hop & whether next-hop-self rewrite applies:
+                // Never export an interface-scoped / link-local next hop unchanged to another peer!
+                const bool orig_nh_is_scoped =
+                    !best.original_next_hop_scope.empty() ||
+                    is_link_local_v6(best.original_next_hop);
+                const bool rewrite_nh_to_self =
+                    best.is_local_origin || target_is_ebgp || orig_nh_is_scoped ||
+                    (pfx.network.is_v4() && target.next_hop_v4.has_value()) ||
+                    (pfx.network.is_v6() && target.next_hop_v6.has_value());
+
+                std::optional<ip_stack::IpAddr> export_nh;
+                bool via_mp_reach = pfx.network.is_v6();
+
+                if (!rewrite_nh_to_self) {
+                    // Preserving numbered original next hop on iBGP / route reflection:
+                    if (pfx.network.is_v4() && best.original_next_hop.is_v6()) {
+                        if (!target.neg_rfc8950) continue;
+                        via_mp_reach = true;
+                    }
+                    export_nh = best.original_next_hop;
+                } else if (pfx.network.is_v4()) {
+                    if (target.next_hop_v4.has_value()) {
+                        export_nh = *target.next_hop_v4;
+                        via_mp_reach = false;
+                    } else if (target.is_link && target.neg_rfc8950) {
+                        if (target.next_hop_v6.has_value() &&
+                            (!is_link_local_v6(*target.next_hop_v6) || target.neg_link_local_nh)) {
+                            export_nh = *target.next_hop_v6;
+                            via_mp_reach = true;
+                        } else if (target.neg_link_local_nh && local_vll_.valid()) {
+                            export_nh = local_vll_;
+                            via_mp_reach = true;
+                        }
+                    } else if (!target.is_link && target.local_sock_ip.has_value() &&
+                               target.local_sock_ip->is_v4()) {
+                        export_nh = *target.local_sock_ip;
+                        via_mp_reach = false;
+                    } else if (target.next_hop_v6.has_value() && target.neg_rfc8950 &&
+                               (!is_link_local_v6(*target.next_hop_v6) ||
+                                target.neg_link_local_nh)) {
                         export_nh = *target.next_hop_v6;
                         via_mp_reach = true;
-                    } else if (target.neg_link_local_nh && local_vll_.valid()) {
+                    }
+                } else {  // IPv6 NLRI
+                    if (target.next_hop_v6.has_value()) {
+                        if (!is_link_local_v6(*target.next_hop_v6) || target.neg_link_local_nh) {
+                            export_nh = *target.next_hop_v6;
+                        }
+                    } else if (target.is_link && target.neg_link_local_nh && local_vll_.valid()) {
                         export_nh = local_vll_;
-                        via_mp_reach = true;
+                    } else if (!target.is_link && target.local_sock_ip.has_value() &&
+                               target.local_sock_ip->is_v6() &&
+                               (!is_link_local_v6(*target.local_sock_ip) ||
+                                target.neg_link_local_nh)) {
+                        export_nh = *target.local_sock_ip;
                     }
-                } else if (!target.is_link && target.local_sock_ip.has_value() &&
-                           target.local_sock_ip->is_v4()) {
-                    export_nh = *target.local_sock_ip;
-                    via_mp_reach = false;
-                } else if (target.next_hop_v6.has_value() && target.neg_rfc8950 &&
-                           (!is_link_local_v6(*target.next_hop_v6) || target.neg_link_local_nh)) {
-                    export_nh = *target.next_hop_v6;
                     via_mp_reach = true;
                 }
-            } else {  // IPv6 NLRI
-                if (target.next_hop_v6.has_value()) {
-                    if (!is_link_local_v6(*target.next_hop_v6) || target.neg_link_local_nh) {
-                        export_nh = *target.next_hop_v6;
+
+                // Suppress advertisement if no valid next hop exists for this family on `target`!
+                if (!export_nh.has_value() || !export_nh->valid()) continue;
+
+                // RFC 4456 Route Reflection loop check before policy evaluation
+                std::optional<ip_stack::IpAddr> export_orig_id;
+                std::vector<ip_stack::IpAddr> export_cluster_list;
+                if (is_reflecting) {
+                    const ip_stack::IpAddr orig_id =
+                        best.originator_id.value_or(best.sender_router_id);
+                    if (target.peer_router_id.valid() && orig_id == target.peer_router_id) {
+                        continue;  // Do not reflect back to the route's originator!
                     }
-                } else if (target.is_link && target.neg_link_local_nh && local_vll_.valid()) {
-                    export_nh = local_vll_;
-                } else if (!target.is_link && target.local_sock_ip.has_value() &&
-                           target.local_sock_ip->is_v6() &&
-                           (!is_link_local_v6(*target.local_sock_ip) ||
-                            target.neg_link_local_nh)) {
-                    export_nh = *target.local_sock_ip;
+                    export_orig_id = orig_id;
+                    export_cluster_list.push_back(config_.router_id);
+                    export_cluster_list.insert(export_cluster_list.end(),
+                                               best.cluster_list.begin(),
+                                               best.cluster_list.end());
+                } else if (!target_is_ebgp && !best.is_local_origin) {
+                    export_orig_id = best.originator_id;
+                    export_cluster_list = best.cluster_list;
                 }
-                via_mp_reach = true;
-            }
 
-            // Suppress advertisement if no valid next hop exists for this family on `target`!
-            if (!export_nh.has_value() || !export_nh->valid()) continue;
-
-            ExportedRouteSignature sig;
-            sig.next_hop = *export_nh;
-            sig.via_mp_reach = via_mp_reach;
-            sig.origin = best.origin;
-            sig.communities = best.communities;
-
-            // AS_PATH construction
-            sig.as_path = best.as_path;
-            if (target_is_ebgp) {
-                // Prepend local_asn once on eBGP export.
-                if (!sig.as_path.empty() && sig.as_path.front().segment_type == 2 &&
-                    sig.as_path.front().asns.size() < 255) {
-                    sig.as_path.front().asns.insert(sig.as_path.front().asns.begin(), config_.asn);
-                } else {
-                    BgpAsPathSegment lead;
-                    lead.segment_type = 2;
-                    lead.asns.push_back(config_.asn);
-                    sig.as_path.insert(sig.as_path.begin(), std::move(lead));
+                // Base AIGP before policy mutation
+                std::optional<uint64_t> base_aigp;
+                if (target.aigp) {
+                    if (best.is_local_origin) {
+                        base_aigp = 0;
+                    } else if (rewrite_nh_to_self && best.total_aigp.has_value()) {
+                        base_aigp = *best.total_aigp;
+                    } else if (!rewrite_nh_to_self && best.received_aigp.has_value()) {
+                        base_aigp = *best.received_aigp;
+                    }
                 }
-            }
 
-            // LOCAL_PREF & MED
-            if (!target_is_ebgp) {
-                sig.local_pref = best.is_local_origin ? uint32_t(100) : best.local_pref;
-                sig.med = best.med;
-            }
+                RouteMapMutableRoute mut;
+                mut.local_pref = best.is_local_origin ? uint32_t(100) : best.local_pref;
+                mut.med = best.med;
+                mut.med_explicitly_set = false;
+                mut.origin = best.origin;
+                mut.as_path = best.as_path;
+                mut.communities = best.communities;
+                mut.large_communities = best.large_communities;
+                mut.aigp_metric = base_aigp;
+                mut.otc = export_otc;
 
-            // RFC 4456 Route Reflection attributes (ORIGINATOR_ID & CLUSTER_LIST)
-            if (is_reflecting) {
-                const ip_stack::IpAddr orig_id =
-                    best.originator_id.value_or(best.sender_router_id);
-                if (target.peer_router_id.valid() && orig_id == target.peer_router_id) {
-                    continue;  // Do not reflect back to the route's originator!
+                if (target.export_policy.has_value()) {
+                    if (!apply_route_map(*target.export_policy, RouteMapDirection::Export,
+                                         config_.asn, target.remote_asn, pfx, mut)) {
+                        ++target.policy_rejects_out;
+                        continue;
+                    }
                 }
-                sig.originator_id = orig_id;
-                sig.cluster_list.push_back(config_.router_id);
-                sig.cluster_list.insert(sig.cluster_list.end(),
-                                        best.cluster_list.begin(), best.cluster_list.end());
-            } else if (!target_is_ebgp && !best.is_local_origin) {
-                sig.originator_id = best.originator_id;
-                sig.cluster_list = best.cluster_list;
-            }
 
-            // RFC 7311 AIGP export: suppress when disabled; never double-count hops!
-            if (target.aigp) {
-                if (best.is_local_origin) {
-                    sig.aigp_metric = 0;
-                } else if (rewrite_nh_to_self && best.total_aigp.has_value()) {
-                    sig.aigp_metric = *best.total_aigp;
-                } else if (!rewrite_nh_to_self && best.received_aigp.has_value()) {
-                    sig.aigp_metric = *best.received_aigp;
+                ExportedRouteSignature sig;
+                sig.next_hop = *export_nh;
+                sig.via_mp_reach = via_mp_reach;
+                sig.origin = mut.origin;
+                sig.communities = std::move(mut.communities);
+                sig.large_communities = std::move(mut.large_communities);
+                sig.otc = export_otc;
+                sig.originator_id = export_orig_id;
+                sig.cluster_list = std::move(export_cluster_list);
+
+                // AS_PATH construction (policy prepends + standard 1-hop eBGP prepend)
+                sig.as_path = std::move(mut.as_path);
+                if (target_is_ebgp) {
+                    if (!sig.as_path.empty() && sig.as_path.front().segment_type == 2 &&
+                        sig.as_path.front().asns.size() < 255) {
+                        sig.as_path.front().asns.insert(sig.as_path.front().asns.begin(),
+                                                        config_.asn);
+                    } else {
+                        BgpAsPathSegment lead;
+                        lead.segment_type = 2;
+                        lead.asns.push_back(config_.asn);
+                        sig.as_path.insert(sig.as_path.begin(), std::move(lead));
+                    }
                 }
-            }
 
-            desired_out.emplace(pfx, std::move(sig));
+                // LOCAL_PREF & MED
+                if (!target_is_ebgp) {
+                    sig.local_pref = mut.local_pref;
+                    sig.med = mut.med;
+                } else if (mut.med_explicitly_set) {
+                    // Explicit outbound `setMed` emits MED on eBGP for inbound TE toward peer AS.
+                    sig.med = mut.med;
+                }
+
+                // RFC 7311 AIGP export: suppress when disabled on target neighbor.
+                if (target.aigp) {
+                    sig.aigp_metric = mut.aigp_metric;
+                }
+
+                const uint32_t wire_path_id = use_add_path_tx ? best.local_path_id : uint32_t(0);
+                desired_out.emplace(AdjRibKey{pfx, wire_path_id}, std::move(sig));
+                ++exported_for_prefix;
+            }
         }
     }
 
@@ -3428,20 +4333,23 @@ void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
     enc_params.is_ebgp = target_is_ebgp;
     enc_params.four_byte_asn = target.neg_four_byte_asn;
     enc_params.extended_message = target.neg_extended_msg;
+    enc_params.add_path_ipv4 = target.neg_add_path_tx_v4;
+    enc_params.add_path_ipv6 = target.neg_add_path_tx_v6;
 
-    // 1. Emit withdrawals for prefixes in `target.adj_rib_out` missing from `desired_out`.
-    std::vector<ip_stack::IpCidr> withdraw_classic_v4;
-    std::vector<ip_stack::IpCidr> withdraw_mp_v4;
-    std::vector<ip_stack::IpCidr> withdraw_mp_v6;
+    // 1. Emit withdrawals for `(prefix, path_id)` entries in `target.adj_rib_out` missing from `desired_out`.
+    std::vector<BgpNlriEntry> withdraw_classic_v4;
+    std::vector<BgpNlriEntry> withdraw_mp_v4;
+    std::vector<BgpNlriEntry> withdraw_mp_v6;
 
     for (auto it = target.adj_rib_out.begin(); it != target.adj_rib_out.end();) {
         if (desired_out.find(it->first) == desired_out.end()) {
-            if (it->first.network.is_v6()) {
-                withdraw_mp_v6.push_back(it->first);
+            const BgpNlriEntry entry{it->first.path_id, it->first.prefix};
+            if (it->first.prefix.network.is_v6()) {
+                withdraw_mp_v6.push_back(entry);
             } else if (it->second.via_mp_reach) {
-                withdraw_mp_v4.push_back(it->first);
+                withdraw_mp_v4.push_back(entry);
             } else {
-                withdraw_classic_v4.push_back(it->first);
+                withdraw_classic_v4.push_back(entry);
             }
             it = target.adj_rib_out.erase(it);
         } else {
@@ -3450,25 +4358,22 @@ void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
     }
 
     if (!withdraw_classic_v4.empty() || !withdraw_mp_v6.empty()) {
-        BgpUpdateAttributes empty_attrs;
-        const auto msg = encode_bgp_update(withdraw_classic_v4, withdraw_mp_v6, kAfiIpv6,
-                                           empty_attrs, {}, enc_params);
+        const auto msg =
+            encode_bgp_withdraw_paths(withdraw_classic_v4, withdraw_mp_v6, kAfiIpv6, enc_params);
         target.tx_buf.insert(target.tx_buf.end(), msg.begin(), msg.end());
         target.last_bgp_tx = std::chrono::steady_clock::now();
         ++target.updates_sent;
     }
     if (!withdraw_mp_v4.empty()) {
-        BgpUpdateAttributes empty_attrs;
-        const auto msg = encode_bgp_update({}, withdraw_mp_v4, kAfiIpv4,
-                                           empty_attrs, {}, enc_params);
+        const auto msg = encode_bgp_withdraw_paths({}, withdraw_mp_v4, kAfiIpv4, enc_params);
         target.tx_buf.insert(target.tx_buf.end(), msg.begin(), msg.end());
         target.last_bgp_tx = std::chrono::steady_clock::now();
         ++target.updates_sent;
     }
 
-    // 2. Emit announcements for new or changed prefixes in `desired_out`.
-    for (const auto& [pfx, sig] : desired_out) {
-        const auto prev = target.adj_rib_out.find(pfx);
+    // 2. Emit announcements for new or changed `(prefix, path_id)` entries in `desired_out`.
+    for (const auto& [key, sig] : desired_out) {
+        const auto prev = target.adj_rib_out.find(key);
         if (prev != target.adj_rib_out.end() && prev->second == sig) {
             continue;
         }
@@ -3479,18 +4384,22 @@ void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
         attrs.med = sig.med;
         attrs.local_pref = sig.local_pref;
         attrs.communities = sig.communities;
+        attrs.large_communities = sig.large_communities;
+        attrs.otc = sig.otc;
         attrs.originator_id = sig.originator_id;
         attrs.cluster_list = sig.cluster_list;
         attrs.aigp_metric = sig.aigp_metric;
+        attrs.nlri_path_id = key.path_id;
 
         std::vector<ip_stack::IpCidr> classic_nlri;
         if (sig.via_mp_reach) {
             attrs.mp_next_hop = sig.next_hop;
-            attrs.mp_reach_afi = pfx.network.is_v4() ? kAfiIpv4 : kAfiIpv6;
-            attrs.mp_reach_nlri.push_back(pfx);
+            attrs.mp_reach_afi = key.prefix.network.is_v4() ? kAfiIpv4 : kAfiIpv6;
+            attrs.mp_reach_nlri.push_back(key.prefix);
+            attrs.mp_reach_paths.push_back(BgpNlriEntry{key.path_id, key.prefix});
         } else {
             attrs.next_hop_v4 = sig.next_hop;
-            classic_nlri.push_back(pfx);
+            classic_nlri.push_back(key.prefix);
         }
 
         const auto msg = encode_bgp_update({}, {}, 0, attrs, classic_nlri, enc_params);
@@ -3498,7 +4407,7 @@ void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
             target.tx_buf.insert(target.tx_buf.end(), msg.begin(), msg.end());
             target.last_bgp_tx = std::chrono::steady_clock::now();
             ++target.updates_sent;
-            target.adj_rib_out[pfx] = sig;
+            target.adj_rib_out[key] = sig;
         }
     }
 }
@@ -3516,6 +4425,13 @@ std::vector<NeighborStatusSnapshot> BgpEngine::neighbor_snapshots() const {
         ns.fsm_state = sp->state;
         ns.is_link_neighbor = sp->is_link;
         ns.link_data_ready = sp->is_link && is_link_data_usable(sp->latest_metrics);
+        ns.local_role = sp->local_role;
+        ns.negotiated_remote_role = sp->neg_remote_role;
+        ns.strict_role = sp->strict_role;
+        ns.add_path_rx_v4 = sp->neg_add_path_rx_v4;
+        ns.add_path_tx_v4 = sp->neg_add_path_tx_v4;
+        ns.add_path_rx_v6 = sp->neg_add_path_rx_v6;
+        ns.add_path_tx_v6 = sp->neg_add_path_tx_v6;
         ns.channel_epoch = sp->bound_epoch;
         ns.effective_hop_cost_us = sp->effective_hop_cost_us();
         ns.accepted_prefixes_v4 = sp->adj_in_v4_count;
@@ -3527,6 +4443,9 @@ std::vector<NeighborStatusSnapshot> BgpEngine::neighbor_snapshots() const {
         ns.notifications_received = sp->notifications_received;
         ns.treat_as_withdraw_count = sp->treat_as_withdraw_count;
         ns.attribute_discard_count = sp->attribute_discard_count;
+        ns.route_leaks_rejected = sp->route_leaks_rejected;
+        ns.policy_rejects_in = sp->policy_rejects_in;
+        ns.policy_rejects_out = sp->policy_rejects_out;
         out.push_back(std::move(ns));
     }
     return out;
@@ -3542,6 +4461,11 @@ std::vector<LocRibEntrySnapshot> BgpEngine::loc_rib_snapshot() const {
         e.disposition = rc.disposition;
         e.source_neighbor = rc.source_neighbor_id;
         e.egress_link = rc.egress_link_name;
+        if (const auto eit = ecmp_links_rib_.find(pfx); eit != ecmp_links_rib_.end()) {
+            e.ecmp_links = eit->second;
+        } else if (!rc.egress_link_name.empty()) {
+            e.ecmp_links = {rc.egress_link_name};
+        }
         e.next_hop = rc.is_local_origin ? std::nullopt
                                         : std::optional<ip_stack::IpAddr>(rc.original_next_hop);
         e.local_pref = rc.local_pref;
@@ -3549,6 +4473,7 @@ std::vector<LocRibEntrySnapshot> BgpEngine::loc_rib_snapshot() const {
         e.as_path_len = rc.as_path_len;
         e.origin = rc.origin;
         e.med = rc.med;
+        e.otc = rc.otc;
         e.from_ebgp = rc.from_ebgp;
         out.push_back(std::move(e));
     }

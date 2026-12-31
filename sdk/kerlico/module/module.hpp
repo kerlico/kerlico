@@ -108,6 +108,7 @@ struct LinkDefaults {
 
 using LinkDialFn = std::function<DialedLinkStream(const std::string& pinned_endpoint,
                                                   std::string& error)>;
+using LinkAcceptFn = std::function<std::shared_ptr<InboundStream>(std::string& error)>;
 
 /// Duplex reliable in-band BGP byte stream carried over a PeerLink's control slot.
 class BgpByteChannel {
@@ -160,8 +161,11 @@ struct LinkSpec {
     uint32_t probe_timeout_ms{0};
     uint32_t fast_failover_ms{0};
     bool fast_failover_explicit{false};
+    bool p2p_enabled{false};
     json settings;
     LinkDialFn dial;
+    LinkAcceptFn accept;
+    std::function<void()> cancel_io;
 };
 
 struct ProtocolModule {

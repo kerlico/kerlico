@@ -2880,17 +2880,24 @@ DialedLinkStream Outbound::dial_direct_tcp_stream(const std::string& host, uint1
     }
 
     std::vector<std::string> candidates;
+    size_t v6_prefix_count = 0;
+    auto resolver = dns();
     int literal_fam = dns_wire::ip_literal_family(target);
     if (literal_fam == 4 || literal_fam == 6) {
         candidates.push_back(target);
     } else {
-        auto resolver = dns();
         ResolvedAddresses resolved =
             resolver ? resolver->resolve(target) : DnsResolver{}.resolve(target);
-        candidates = resolved.all();
+        // Prefer IPv6 before IPv4 for direct router PeerLink dials (e.g. dual-stack DDNS where
+        // IPv6 is Global Unicast and IPv4 is behind CGNAT), with fast fallback if IPv6 fails.
+        candidates.reserve(resolved.v6.size() + resolved.v4.size());
+        candidates.insert(candidates.end(), resolved.v6.begin(), resolved.v6.end());
+        v6_prefix_count = (!resolved.v6.empty() && !resolved.v4.empty()) ? resolved.v6.size() : 0;
+        candidates.insert(candidates.end(), resolved.v4.begin(), resolved.v4.end());
     }
 
-    for (const auto& ip : candidates) {
+    for (size_t idx = 0; idx < candidates.size(); ++idx) {
+        const auto& ip = candidates[idx];
         sockaddr_storage ss{};
         socklen_t ss_len = 0;
         int family = 0;
@@ -2924,8 +2931,9 @@ DialedLinkStream Outbound::dial_direct_tcp_stream(const std::string& host, uint1
             (void)::setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
         }
 #endif
+        const int attempt_timeout_ms = (idx < v6_prefix_count) ? 2500 : kConnectTimeoutMs;
         if (!connect_tcp_nonblocking(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len,
-                                     kConnectTimeoutMs)) {
+                                     attempt_timeout_ms)) {
             ::close(fd);
             continue;
         }
@@ -2939,6 +2947,9 @@ DialedLinkStream Outbound::dial_direct_tcp_stream(const std::string& host, uint1
                                 CarrierSharing::Dedicated};
     }
 
+    if (literal_fam == 0 && resolver) {
+        resolver->invalidate(target);
+    }
     error = "direct link dial failed";
     return {};
 }

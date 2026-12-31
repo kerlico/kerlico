@@ -180,7 +180,14 @@ struct CommonNeighborFields {
     uint16_t hold_time_sec{0};
     uint32_t max_prefixes{2000};
     uint32_t local_pref{100};
+    bool local_pref_explicit{false};
+    std::optional<std::string> local_role;
+    bool strict_role{false};
     bool route_reflector_client{false};
+    bgp::BgpAddPathMode add_path{bgp::BgpAddPathMode::None};
+    uint32_t add_path_max{4};
+    std::optional<std::vector<bgp::RouteMapRule>> import_policy;
+    std::optional<std::vector<bgp::RouteMapRule>> export_policy;
     bool aigp{false};
     bool telemetry_routing{false};
     bool strict_rpf{false};
@@ -189,9 +196,12 @@ struct CommonNeighborFields {
     std::optional<std::string> next_hop_v6;
 };
 
-bool parse_common_bgp_neighbor(const json& obj, uint16_t default_keepalive,
-                               uint16_t default_hold, const std::string& label,
-                               CommonNeighborFields& out, std::string& error) {
+bool parse_common_bgp_neighbor(
+    const json& obj, uint32_t local_asn,
+    const std::map<std::string, std::vector<bgp::RouteMapRule>>& named_maps,
+    uint16_t default_keepalive, uint16_t default_hold,
+    const std::string& label, CommonNeighborFields& out,
+    std::string& error) {
     if (!obj.contains("remoteAsn")) {
         error = label + " missing remoteAsn";
         return false;
@@ -272,6 +282,34 @@ bool parse_common_bgp_neighbor(const json& obj, uint16_t default_keepalive,
             return false;
         }
         out.local_pref = static_cast<uint32_t>(lp);
+        out.local_pref_explicit = true;
+    }
+
+    if (obj.contains("localRole")) {
+        if (!obj["localRole"].is_string()) {
+            error = label + " has non-string localRole";
+            return false;
+        }
+        const std::string role = obj["localRole"].get<std::string>();
+        uint32_t role_default_lp = 100;
+        if (role == "provider" || role == "rs") {
+            role_default_lp = 150;
+        } else if (role == "peer" || role == "rs-client") {
+            role_default_lp = 100;
+        } else if (role == "customer") {
+            role_default_lp = 50;
+        } else {
+            error = label + " has unknown localRole " + role;
+            return false;
+        }
+        if (out.remote_asn == local_asn) {
+            error = label + " localRole requires an eBGP neighbor (remoteAsn != asn)";
+            return false;
+        }
+        out.local_role = role;
+        if (!out.local_pref_explicit) {
+            out.local_pref = role_default_lp;
+        }
     }
 
     auto read_bool_opt = [&](const char* key, bool& dst) -> bool {
@@ -283,7 +321,48 @@ bool parse_common_bgp_neighbor(const json& obj, uint16_t default_keepalive,
         dst = obj[key].get<bool>();
         return true;
     };
+    if (!read_bool_opt("strictRole", out.strict_role)) return false;
+    if (out.strict_role && !out.local_role.has_value()) {
+        error = label + " strictRole requires localRole";
+        return false;
+    }
     if (!read_bool_opt("routeReflectorClient", out.route_reflector_client)) return false;
+    if (obj.contains("addPath")) {
+        if (!obj["addPath"].is_string()) {
+            error = label + " has non-string addPath";
+            return false;
+        }
+        auto ap = bgp::parse_bgp_add_path_mode(obj["addPath"].get<std::string>());
+        if (!ap.has_value()) {
+            error = label + " has bad addPath";
+            return false;
+        }
+        out.add_path = *ap;
+    }
+    if (obj.contains("addPathMax")) {
+        uint64_t apm = 0;
+        if (!read_u64_strict(obj["addPathMax"], apm) || apm < 1 || apm > 64) {
+            error = label + " has bad addPathMax (expected 1..64)";
+            return false;
+        }
+        out.add_path_max = static_cast<uint32_t>(apm);
+    }
+    if (obj.contains("importPolicy")) {
+        std::string perr;
+        if (!bgp::resolve_neighbor_policy_json(obj["importPolicy"], named_maps,
+                                               out.import_policy, perr)) {
+            error = label + " importPolicy: " + perr;
+            return false;
+        }
+    }
+    if (obj.contains("exportPolicy")) {
+        std::string perr;
+        if (!bgp::resolve_neighbor_policy_json(obj["exportPolicy"], named_maps,
+                                               out.export_policy, perr)) {
+            error = label + " exportPolicy: " + perr;
+            return false;
+        }
+    }
     if (!read_bool_opt("aigp", out.aigp)) return false;
     if (!read_bool_opt("telemetryRouting", out.telemetry_routing)) return false;
     if (!read_bool_opt("strictRpf", out.strict_rpf)) return false;
@@ -485,6 +564,76 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
         }
         api.port = static_cast<uint16_t>(p);
         config.api = std::move(api);
+    }
+
+    // Optional opt-in upstream P2P hole-punch rendezvous broker (`p2pAssist`).
+    if (root.contains("p2pAssist")) {
+        if (!root["p2pAssist"].is_object()) {
+            error = "p2pAssist is not a JSON object";
+            return std::nullopt;
+        }
+        const auto& pa = root["p2pAssist"];
+        static const std::set<std::string> kAllowedAssistKeys = {
+            "enabled", "listen", "port", "secretFile", "waitLeaseMs", "dualStack",
+        };
+        for (auto it = pa.begin(); it != pa.end(); ++it) {
+            if (kAllowedAssistKeys.count(it.key()) == 0) {
+                error = "unknown key in p2pAssist: " + it.key();
+                return std::nullopt;
+            }
+        }
+        P2pAssistConfig acfg;
+        if (pa.contains("enabled")) {
+            if (!pa["enabled"].is_boolean()) {
+                error = "p2pAssist enabled must be boolean";
+                return std::nullopt;
+            }
+            acfg.enabled = pa["enabled"].get<bool>();
+        }
+        if (pa.contains("listen")) {
+            if (!pa["listen"].is_string() || dns_wire::ip_literal_family(pa["listen"].get<std::string>()) == 0) {
+                error = "bad p2pAssist listen address";
+                return std::nullopt;
+            }
+            acfg.listen = pa["listen"].get<std::string>();
+        }
+        if (pa.contains("port")) {
+            uint64_t p = 0;
+            if (!read_u64_strict(pa["port"], p) || p == 0 || p > 65535) {
+                error = "bad p2pAssist port";
+                return std::nullopt;
+            }
+            acfg.port = static_cast<uint16_t>(p);
+        }
+        if (pa.contains("secretFile")) {
+            if (!pa["secretFile"].is_string() || pa["secretFile"].get<std::string>().empty()) {
+                error = "bad p2pAssist secretFile";
+                return std::nullopt;
+            }
+            acfg.secret_file = pa["secretFile"].get<std::string>();
+        }
+        if (pa.contains("waitLeaseMs")) {
+            uint64_t wl = 0;
+            if (!read_u64_strict(pa["waitLeaseMs"], wl) || wl < 500 || wl > 60000) {
+                error = "bad p2pAssist waitLeaseMs (expected 500..60000)";
+                return std::nullopt;
+            }
+            acfg.wait_lease_ms = static_cast<uint32_t>(wl);
+        }
+        if (pa.contains("dualStack")) {
+            if (!pa["dualStack"].is_boolean()) {
+                error = "p2pAssist dualStack must be boolean";
+                return std::nullopt;
+            }
+            acfg.dual_stack = pa["dualStack"].get<bool>();
+        }
+        if (acfg.enabled) {
+            if (!pa.contains("listen") || acfg.port == 0 || acfg.secret_file.empty()) {
+                error = "enabled p2pAssist requires listen, port, and secretFile";
+                return std::nullopt;
+            }
+        }
+        config.p2p_assist = std::move(acfg);
     }
 
     // Nodes (`"inbounds": []` is valid for landing-only or link-only servers).
@@ -704,6 +853,33 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             existing_binds.push_back(std::move(*b));
         }
     }
+    if (config.p2p_assist.has_value() && config.p2p_assist->enabled) {
+        auto check_and_add_assist_bind = [&](const std::string& ip) -> bool {
+            auto b = make_canonical_bind(ip, config.p2p_assist->port);
+            if (!b.has_value()) {
+                error = "bad p2pAssist listen address";
+                return false;
+            }
+            for (const auto& prev : existing_binds) {
+                if (tcp_binds_collide(*b, prev)) {
+                    error = "p2pAssist collides with existing listener on " +
+                            config.p2p_assist->listen + ":" +
+                            std::to_string(config.p2p_assist->port);
+                    return false;
+                }
+            }
+            existing_binds.push_back(std::move(*b));
+            return true;
+        };
+        if (!check_and_add_assist_bind(config.p2p_assist->listen)) {
+            return std::nullopt;
+        }
+        if (config.p2p_assist->listen == "::" && config.p2p_assist->dual_stack) {
+            if (!check_and_add_assist_bind("0.0.0.0")) {
+                return std::nullopt;
+            }
+        }
+    }
 
     // Optional peer-link definitions (`links.<name>`).
     std::set<std::string> link_names;
@@ -753,86 +929,347 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 return std::nullopt;
             }
 
-            uint64_t lport = 0;
-            if (!item.contains("port") || !read_u64_strict(item["port"], lport) ||
-                lport == 0 || lport > 65535) {
-                error = "link " + name + " has bad port";
-                return std::nullopt;
+            json parsed_settings = json::object();
+            if (item.contains("settings")) {
+                if (!item["settings"].is_object()) {
+                    error = "link " + name + " has non-object settings";
+                    return std::nullopt;
+                }
+                parsed_settings = item["settings"];
+                link.settings_json = parsed_settings.dump();
             }
-            link.port = static_cast<uint16_t>(lport);
 
-            if (link.mode == LinkMode::Dial) {
-                if (item.contains("listen")) {
-                    error = "dial link " + name + " cannot set listen";
+            if (item.contains("p2p")) {
+                if (!item["p2p"].is_object()) {
+                    error = "link " + name + " has non-object p2p";
                     return std::nullopt;
                 }
-                if (!item.contains("address") || !item["address"].is_string() ||
-                    item["address"].get<std::string>().empty()) {
-                    error = "dial link " + name + " needs address";
-                    return std::nullopt;
-                }
-                link.address = item["address"].get<std::string>();
-
-                if (item.contains("via")) {
-                    if (!item["via"].is_string()) {
-                        error = "link " + name + " has non-string via";
+                const auto& jp = item["p2p"];
+                static const std::set<std::string> kAllowedLinkP2pKeys = {
+                    "enabled", "assistAddress", "assistPort", "secretFile",
+                    "rendezvousId", "bindAddress", "bindPort",
+                    "enableIpv6", "bindAddressV6", "bindPortV6", "mappedEndpoints",
+                    "punchTimeoutMs", "maxFailures", "cooldownMs", "directFallback",
+                };
+                for (auto pit = jp.begin(); pit != jp.end(); ++pit) {
+                    if (kAllowedLinkP2pKeys.count(pit.key()) == 0) {
+                        error = "link " + name + " p2p has unknown key " + pit.key();
                         return std::nullopt;
                     }
-                    const std::string via = item["via"].get<std::string>();
-                    if (via == "landing") {
-                        if (!config.default_landing_policy.has_value()) {
-                            error =
-                                "link " + name + " uses bare landing without defaultLandingPolicy";
+                }
+                LinkP2pConfig pcfg;
+                pcfg.enabled = true;
+                if (jp.contains("enabled")) {
+                    if (!jp["enabled"].is_boolean()) {
+                        error = "link " + name + " p2p enabled must be boolean";
+                        return std::nullopt;
+                    }
+                    pcfg.enabled = jp["enabled"].get<bool>();
+                }
+                if (jp.contains("assistAddress")) {
+                    if (!jp["assistAddress"].is_string() ||
+                        jp["assistAddress"].get<std::string>().empty()) {
+                        error = "link " + name + " p2p has bad assistAddress";
+                        return std::nullopt;
+                    }
+                    pcfg.assist_address = jp["assistAddress"].get<std::string>();
+                }
+                if (jp.contains("assistPort")) {
+                    uint64_t ap = 0;
+                    if (!read_u64_strict(jp["assistPort"], ap) || ap == 0 || ap > 65535) {
+                        error = "link " + name + " p2p has bad assistPort";
+                        return std::nullopt;
+                    }
+                    pcfg.assist_port = static_cast<uint16_t>(ap);
+                }
+                if (jp.contains("secretFile")) {
+                    if (!jp["secretFile"].is_string() ||
+                        jp["secretFile"].get<std::string>().empty()) {
+                        error = "link " + name + " p2p has bad secretFile";
+                        return std::nullopt;
+                    }
+                    pcfg.secret_file = jp["secretFile"].get<std::string>();
+                }
+                if (jp.contains("rendezvousId")) {
+                    if (!jp["rendezvousId"].is_string()) {
+                        error = "link " + name + " p2p rendezvousId must be string";
+                        return std::nullopt;
+                    }
+                    pcfg.rendezvous_id_hex = jp["rendezvousId"].get<std::string>();
+                } else if (parsed_settings.contains("linkId") &&
+                           parsed_settings["linkId"].is_string()) {
+                    pcfg.rendezvous_id_hex = parsed_settings["linkId"].get<std::string>();
+                }
+                if (jp.contains("bindAddress")) {
+                    if (!jp["bindAddress"].is_string() ||
+                        dns_wire::ip_literal_family(jp["bindAddress"].get<std::string>()) == 0) {
+                        error = "link " + name + " p2p has bad bindAddress";
+                        return std::nullopt;
+                    }
+                    pcfg.bind_address = jp["bindAddress"].get<std::string>();
+                }
+                if (jp.contains("bindPort")) {
+                    uint64_t bp = 0;
+                    if (!read_u64_strict(jp["bindPort"], bp) || bp > 65535) {
+                        error = "link " + name + " p2p has bad bindPort";
+                        return std::nullopt;
+                    }
+                    pcfg.bind_port = static_cast<uint16_t>(bp);
+                }
+                if (jp.contains("enableIpv6")) {
+                    if (!jp["enableIpv6"].is_boolean()) {
+                        error = "link " + name + " p2p enableIpv6 must be boolean";
+                        return std::nullopt;
+                    }
+                    pcfg.enable_ipv6 = jp["enableIpv6"].get<bool>();
+                }
+                if (jp.contains("bindAddressV6")) {
+                    if (!jp["bindAddressV6"].is_string() ||
+                        dns_wire::ip_literal_family(jp["bindAddressV6"].get<std::string>()) != 6) {
+                        error = "link " + name + " p2p has bad bindAddressV6 (expected IPv6 literal)";
+                        return std::nullopt;
+                    }
+                    pcfg.bind_address_v6 = jp["bindAddressV6"].get<std::string>();
+                }
+                if (jp.contains("bindPortV6")) {
+                    uint64_t bp6 = 0;
+                    if (!read_u64_strict(jp["bindPortV6"], bp6) || bp6 > 65535) {
+                        error = "link " + name + " p2p has bad bindPortV6";
+                        return std::nullopt;
+                    }
+                    pcfg.bind_port_v6 = static_cast<uint16_t>(bp6);
+                }
+                if (jp.contains("mappedEndpoints")) {
+                    if (!jp["mappedEndpoints"].is_array() ||
+                        jp["mappedEndpoints"].size() > kMaxP2pMappedEndpoints) {
+                        error = "link " + name +
+                                " p2p mappedEndpoints must be an array of at most 4 host:port entries";
+                        return std::nullopt;
+                    }
+                    for (const auto& entry : jp["mappedEndpoints"]) {
+                        if (!entry.is_string()) {
+                            error = "link " + name + " p2p mappedEndpoints entry must be string";
                             return std::nullopt;
                         }
-                    } else if (via.rfind("landing:", 0) == 0) {
-                        const std::string target = via.substr(8);
-                        if (target.empty() ||
-                            (endpoint_names.count(target) == 0 &&
-                             policy_names.count(target) == 0)) {
-                            error = "link " + name + " names unknown landing " + target;
+                        const std::string mep = entry.get<std::string>();
+                        std::string mhost;
+                        uint16_t mport = 0;
+                        if (!split_p2p_endpoint_host_port(mep, mhost, mport)) {
+                            error = "link " + name + " p2p has invalid mappedEndpoints entry " + mep;
                             return std::nullopt;
+                        }
+                        pcfg.mapped_endpoints.push_back(mep);
+                    }
+                }
+                if (jp.contains("punchTimeoutMs")) {
+                    uint64_t pt = 0;
+                    if (!read_u64_strict(jp["punchTimeoutMs"], pt) || pt < 500 || pt > 30000) {
+                        error = "link " + name + " p2p punchTimeoutMs must be in 500..30000";
+                        return std::nullopt;
+                    }
+                    pcfg.punch_timeout_ms = static_cast<uint32_t>(pt);
+                }
+                if (jp.contains("maxFailures")) {
+                    uint64_t mf = 0;
+                    if (!read_u64_strict(jp["maxFailures"], mf) || mf > 1000) {
+                        error = "link " + name + " p2p maxFailures must be in 0..1000";
+                        return std::nullopt;
+                    }
+                    pcfg.max_consecutive_failures = static_cast<uint32_t>(mf);
+                }
+                if (jp.contains("cooldownMs")) {
+                    uint64_t cd = 0;
+                    if (!read_u64_strict(jp["cooldownMs"], cd) || cd < 500 || cd > 3600000) {
+                        error = "link " + name + " p2p cooldownMs must be in 500..3600000";
+                        return std::nullopt;
+                    }
+                    pcfg.cooldown_ms = static_cast<uint32_t>(cd);
+                }
+                if (jp.contains("directFallback")) {
+                    if (!jp["directFallback"].is_boolean()) {
+                        error = "link " + name + " p2p directFallback must be boolean";
+                        return std::nullopt;
+                    }
+                    pcfg.direct_fallback = jp["directFallback"].get<bool>();
+                }
+                if (pcfg.enabled) {
+                    std::array<uint8_t, 16> tmp_rid{};
+                    if (pcfg.assist_address.empty() || pcfg.assist_port == 0 ||
+                        pcfg.secret_file.empty()) {
+                        error = "link " + name +
+                                " enabled p2p requires assistAddress, assistPort, and secretFile";
+                        return std::nullopt;
+                    }
+                    if (!parse_p2p_rendezvous_id_hex(pcfg.rendezvous_id_hex, tmp_rid)) {
+                        error = "link " + name +
+                                " p2p requires a 32-character hex rendezvousId (or settings.linkId)";
+                        return std::nullopt;
+                    }
+                }
+                link.p2p = std::move(pcfg);
+            }
+
+            const bool p2p_active = link.p2p.has_value() && link.p2p->enabled;
+
+            if (p2p_active) {
+                if (item.contains("via")) {
+                    error = "p2p link " + name + " cannot set via";
+                    return std::nullopt;
+                }
+                if (item.contains("port")) {
+                    uint64_t lport = 0;
+                    if (!read_u64_strict(item["port"], lport) || lport > 65535 ||
+                        (link.mode == LinkMode::Dial && lport == 0)) {
+                        error = "link " + name + " has bad port";
+                        return std::nullopt;
+                    }
+                    link.port = static_cast<uint16_t>(lport);
+                }
+                if (link.mode == LinkMode::Dial) {
+                    if (item.contains("listen")) {
+                        error = "dial link " + name + " cannot set listen";
+                        return std::nullopt;
+                    }
+                    if (item.contains("address")) {
+                        if (!item["address"].is_string() ||
+                            item["address"].get<std::string>().empty()) {
+                            error = "dial link " + name + " has bad address";
+                            return std::nullopt;
+                        }
+                        link.address = item["address"].get<std::string>();
+                    }
+                    if (link.address.empty() != (link.port == 0)) {
+                        error = "p2p dial link " + name +
+                                " fallback requires both address and nonzero port (or neither)";
+                        return std::nullopt;
+                    }
+                } else {
+                    if (item.contains("address")) {
+                        error = "listen link " + name + " cannot set address";
+                        return std::nullopt;
+                    }
+                    if (item.contains("listen")) {
+                        if (!item["listen"].is_string() ||
+                            dns_wire::ip_literal_family(item["listen"].get<std::string>()) == 0) {
+                            error = "listen link " + name + " has bad listen address";
+                            return std::nullopt;
+                        }
+                        link.listen = item["listen"].get<std::string>();
+                        if (link.p2p->bind_address.empty()) {
+                            link.p2p->bind_address = link.listen;
                         }
                     } else {
-                        error = "link " + name + " has bad via " + via;
-                        return std::nullopt;
+                        link.listen = link.p2p->bind_address.empty() ? "0.0.0.0"
+                                                                     : link.p2p->bind_address;
                     }
-                    link.via = via;
+                    if (link.port != 0 && link.p2p->bind_port == 0) {
+                        link.p2p->bind_port = link.port;
+                    }
+                    if (link.p2p->bind_port != 0) {
+                        auto bind = make_canonical_bind(link.listen, link.p2p->bind_port);
+                        if (!bind.has_value()) {
+                            error = "listen link " + name + " has bad listen address " + link.listen;
+                            return std::nullopt;
+                        }
+                        for (const auto& prev : link_binds) {
+                            if (tcp_binds_collide(*bind, prev)) {
+                                error = "listen link " + name + " collides on " + link.listen +
+                                        ":" + std::to_string(link.p2p->bind_port);
+                                return std::nullopt;
+                            }
+                        }
+                        for (const auto& prev : existing_binds) {
+                            if (tcp_binds_collide(*bind, prev)) {
+                                error = "listen link " + name + " collides with listener on " +
+                                        link.listen + ":" + std::to_string(link.p2p->bind_port);
+                                return std::nullopt;
+                            }
+                        }
+                        link_binds.push_back(std::move(*bind));
+                    }
                 }
             } else {
-                if (item.contains("address")) {
-                    error = "listen link " + name + " cannot set address";
+                uint64_t lport = 0;
+                if (!item.contains("port") || !read_u64_strict(item["port"], lport) ||
+                    lport == 0 || lport > 65535) {
+                    error = "link " + name + " has bad port";
                     return std::nullopt;
                 }
-                if (item.contains("via")) {
-                    error = "listen link " + name + " cannot set via";
-                    return std::nullopt;
-                }
-                if (!item.contains("listen") || !item["listen"].is_string()) {
-                    error = "listen link " + name + " needs listen";
-                    return std::nullopt;
-                }
-                link.listen = item["listen"].get<std::string>();
-                auto bind = make_canonical_bind(link.listen, link.port);
-                if (!bind.has_value()) {
-                    error = "listen link " + name + " has bad listen address " + link.listen;
-                    return std::nullopt;
-                }
-                for (const auto& prev : link_binds) {
-                    if (tcp_binds_collide(*bind, prev)) {
-                        error = "listen link " + name + " collides on " + link.listen + ":" +
-                                std::to_string(link.port);
+                link.port = static_cast<uint16_t>(lport);
+
+                if (link.mode == LinkMode::Dial) {
+                    if (item.contains("listen")) {
+                        error = "dial link " + name + " cannot set listen";
                         return std::nullopt;
                     }
-                }
-                for (const auto& prev : existing_binds) {
-                    if (tcp_binds_collide(*bind, prev)) {
-                        error = "listen link " + name + " collides with listener on " +
-                                link.listen + ":" + std::to_string(link.port);
+                    if (!item.contains("address") || !item["address"].is_string() ||
+                        item["address"].get<std::string>().empty()) {
+                        error = "dial link " + name + " needs address";
                         return std::nullopt;
                     }
+                    link.address = item["address"].get<std::string>();
+
+                    if (item.contains("via")) {
+                        if (!item["via"].is_string()) {
+                            error = "link " + name + " has non-string via";
+                            return std::nullopt;
+                        }
+                        const std::string via = item["via"].get<std::string>();
+                        if (via == "landing") {
+                            if (!config.default_landing_policy.has_value()) {
+                                error = "link " + name +
+                                        " uses bare landing without defaultLandingPolicy";
+                                return std::nullopt;
+                            }
+                        } else if (via.rfind("landing:", 0) == 0) {
+                            const std::string target = via.substr(8);
+                            if (target.empty() ||
+                                (endpoint_names.count(target) == 0 &&
+                                 policy_names.count(target) == 0)) {
+                                error = "link " + name + " names unknown landing " + target;
+                                return std::nullopt;
+                            }
+                        } else {
+                            error = "link " + name + " has bad via " + via;
+                            return std::nullopt;
+                        }
+                        link.via = via;
+                    }
+                } else {
+                    if (item.contains("address")) {
+                        error = "listen link " + name + " cannot set address";
+                        return std::nullopt;
+                    }
+                    if (item.contains("via")) {
+                        error = "listen link " + name + " cannot set via";
+                        return std::nullopt;
+                    }
+                    if (!item.contains("listen") || !item["listen"].is_string()) {
+                        error = "listen link " + name + " needs listen";
+                        return std::nullopt;
+                    }
+                    link.listen = item["listen"].get<std::string>();
+                    auto bind = make_canonical_bind(link.listen, link.port);
+                    if (!bind.has_value()) {
+                        error = "listen link " + name + " has bad listen address " + link.listen;
+                        return std::nullopt;
+                    }
+                    for (const auto& prev : link_binds) {
+                        if (tcp_binds_collide(*bind, prev)) {
+                            error = "listen link " + name + " collides on " + link.listen + ":" +
+                                    std::to_string(link.port);
+                            return std::nullopt;
+                        }
+                    }
+                    for (const auto& prev : existing_binds) {
+                        if (tcp_binds_collide(*bind, prev)) {
+                            error = "listen link " + name + " collides with listener on " +
+                                    link.listen + ":" + std::to_string(link.port);
+                            return std::nullopt;
+                        }
+                    }
+                    link_binds.push_back(std::move(*bind));
                 }
-                link_binds.push_back(std::move(*bind));
             }
 
             if (item.contains("streams")) {
@@ -890,14 +1327,6 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 link.fast_failover_explicit = true;
             }
 
-            if (item.contains("settings")) {
-                if (!item["settings"].is_object()) {
-                    error = "link " + name + " has non-object settings";
-                    return std::nullopt;
-                }
-                link.settings_json = item["settings"].dump();
-            }
-
             config.links.push_back(std::move(link));
         }
     }
@@ -925,6 +1354,35 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             return std::nullopt;
         }
         bgp.router_id = bgp_obj["routerId"].get<std::string>();
+
+        if (bgp_obj.contains("maxPaths")) {
+            uint64_t mp = 0;
+            if (!read_u64_strict(bgp_obj["maxPaths"], mp) || mp < 1 || mp > 64) {
+                error = "bad bgp maxPaths (expected 1..64)";
+                return std::nullopt;
+            }
+            bgp.max_paths = static_cast<uint32_t>(mp);
+        }
+
+        if (bgp_obj.contains("routeMaps")) {
+            if (!bgp_obj["routeMaps"].is_object()) {
+                error = "bgp routeMaps must be a JSON object";
+                return std::nullopt;
+            }
+            for (auto it = bgp_obj["routeMaps"].begin(); it != bgp_obj["routeMaps"].end(); ++it) {
+                if (it.key().empty()) {
+                    error = "bgp routeMaps name cannot be empty";
+                    return std::nullopt;
+                }
+                std::vector<bgp::RouteMapRule> rules;
+                std::string rerr;
+                if (!bgp::parse_route_map_rule_array(it.value(), rules, rerr)) {
+                    error = "bgp routeMaps." + it.key() + ": " + rerr;
+                    return std::nullopt;
+                }
+                bgp.route_maps.emplace(it.key(), std::move(rules));
+            }
+        }
 
         if (bgp_obj.contains("tun")) {
             if (!bgp_obj["tun"].is_object()) {
@@ -1038,7 +1496,8 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 }
 
                 CommonNeighborFields common;
-                if (!parse_common_bgp_neighbor(nbr_item, /*default_keepalive=*/0,
+                if (!parse_common_bgp_neighbor(nbr_item, bgp.asn, bgp.route_maps,
+                                               /*default_keepalive=*/0,
                                                /*default_hold=*/0,
                                                "bgp neighbor " + link_ref, common, error)) {
                     return std::nullopt;
@@ -1053,7 +1512,14 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 nbr.hold_time_sec = common.hold_time_sec;
                 nbr.max_prefixes = common.max_prefixes;
                 nbr.local_pref = common.local_pref;
+                nbr.local_pref_explicit = common.local_pref_explicit;
+                nbr.local_role = std::move(common.local_role);
+                nbr.strict_role = common.strict_role;
                 nbr.route_reflector_client = common.route_reflector_client;
+                nbr.add_path = common.add_path;
+                nbr.add_path_max = common.add_path_max;
+                nbr.import_policy = std::move(common.import_policy);
+                nbr.export_policy = std::move(common.export_policy);
                 nbr.aigp = common.aigp;
                 nbr.telemetry_routing = common.telemetry_routing;
                 nbr.strict_rpf = common.strict_rpf;
@@ -1153,7 +1619,8 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 }
 
                 CommonNeighborFields common;
-                if (!parse_common_bgp_neighbor(ext_item, /*default_keepalive=*/60,
+                if (!parse_common_bgp_neighbor(ext_item, bgp.asn, bgp.route_maps,
+                                               /*default_keepalive=*/60,
                                                /*default_hold=*/180,
                                                "bgp externalNeighbor " + addr, common, error)) {
                     return std::nullopt;
@@ -1170,7 +1637,14 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 ext.hold_time_sec = common.hold_time_sec;
                 ext.max_prefixes = common.max_prefixes;
                 ext.local_pref = common.local_pref;
+                ext.local_pref_explicit = common.local_pref_explicit;
+                ext.local_role = std::move(common.local_role);
+                ext.strict_role = common.strict_role;
                 ext.route_reflector_client = common.route_reflector_client;
+                ext.add_path = common.add_path;
+                ext.add_path_max = common.add_path_max;
+                ext.import_policy = std::move(common.import_policy);
+                ext.export_policy = std::move(common.export_policy);
                 ext.aigp = common.aigp;
                 ext.telemetry_routing = common.telemetry_routing;
                 ext.strict_rpf = common.strict_rpf;

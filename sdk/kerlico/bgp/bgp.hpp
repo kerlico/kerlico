@@ -1,7 +1,8 @@
 #pragma once
 
 /// MP-BGP (`RFC 4271`, `RFC 4760`, `RFC 5492`, `RFC 6793`, `RFC 8950`, `RFC 8654`,
-/// `RFC 4456`, `RFC 7311`, `RFC 7606`, Capability `71`) speaker and `OverlayRouter`.
+/// `RFC 4456`, `RFC 7311`, `RFC 7606`, `RFC 7911`, `RFC 8092`, `RFC 9234`, `RFC 1997`,
+/// `RFC 3765`, Capability `71`) speaker and `OverlayRouter`.
 
 #include "kerlico/bgp/bgp_config.hpp"
 #include "kerlico/bgp/fib.hpp"
@@ -37,6 +38,18 @@ inline constexpr uint16_t kAfiIpv4 = 1;
 inline constexpr uint16_t kAfiIpv6 = 2;
 inline constexpr uint8_t kSafiUnicast = 1;
 
+// RFC 9234 §4.2 / §7: OPEN Message Error subcode for Role Mismatch.
+inline constexpr uint8_t kBgpOpenSubcodeRoleMismatch = 11;
+
+struct BgpNlriEntry {
+    uint32_t path_id{0};
+    ip_stack::IpCidr prefix{};
+
+    bool operator==(const BgpNlriEntry& o) const noexcept {
+        return path_id == o.path_id && prefix == o.prefix;
+    }
+};
+
 enum class BgpMessageType : uint8_t {
     Open = 1,
     Update = 2,
@@ -62,12 +75,16 @@ enum class BgpFsmState : uint8_t {
 };
 
 struct BgpCapabilities {
-    bool mp_ipv4_unicast{true};              // Code 1: AFI=1, SAFI=1
-    bool mp_ipv6_unicast{true};              // Code 1: AFI=2, SAFI=1
-    bool ext_nexthop_ipv4_via_ipv6{true};    // Code 5: RFC 8950 (1, 1, 2)
-    bool extended_message{true};             // Code 6: RFC 8654
-    std::optional<uint32_t> four_octet_asn;  // Code 65: RFC 6793
-    bool link_local_nexthop{true};           // Code 71: Link-Local Next Hop
+    bool mp_ipv4_unicast{true};                          // Code 1: AFI=1, SAFI=1
+    bool mp_ipv6_unicast{true};                          // Code 1: AFI=2, SAFI=1
+    bool ext_nexthop_ipv4_via_ipv6{true};                // Code 5: RFC 8950 (1, 1, 2)
+    bool extended_message{true};                         // Code 6: RFC 8654
+    std::optional<BgpRole> bgp_role;                     // Code 9: RFC 9234 (known 0..4)
+    std::optional<uint8_t> bgp_role_raw;                 // Code 9: raw wire octet in OPEN
+    std::optional<uint32_t> four_octet_asn;              // Code 65: RFC 6793
+    BgpAddPathMode add_path_ipv4{BgpAddPathMode::None};  // Code 69: RFC 7911 AFI=1, SAFI=1
+    BgpAddPathMode add_path_ipv6{BgpAddPathMode::None};  // Code 69: RFC 7911 AFI=2, SAFI=1
+    bool link_local_nexthop{true};                       // Code 71: Link-Local Next Hop
 };
 
 struct BgpOpenMessage {
@@ -82,11 +99,6 @@ struct BgpOpenMessage {
     }
 };
 
-struct BgpAsPathSegment {
-    uint8_t segment_type{2};  // 1 = AS_SET, 2 = AS_SEQUENCE
-    std::vector<uint32_t> asns;
-};
-
 uint32_t compute_as_path_length(const std::vector<BgpAsPathSegment>& segments) noexcept;
 bool as_path_contains(const std::vector<BgpAsPathSegment>& segments, uint32_t target_asn) noexcept;
 std::optional<uint32_t> first_neighbor_as(const std::vector<BgpAsPathSegment>& segments) noexcept;
@@ -95,6 +107,8 @@ struct BgpSessionEncodeParams {
     bool is_ebgp{true};
     bool four_byte_asn{true};
     bool extended_message{false};
+    bool add_path_ipv4{false};  // RFC 7911 4-octet Path Identifier active for AFI=1, SAFI=1
+    bool add_path_ipv6{false};  // RFC 7911 4-octet Path Identifier active for AFI=2, SAFI=1
 };
 
 struct BgpUpdateAttributes {
@@ -106,15 +120,21 @@ struct BgpUpdateAttributes {
     bool atomic_aggregate{false};
     std::optional<std::pair<uint32_t, ip_stack::IpAddr>> aggregator;
     std::vector<uint32_t> communities;
+    std::vector<BgpLargeCommunity> large_communities;  // Code 32: RFC 8092
+    std::optional<uint32_t> otc;                       // Code 35: RFC 9234 Only to Customer
     std::optional<ip_stack::IpAddr> originator_id;
     std::vector<ip_stack::IpAddr> cluster_list;
     std::optional<uint64_t> aigp_metric;
+
+    // RFC 7911 Path Identifier prepended when encoding reachable NLRIs with ADD-PATH active.
+    uint32_t nlri_path_id{0};
 
     // MP_REACH_NLRI next hop + prefixes (supports IPv4 via IPv4/IPv6 NH and IPv6 via IPv6 NH).
     std::optional<ip_stack::IpAddr> mp_next_hop;
     std::optional<ip_stack::IpAddr> mp_link_local_next_hop;
     uint16_t mp_reach_afi{0};
     std::vector<ip_stack::IpCidr> mp_reach_nlri;
+    std::vector<BgpNlriEntry> mp_reach_paths;
 };
 
 enum class UpdateErrorAction : uint8_t {
@@ -132,7 +152,9 @@ struct DecodedBgpUpdate {
 
     uint32_t discarded_attributes{0};
     std::vector<ip_stack::IpCidr> withdrawn;
+    std::vector<BgpNlriEntry> withdrawn_paths;
     std::vector<ip_stack::IpCidr> classic_nlri_v4;
+    std::vector<BgpNlriEntry> classic_nlri_v4_paths;
     BgpUpdateAttributes attrs;
 };
 
@@ -169,8 +191,42 @@ std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& clas
                                        const std::vector<ip_stack::IpCidr>& classic_nlri_v4,
                                        const BgpSessionEncodeParams& params);
 
+std::vector<uint8_t> encode_bgp_withdraw_paths(
+    const std::vector<BgpNlriEntry>& classic_withdrawn_v4,
+    const std::vector<BgpNlriEntry>& mp_unreach,
+    uint16_t mp_unreach_afi,
+    const BgpSessionEncodeParams& params);
+
 DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                                    const BgpSessionEncodeParams& params);
+
+// --------------------------------------------------------- Route-Map Eval ---
+
+enum class RouteMapDirection : uint8_t {
+    Import = 0,
+    Export = 1,
+};
+
+struct RouteMapMutableRoute {
+    uint32_t local_pref{100};
+    std::optional<uint32_t> med;
+    bool med_explicitly_set{false};
+    uint8_t origin{0};
+    std::vector<BgpAsPathSegment> as_path;
+    std::vector<uint32_t> communities;
+    std::vector<BgpLargeCommunity> large_communities;
+    std::optional<uint64_t> aigp_metric;
+    std::optional<uint32_t> otc;
+};
+
+/// Evaluates ordered `rules` against `(prefix, route)`, mutating `route` in place on `Permit`
+/// clauses. Returns `true` if permitted and `false` if denied (including implicit end-of-map deny).
+bool apply_route_map(const std::vector<RouteMapRule>& rules,
+                     RouteMapDirection direction,
+                     uint32_t local_asn,
+                     uint32_t remote_asn,
+                     const ip_stack::IpCidr& prefix,
+                     RouteMapMutableRoute& route);
 
 // ------------------------------------------------------------- BgpEngine ---
 
@@ -182,6 +238,13 @@ struct NeighborStatusSnapshot {
     BgpFsmState fsm_state{BgpFsmState::Idle};
     bool is_link_neighbor{true};
     bool link_data_ready{false};
+    std::optional<BgpRole> local_role;
+    std::optional<BgpRole> negotiated_remote_role;
+    bool strict_role{false};
+    bool add_path_rx_v4{false};
+    bool add_path_tx_v4{false};
+    bool add_path_rx_v6{false};
+    bool add_path_tx_v6{false};
     uint64_t channel_epoch{0};
     uint64_t effective_hop_cost_us{0};
     size_t accepted_prefixes_v4{0};
@@ -193,6 +256,9 @@ struct NeighborStatusSnapshot {
     uint64_t notifications_received{0};
     uint64_t treat_as_withdraw_count{0};
     uint64_t attribute_discard_count{0};
+    uint64_t route_leaks_rejected{0};
+    uint64_t policy_rejects_in{0};
+    uint64_t policy_rejects_out{0};
 };
 
 struct LocRibEntrySnapshot {
@@ -200,12 +266,14 @@ struct LocRibEntrySnapshot {
     FibDisposition disposition{FibDisposition::Drop};
     std::string source_neighbor;  // empty for locally originated routes
     std::string egress_link;
+    std::vector<std::string> ecmp_links;
     std::optional<ip_stack::IpAddr> next_hop;
     uint32_t local_pref{0};
     std::optional<uint64_t> total_aigp;
     uint32_t as_path_len{0};
     uint8_t origin{0};
     std::optional<uint32_t> med;
+    std::optional<uint32_t> otc;
     bool from_ebgp{false};
 };
 
@@ -252,6 +320,9 @@ private:
     struct LearnedRoute;
     struct NeighborSession;
     struct ResolvedCandidate;
+
+    uint32_t allocate_local_path_id_locked(const std::string& source_neighbor_id,
+                                           uint32_t remote_path_id);
 
     void event_loop();
     void wake_loop() noexcept;
@@ -322,6 +393,10 @@ private:
     std::vector< std::unique_ptr<NeighborSession> > sessions_;
     std::map<std::string, NeighborSession*> link_sessions_;
     std::map<ip_stack::IpCidr, ResolvedCandidate, IpCidrLess> loc_rib_;
+    std::map<ip_stack::IpCidr, std::vector<ResolvedCandidate>, IpCidrLess> ranked_rib_;
+    std::map<ip_stack::IpCidr, std::vector<std::string>, IpCidrLess> ecmp_links_rib_;
+    std::map<std::pair<std::string, uint32_t>, uint32_t> local_path_ids_;
+    uint32_t next_local_path_id_{2};
     std::vector<std::shared_ptr<PeerLink>> pending_channel_resets_;
     bool routing_dirty_{false};
 };

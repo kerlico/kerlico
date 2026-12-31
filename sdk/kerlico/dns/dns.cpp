@@ -916,6 +916,24 @@ size_t DnsResolver::prune_expired() const {
     return removed;
 }
 
+void DnsResolver::invalidate(const std::string& host) const {
+    std::string norm = dns_wire::normalize_host(host);
+    if (norm.empty() || norm.size() > kMaxHostLength) return;
+    char key[kMaxHostLength + 1];
+    std::memcpy(key, norm.data(), norm.size());
+    std::string_view cache_key(key, norm.size() + 1);
+
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    key[norm.size()] = qtype_cache_tag(dns_wire::kTypeA);
+    if (auto it = cache_.find(cache_key); it != cache_.end()) {
+        cache_.erase(it);
+    }
+    key[norm.size()] = qtype_cache_tag(dns_wire::kTypeAAAA);
+    if (auto it = cache_.find(cache_key); it != cache_.end()) {
+        cache_.erase(it);
+    }
+}
+
 std::optional<std::vector<uint8_t>> DnsResolver::exchange_once(
     const DnsUpstream& upstream, Transport transport, const std::vector<uint8_t>& packet) const {
     DnsExchangeFn hook;

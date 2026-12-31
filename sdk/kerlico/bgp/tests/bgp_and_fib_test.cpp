@@ -592,6 +592,101 @@ void test_bgp_wire_codec_and_rfc7606() {
         assert(ad_dec.classic_nlri_v4.size() == 1 &&
                ad_dec.classic_nlri_v4[0] == must_cidr("10.55.0.0/16"));
     }
+
+    // 7. RFC 9234 BGP Role Capability (Code 9), OTC (Code 35), & RFC 8092 Large Communities (Code 32).
+    {
+        BgpOpenMessage role_open;
+        role_open.hold_time_sec = 90;
+        role_open.bgp_identifier = must_ip("10.2.0.9");
+        role_open.capabilities.four_octet_asn = 65201u;
+        role_open.capabilities.bgp_role = BgpRole::Peer;
+        auto role_wire = encode_bgp_open(role_open);
+        auto role_dec = decode_bgp_open(role_wire, err_code, err_sub, err_data);
+        assert(role_dec.has_value());
+        assert(role_dec->capabilities.bgp_role == BgpRole::Peer);
+        assert(role_dec->capabilities.bgp_role_raw == uint8_t(4));
+
+        // Duplicate identical BGP Role capabilities are accepted per RFC 9234 §4.2 / RFC 5492.
+        std::vector<uint8_t> dup_same = role_wire;
+        // Append a second OptParam Type=2 Len=3 [Code=9, Len=1, Val=4]:
+        dup_same[19 + 9] = static_cast<uint8_t>(dup_same[19 + 9] + 5);
+        dup_same.insert(dup_same.end(), {2, 3, 9, 1, 4});
+        const uint16_t dup_same_len = static_cast<uint16_t>(dup_same.size());
+        dup_same[16] = static_cast<uint8_t>(dup_same_len >> 8);
+        dup_same[17] = static_cast<uint8_t>(dup_same_len & 0xFFu);
+        auto dup_same_dec = decode_bgp_open(dup_same, err_code, err_sub, err_data);
+        assert(dup_same_dec.has_value());
+        assert(dup_same_dec->capabilities.bgp_role == BgpRole::Peer);
+
+        // Duplicate differing BGP Role capabilities MUST fail with Role Mismatch (2, 11).
+        std::vector<uint8_t> dup_diff = role_wire;
+        dup_diff[19 + 9] = static_cast<uint8_t>(dup_diff[19 + 9] + 5);
+        dup_diff.insert(dup_diff.end(), {2, 3, 9, 1, 0 /* Provider != Peer */});
+        const uint16_t dup_diff_len = static_cast<uint16_t>(dup_diff.size());
+        dup_diff[16] = static_cast<uint8_t>(dup_diff_len >> 8);
+        dup_diff[17] = static_cast<uint8_t>(dup_diff_len & 0xFFu);
+        auto dup_diff_dec = decode_bgp_open(dup_diff, err_code, err_sub, err_data);
+        assert(!dup_diff_dec.has_value());
+        assert(err_code == BgpErrorCode::OpenMessageError &&
+               err_sub == kBgpOpenSubcodeRoleMismatch);
+
+        // OTC (Code 35) & Large Communities (Code 32) round-trip:
+        BgpUpdateAttributes otc_attrs;
+        otc_attrs.origin = 0;
+        otc_attrs.as_path = {{2, {65100}}};
+        otc_attrs.next_hop_v4 = must_ip("192.0.2.9");
+        otc_attrs.otc = 4200000100u;
+        otc_attrs.large_communities = {{4200000100u, 100u, 200u}, {65100u, 1u, 2u}};
+        const auto otc_wire = encode_bgp_update(
+            {}, {}, 0, otc_attrs, {must_cidr("10.100.0.0/16")}, {true, true, false});
+        auto otc_dec = decode_bgp_update(otc_wire, {true, true, false});
+        assert(otc_dec.action == UpdateErrorAction::None);
+        assert(otc_dec.attrs.otc == 4200000100u);
+        assert(otc_dec.attrs.large_communities.size() == 2);
+        assert((otc_dec.attrs.large_communities[0] == BgpLargeCommunity{4200000100u, 100u, 200u}));
+
+        // Malformed OTC (length != 4) MUST trigger RFC 7606 Treat-as-Withdraw (RFC 9234 §5):
+        std::vector<uint8_t> pa_bad_otc;
+        pa_bad_otc.insert(pa_bad_otc.end(), {0x40, 1, 1, 0});
+        pa_bad_otc.insert(pa_bad_otc.end(), {0x40, 2, 6, 2, 1, 0, 0, 0xFD, 0xE9});
+        pa_bad_otc.insert(pa_bad_otc.end(), {0x40, 3, 4, 192, 0, 2, 5});
+        pa_bad_otc.insert(pa_bad_otc.end(), {0xC0, 35, 2, 0xFD, 0xE9});  // len 2 != 4
+        std::vector<uint8_t> bad_otc_frame(19, 0xFFu);
+        const uint16_t bot_len = static_cast<uint16_t>(19 + 2 + 2 + pa_bad_otc.size() + 3);
+        bad_otc_frame[16] = static_cast<uint8_t>(bot_len >> 8);
+        bad_otc_frame[17] = static_cast<uint8_t>(bot_len & 0xFFu);
+        bad_otc_frame[18] = 2;
+        bad_otc_frame.insert(bad_otc_frame.end(),
+                             {0, 0, 0, static_cast<uint8_t>(pa_bad_otc.size())});
+        bad_otc_frame.insert(bad_otc_frame.end(), pa_bad_otc.begin(), pa_bad_otc.end());
+        bad_otc_frame.insert(bad_otc_frame.end(), {16, 10, 66});  // 10.66.0.0/16
+        auto bad_otc_dec = decode_bgp_update(bad_otc_frame, {true, true, false});
+        assert(bad_otc_dec.action == UpdateErrorAction::TreatAsWithdraw);
+        assert(bad_otc_dec.classic_nlri_v4.empty());
+        assert(bad_otc_dec.withdrawn.size() == 1 &&
+               bad_otc_dec.withdrawn[0] == must_cidr("10.66.0.0/16"));
+
+        // Malformed LARGE_COMMUNITIES (len 10 % 12 != 0) -> Attribute Discard per RFC 8092 §4:
+        std::vector<uint8_t> pa_bad_lc;
+        pa_bad_lc.insert(pa_bad_lc.end(), {0x40, 1, 1, 0});
+        pa_bad_lc.insert(pa_bad_lc.end(), {0x40, 2, 6, 2, 1, 0, 0, 0xFD, 0xE9});
+        pa_bad_lc.insert(pa_bad_lc.end(), {0x40, 3, 4, 192, 0, 2, 5});
+        pa_bad_lc.insert(pa_bad_lc.end(), {0xC0, 32, 10, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3});
+        std::vector<uint8_t> bad_lc_frame(19, 0xFFu);
+        const uint16_t blc_len = static_cast<uint16_t>(19 + 2 + 2 + pa_bad_lc.size() + 3);
+        bad_lc_frame[16] = static_cast<uint8_t>(blc_len >> 8);
+        bad_lc_frame[17] = static_cast<uint8_t>(blc_len & 0xFFu);
+        bad_lc_frame[18] = 2;
+        bad_lc_frame.insert(bad_lc_frame.end(),
+                            {0, 0, 0, static_cast<uint8_t>(pa_bad_lc.size())});
+        bad_lc_frame.insert(bad_lc_frame.end(), pa_bad_lc.begin(), pa_bad_lc.end());
+        bad_lc_frame.insert(bad_lc_frame.end(), {16, 10, 67});
+        auto bad_lc_dec = decode_bgp_update(bad_lc_frame, {true, true, false});
+        assert(bad_lc_dec.action == UpdateErrorAction::None);
+        assert(bad_lc_dec.discarded_attributes == 1);
+        assert(bad_lc_dec.attrs.large_communities.empty());
+        assert(bad_lc_dec.classic_nlri_v4.size() == 1);
+    }
 }
 
 // ============================================================================
@@ -1703,29 +1798,1205 @@ void test_multithreaded_lockfree_fib_and_fd_parity() {
     assert(count_open_fds() == fds_before);
 }
 
+// ============================================================================
+// Test 8: RFC 9234 BGP Roles, Multi-Tier Valley-Free OTC Leak Prevention &
+//         Detection, Gao-Rexford Default LOCAL_PREF, and RFC 1997/3765 Scope
+// ============================================================================
+void test_rfc9234_roles_otc_and_well_known_communities() {
+    std::string err;
+
+    // 1. RouterConfig validation for `localRole` & `strictRole`.
+    {
+        auto ok_cfg = RouterConfig::from_json(nlohmann::json::parse(R"({
+          "asn": 65201,
+          "routerId": "10.20.1.1",
+          "neighbors": [
+            {
+              "link": "up",
+              "remoteAsn": 65100,
+              "localRole": "customer",
+              "strictRole": true,
+              "allowInPrefixes": ["0.0.0.0/0"],
+              "allowOutPrefixes": ["10.30.0.0/16"]
+            },
+            {
+              "link": "lat",
+              "remoteAsn": 65202,
+              "localRole": "peer",
+              "allowInPrefixes": ["10.30.0.0/16"],
+              "allowOutPrefixes": ["10.30.0.0/16"]
+            },
+            {
+              "link": "down",
+              "remoteAsn": 65301,
+              "localRole": "provider",
+              "allowInPrefixes": ["10.30.0.0/16"],
+              "allowOutPrefixes": ["0.0.0.0/0"]
+            }
+          ]
+        })"), err);
+        assert(ok_cfg.has_value());
+        assert(ok_cfg->neighbors[0].local_role == BgpRole::Customer);
+        assert(ok_cfg->neighbors[0].strict_role);
+        assert(ok_cfg->neighbors[0].local_pref == 50);
+        assert(ok_cfg->neighbors[1].local_role == BgpRole::Peer);
+        assert(ok_cfg->neighbors[1].local_pref == 100);
+        assert(ok_cfg->neighbors[2].local_role == BgpRole::Provider);
+        assert(ok_cfg->neighbors[2].local_pref == 150);
+
+        // Reject `localRole` on iBGP (same ASN) and `strictRole` without `localRole`:
+        assert(!RouterConfig::from_json(nlohmann::json::parse(R"({
+          "asn": 65201, "routerId": "10.20.1.1",
+          "neighbors": [{
+            "link": "ibgp", "remoteAsn": 65201, "localRole": "peer",
+            "allowInPrefixes": [], "allowOutPrefixes": []
+          }]
+        })"), err).has_value());
+        assert(!RouterConfig::from_json(nlohmann::json::parse(R"({
+          "asn": 65201, "routerId": "10.20.1.1",
+          "neighbors": [{
+            "link": "s", "remoteAsn": 65202, "strictRole": true,
+            "allowInPrefixes": [], "allowOutPrefixes": []
+          }]
+        })"), err).has_value());
+    }
+
+    // 2. Role Mismatch (`NOTIFICATION` code 2, subcode 11) and `strictRole` enforcement
+    //    across both `PeerLink` (`BgpByteChannel` epoch reset) and external TCP wire bytes.
+    {
+        auto [link_a, link_b] = make_mock_link_pair();
+        RouterConfig cfg_a;
+        cfg_a.asn = 65201;
+        cfg_a.router_id = must_ip("10.20.1.1");
+        cfg_a.listen = "127.0.0.1";
+        cfg_a.listen_port = 0;
+
+        LinkNeighborConfig na;
+        na.link = "p";
+        na.remote_asn = 65301;
+        na.local_role = BgpRole::Provider;
+        na.strict_role = true;
+        na.allow_in_prefixes = {must_rule("10.31.0.0/16")};
+        na.allow_out_prefixes = {};
+        cfg_a.neighbors = {na};
+
+        ExternalNeighborConfig ext_a;
+        ext_a.address = "127.0.0.1";
+        ext_a.passive = true;
+        ext_a.remote_asn = 65302;
+        ext_a.local_role = BgpRole::Provider;
+        ext_a.strict_role = true;
+        ext_a.allow_in_prefixes = {};
+        ext_a.allow_out_prefixes = {};
+        cfg_a.external_neighbors = {ext_a};
+
+        OverlayRouter router_a(cfg_a);
+        assert(router_a.add_peer_link("p", link_a, err));
+        assert(router_a.start(err));
+
+        // Drain A's initial PeerLink OPEN and inspect Capability 9 = Provider (0):
+        std::vector<uint8_t> rx_buf(512);
+        size_t got = 0;
+        assert(wait_until([&] {
+            got = link_b->bgp_channel().try_read(rx_buf);
+            return got >= 29;
+        }));
+        BgpErrorCode ec{};
+        uint8_t es = 0;
+        std::vector<uint8_t> ed;
+        auto a_open = decode_bgp_open(std::span<const uint8_t>(rx_buf.data(), got), ec, es, ed);
+        assert(a_open.has_value());
+        assert(a_open->capabilities.bgp_role == BgpRole::Provider);
+
+        // Case 2a (PeerLink): incompatible role `Provider` vs `Provider` -> notification + channel reset.
+        BgpOpenMessage bad_peer_open;
+        bad_peer_open.hold_time_sec = 90;
+        bad_peer_open.bgp_identifier = must_ip("10.30.1.1");
+        bad_peer_open.capabilities.four_octet_asn = 65301;
+        bad_peer_open.capabilities.bgp_role = BgpRole::Provider;
+        link_a->mock_channel().inject_raw_inbound(encode_bgp_open(bad_peer_open));
+
+        assert(wait_until([&] {
+            for (const auto& s : router_a.engine()->neighbor_snapshots()) {
+                if (s.link_name == "p") return s.notifications_sent == 1;
+            }
+            return false;
+        }));
+
+        // Wait for A's fresh OPEN after 500ms idle_hold, then reply WITHOUT Capability 9
+        // while `strict_role == true` -> MUST reject again (`notifications_sent == 2`)!
+        assert(wait_until([&] {
+            got = link_b->bgp_channel().try_read(rx_buf);
+            return got >= 29 && rx_buf[18] == uint8_t(BgpMessageType::Open);
+        }));
+        BgpOpenMessage legacy_open;
+        legacy_open.hold_time_sec = 90;
+        legacy_open.bgp_identifier = must_ip("10.30.1.1");
+        legacy_open.capabilities.four_octet_asn = 65301;
+        link_a->mock_channel().inject_raw_inbound(encode_bgp_open(legacy_open));
+
+        assert(wait_until([&] {
+            for (const auto& s : router_a.engine()->neighbor_snapshots()) {
+                if (s.link_name == "p") return s.notifications_sent == 2;
+            }
+            return false;
+        }));
+
+        // Case 2b (External TCP wire verification): connect to `router_a.bound_listen_port()`,
+        // send mismatched `Peer` role, and verify exact `NOTIFICATION(2, 11)` bytes on the wire!
+        int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(cfd >= 0);
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = htons(router_a.bound_listen_port());
+        assert(::connect(cfd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+
+        BgpOpenMessage tcp_bad_open;
+        tcp_bad_open.hold_time_sec = 90;
+        tcp_bad_open.bgp_identifier = must_ip("10.30.2.1");
+        tcp_bad_open.capabilities.four_octet_asn = 65302;
+        tcp_bad_open.capabilities.bgp_role = BgpRole::Peer;  // mismatch against Provider!
+        const auto tcp_bad_wire = encode_bgp_open(tcp_bad_open);
+        assert(::send(cfd, tcp_bad_wire.data(), tcp_bad_wire.size(), 0) ==
+               static_cast<ssize_t>(tcp_bad_wire.size()));
+
+        std::vector<uint8_t> tcp_rx;
+        assert(wait_until([&] {
+            uint8_t tmp[256];
+            ssize_t n = ::recv(cfd, tmp, sizeof(tmp), MSG_DONTWAIT);
+            if (n > 0) tcp_rx.insert(tcp_rx.end(), tmp, tmp + n);
+            size_t off = 0;
+            while (off + 19 <= tcp_rx.size()) {
+                uint16_t mlen = static_cast<uint16_t>((uint16_t(tcp_rx[off + 16]) << 8) |
+                                                      tcp_rx[off + 17]);
+                if (off + mlen > tcp_rx.size()) break;
+                if (tcp_rx[off + 18] == uint8_t(BgpMessageType::Notification) && mlen >= 21) {
+                    return tcp_rx[off + 19] == uint8_t(BgpErrorCode::OpenMessageError) &&
+                           tcp_rx[off + 20] == kBgpOpenSubcodeRoleMismatch;
+                }
+                off += mlen;
+            }
+            return false;
+        }));
+        ::close(cfd);
+
+        router_a.stop();
+    }
+
+    // 3. 4-AS 3-Tier + Lateral Peer Valley-Free Topology:
+    //      Tier-1 Backbone (AS 65100, originates 0.0.0.0/0 & 10.100.0.0/16)
+    //         /                           \
+    //   (Provider<->Customer)       (Provider<->Customer)
+    //       /                               \
+    //    Tier-2A (AS 65201) <--(Peer<->Peer)--> Tier-2B (AS 65202)
+    //       \                               /
+    //   (Provider<->Customer)       (Provider<->Customer)
+    //         \                           /
+    //      Dual-Homed Tier-3 Edge (AS 65301, originates 10.31.0.0/16 & 2001:db8:31::/48)
+    //
+    // Every neighbor allowlist permits `0.0.0.0/0`, `10.0.0.0/8` (/8..24), and `2001:db8::/32`
+    // (/32..64), proving that RFC 9234 OTC alone enforces valley-free routing and Gao-Rexford
+    // selection (`Customer 150 > Peer 100 > Provider 50`)!
+    {
+        const std::vector<PrefixRule> wide_allow = {
+            must_rule("0.0.0.0/0"),
+            *PrefixRule::parse(nlohmann::json{{"prefix", "10.0.0.0/8"}, {"maxLength", 24}}),
+            *PrefixRule::parse(nlohmann::json{{"prefix", "2001:db8::/32"}, {"maxLength", 64}}),
+        };
+
+        auto [t1_to_2a, t2a_to_1] = make_mock_link_pair();
+        auto [t1_to_2b, t2b_to_1] = make_mock_link_pair();
+        auto [t2a_to_2b, t2b_to_2a] = make_mock_link_pair();
+        auto [t2a_to_3, t3_to_2a] = make_mock_link_pair();
+        auto [t2b_to_3, t3_to_2b] = make_mock_link_pair();
+
+        auto make_nbr = [&](const char* link, uint32_t rasn, BgpRole role) {
+            LinkNeighborConfig n;
+            n.link = link;
+            n.remote_asn = rasn;
+            n.local_role = role;
+            n.strict_role = true;
+            n.keepalive_sec = 3;
+            n.hold_time_sec = 9;
+            n.allow_in_prefixes = wide_allow;
+            n.allow_out_prefixes = wide_allow;
+            return n;
+        };
+
+        // Tier-1 (AS 65100)
+        RouterConfig cfg_t1;
+        cfg_t1.asn = 65100;
+        cfg_t1.router_id = must_ip("10.10.0.1");
+        cfg_t1.tun.enabled = true;
+        cfg_t1.tun.addresses = {IpCidr{must_ip("10.100.0.1"), 32}};
+        cfg_t1.networks = {must_cidr("0.0.0.0/0"), must_cidr("10.100.0.0/16")};
+        cfg_t1.neighbors = {
+            make_nbr("to-2a", 65201, BgpRole::Provider),
+            make_nbr("to-2b", 65202, BgpRole::Provider),
+        };
+
+        // Tier-2A (AS 65201, pure transit `tun.enabled = false`)
+        RouterConfig cfg_t2a;
+        cfg_t2a.asn = 65201;
+        cfg_t2a.router_id = must_ip("10.20.1.1");
+        cfg_t2a.tun.enabled = false;
+        cfg_t2a.neighbors = {
+            make_nbr("to-1", 65100, BgpRole::Customer),
+            make_nbr("to-2b", 65202, BgpRole::Peer),
+            make_nbr("to-3", 65301, BgpRole::Provider),
+        };
+
+        // Tier-2B (AS 65202, pure transit `tun.enabled = false`)
+        RouterConfig cfg_t2b;
+        cfg_t2b.asn = 65202;
+        cfg_t2b.router_id = must_ip("10.20.2.1");
+        cfg_t2b.tun.enabled = false;
+        cfg_t2b.neighbors = {
+            make_nbr("to-1", 65100, BgpRole::Customer),
+            make_nbr("to-2a", 65201, BgpRole::Peer),
+            make_nbr("to-3", 65301, BgpRole::Provider),
+        };
+
+        // Tier-3 Edge (AS 65301, dual-homed customer)
+        RouterConfig cfg_t3;
+        cfg_t3.asn = 65301;
+        cfg_t3.router_id = must_ip("10.30.1.1");
+        cfg_t3.tun.enabled = true;
+        cfg_t3.tun.addresses = {IpCidr{must_ip("10.31.0.1"), 32},
+                                IpCidr{must_ip("2001:db8:31::1"), 128}};
+        cfg_t3.networks = {must_cidr("10.31.0.0/16"), must_cidr("2001:db8:31::/48")};
+        cfg_t3.neighbors = {
+            make_nbr("to-2a", 65201, BgpRole::Customer),
+            make_nbr("to-2b", 65202, BgpRole::Customer),
+        };
+
+        auto tun_t1 = std::make_shared<MemoryTunDevice>("tun-t1", 1360);
+        auto tun_t3 = std::make_shared<MemoryTunDevice>("tun-t3", 1360);
+        OverlayRouter::Options opt_t1;
+        opt_t1.custom_tun = tun_t1;
+        OverlayRouter::Options opt_t3;
+        opt_t3.custom_tun = tun_t3;
+
+        OverlayRouter r_t1(cfg_t1, opt_t1);
+        OverlayRouter r_t2a(cfg_t2a);
+        OverlayRouter r_t2b(cfg_t2b);
+        OverlayRouter r_t3(cfg_t3, opt_t3);
+
+        assert(r_t1.add_peer_link("to-2a", t1_to_2a, err));
+        assert(r_t1.add_peer_link("to-2b", t1_to_2b, err));
+        assert(r_t2a.add_peer_link("to-1", t2a_to_1, err));
+        assert(r_t2a.add_peer_link("to-2b", t2a_to_2b, err));
+        assert(r_t2a.add_peer_link("to-3", t2a_to_3, err));
+        assert(r_t2b.add_peer_link("to-1", t2b_to_1, err));
+        assert(r_t2b.add_peer_link("to-2a", t2b_to_2a, err));
+        assert(r_t2b.add_peer_link("to-3", t2b_to_3, err));
+        assert(r_t3.add_peer_link("to-2a", t3_to_2a, err));
+        assert(r_t3.add_peer_link("to-2b", t3_to_2b, err));
+
+        assert(r_t1.start(err));
+        assert(r_t2a.start(err));
+        assert(r_t2b.start(err));
+        assert(r_t3.start(err));
+
+        auto find_rib = [](const OverlayRouter& r, const IpCidr& pfx)
+            -> std::optional<LocRibEntrySnapshot> {
+            for (const auto& e : r.engine()->loc_rib_snapshot()) {
+                if (e.prefix == pfx) return e;
+            }
+            return std::nullopt;
+        };
+
+        // Wait for convergence across all 4 ASes:
+        assert(wait_until([&] {
+            auto t1_c = find_rib(r_t1, must_cidr("10.31.0.0/16"));
+            auto t2b_c = find_rib(r_t2b, must_cidr("10.31.0.0/16"));
+            auto t3_b = find_rib(r_t3, must_cidr("10.100.0.0/16"));
+            return t1_c.has_value() && t2b_c.has_value() && t3_b.has_value();
+        }));
+
+        // (a) Verify negotiated roles on Tier-2B:
+        for (const auto& ns : r_t2b.engine()->neighbor_snapshots()) {
+            assert(ns.fsm_state == BgpFsmState::Established);
+            if (ns.link_name == "to-1") {
+                assert(ns.local_role == BgpRole::Customer);
+                assert(ns.negotiated_remote_role == BgpRole::Provider);
+            } else if (ns.link_name == "to-2a") {
+                assert(ns.local_role == BgpRole::Peer);
+                assert(ns.negotiated_remote_role == BgpRole::Peer);
+            } else if (ns.link_name == "to-3") {
+                assert(ns.local_role == BgpRole::Provider);
+                assert(ns.negotiated_remote_role == BgpRole::Customer);
+            }
+        }
+
+        // (b) When all links are healthy, Tier-2B selects direct Customer link `to-3`
+        //     (`localPref = 150`, `otc == nullopt`) for `10.31.0.0/16`!
+        {
+            auto e = find_rib(r_t2b, must_cidr("10.31.0.0/16"));
+            assert(e.has_value());
+            assert(e->egress_link == "to-3");
+            assert(e->local_pref == 150);
+            assert(!e->otc.has_value());
+        }
+        // Tier-3 Edge receives `10.100.0.0/16` stamped with `OTC = 65100` (from Tier-1):
+        {
+            auto e = find_rib(r_t3, must_cidr("10.100.0.0/16"));
+            assert(e.has_value());
+            assert(e->local_pref == 50);
+            assert(e->otc == 65100u);
+        }
+
+        // (c) Valley-Free Proof #1: Cut `Tier-1 <-> Tier-2B` link!
+        //     Can `Tier-2B` still reach `10.100.0.0/16`?
+        //     NO! Because `Tier-2A` learned `10.100.0.0/16` from Provider `Tier-1` (`OTC=65100`)
+        //     and MUST NOT leak it sideways to Peer `Tier-2B`; AND dual-homed `Tier-3 Edge`
+        //     learned `10.100.0.0/16` from Provider `Tier-2A` (`OTC=65100`) and MUST NOT leak it
+        //     back upward to Provider `Tier-2B`!
+        t1_to_2b->transition_health(LinkHealthState::NoData, false, 0);
+        t2b_to_1->transition_health(LinkHealthState::NoData, false, 0);
+
+        assert(wait_until([&] {
+            return !find_rib(r_t2b, must_cidr("10.100.0.0/16")).has_value() &&
+                   !find_rib(r_t2b, must_cidr("0.0.0.0/0")).has_value();
+        }));
+
+        // Restore `Tier-1 <-> Tier-2B`:
+        t1_to_2b->transition_health(LinkHealthState::Ready, true, 4);
+        t2b_to_1->transition_health(LinkHealthState::Ready, true, 4);
+        assert(wait_until([&] {
+            return find_rib(r_t2b, must_cidr("10.100.0.0/16")).has_value();
+        }));
+
+        // (d) Gao-Rexford Selection Proof: Cut direct Customer link `Tier-2B <-> Tier-3`!
+        //     `Tier-2B` now has two remaining paths to `10.31.0.0/16`:
+        //       1. Lateral Peer `to-2a` (`AS_PATH [65201, 65301]`, `localPref = 100`, `OTC = 65201`)
+        //       2. Upstream Provider `to-1` (`AS_PATH [65100, 65201, 65301]`, `localPref = 50`, `OTC = 65100`)
+        //     `Tier-2B` MUST select Lateral Peer `to-2a` (`localPref = 100`, `OTC = 65201`)!
+        t2b_to_3->transition_health(LinkHealthState::NoData, false, 0);
+        t3_to_2b->transition_health(LinkHealthState::NoData, false, 0);
+
+        assert(wait_until([&] {
+            auto e = find_rib(r_t2b, must_cidr("10.31.0.0/16"));
+            return e.has_value() && e->egress_link == "to-2a" &&
+                   e->local_pref == 100 && e->otc == 65201u;
+        }));
+
+        // Now also cut Lateral Peer `Tier-2A <-> Tier-2B`!
+        // `Tier-2B` MUST seamlessly fall back to Upstream Provider `to-1` (`localPref = 50`, `OTC = 65100`)!
+        t2a_to_2b->transition_health(LinkHealthState::NoData, false, 0);
+        t2b_to_2a->transition_health(LinkHealthState::NoData, false, 0);
+
+        assert(wait_until([&] {
+            auto e = find_rib(r_t2b, must_cidr("10.31.0.0/16"));
+            return e.has_value() && e->egress_link == "to-1" &&
+                   e->local_pref == 50 && e->otc == 65100u;
+        }));
+
+        r_t3.stop();
+        r_t2b.stop();
+        r_t2a.stop();
+        r_t1.stop();
+    }
+
+    // 4. Ingress Route-Leak Detection (Customer with OTC, Peer with foreign OTC != Peer ASN),
+    //    Non-Strict Legacy Stamping, and RFC 1997 / RFC 3765 Well-Known Communities.
+    {
+        auto [hub_to_cust, raw_cust] = make_mock_link_pair();
+        auto [hub_to_peer, raw_peer] = make_mock_link_pair();
+        auto [hub_to_up, raw_up] = make_mock_link_pair();
+
+        const std::vector<PrefixRule> allow_all_10 = {
+            *PrefixRule::parse(nlohmann::json{{"prefix", "10.0.0.0/8"}, {"maxLength", 24}}),
+        };
+
+        RouterConfig hub_cfg;
+        hub_cfg.asn = 65200;
+        hub_cfg.router_id = must_ip("10.20.0.1");
+        hub_cfg.tun.enabled = false;
+
+        auto mk = [&](const char* link, uint32_t rasn, BgpRole role) {
+            LinkNeighborConfig n;
+            n.link = link;
+            n.remote_asn = rasn;
+            n.local_role = role;
+            n.strict_role = false;  // allow legacy speakers omitting Capability 9!
+            n.keepalive_sec = 30;
+            n.hold_time_sec = 90;
+            n.allow_in_prefixes = allow_all_10;
+            n.allow_out_prefixes = allow_all_10;
+            return n;
+        };
+        hub_cfg.neighbors = {
+            mk("cust", 65300, BgpRole::Provider),
+            mk("peer", 65299, BgpRole::Peer),
+            mk("up", 65100, BgpRole::Customer),
+        };
+
+        OverlayRouter hub(hub_cfg);
+        assert(hub.add_peer_link("cust", hub_to_cust, err));
+        assert(hub.add_peer_link("peer", hub_to_peer, err));
+        assert(hub.add_peer_link("up", hub_to_up, err));
+        assert(hub.start(err));
+
+        auto complete_raw_handshake = [&](std::shared_ptr<MockPeerLink>& hub_side,
+                                          std::shared_ptr<MockPeerLink>& raw_side,
+                                          uint32_t asn, const char* rid) {
+            uint8_t sink[512];
+            assert(wait_until([&] { return raw_side->bgp_channel().try_read(sink) >= 29; }));
+            BgpOpenMessage op;
+            op.hold_time_sec = 90;
+            op.bgp_identifier = must_ip(rid);
+            op.capabilities.four_octet_asn = asn;
+            // Deliberately omit `bgp_role` to verify non-strict backward compatibility!
+            hub_side->mock_channel().inject_raw_inbound(encode_bgp_open(op));
+            hub_side->mock_channel().inject_raw_inbound(encode_bgp_keepalive());
+            // Drain hub's KEEPALIVE:
+            assert(wait_until([&] { return raw_side->bgp_channel().try_read(sink) >= 19; }));
+        };
+
+        complete_raw_handshake(hub_to_cust, raw_cust, 65300, "10.30.0.1");
+        complete_raw_handshake(hub_to_peer, raw_peer, 65299, "10.29.9.1");
+        complete_raw_handshake(hub_to_up, raw_up, 65100, "10.10.0.1");
+
+        assert(wait_until([&] {
+            for (const auto& s : hub.engine()->neighbor_snapshots()) {
+                if (s.fsm_state != BgpFsmState::Established) return false;
+            }
+            return true;
+        }));
+
+        // (a) Customer first announces valid `10.30.1.0/24` (no OTC), plus `10.30.2.0/24` with
+        //     `NOPEER` (0xFFFFFF04), and `10.30.3.0/24` with `NO_EXPORT` (0xFFFFFF01):
+        auto send_cust_route = [&](const char* cidr, std::optional<uint32_t> otc,
+                                   std::vector<uint32_t> comms) {
+            BgpUpdateAttributes a;
+            a.origin = 0;
+            a.as_path = {{2, {65300}}};
+            a.mp_next_hop = *derive_virtual_link_local(must_ip("10.30.0.1"));
+            a.mp_reach_afi = kAfiIpv4;
+            a.mp_reach_nlri = {must_cidr(cidr)};
+            a.otc = otc;
+            a.communities = std::move(comms);
+            hub_to_cust->mock_channel().inject_raw_inbound(
+                encode_bgp_update({}, {}, 0, a, {}, {true, true, true}));
+        };
+
+        send_cust_route("10.30.1.0/24", std::nullopt, {});
+        send_cust_route("10.30.2.0/24", std::nullopt, {kBgpCommunityNoPeer});
+        send_cust_route("10.30.3.0/24", std::nullopt, {kBgpCommunityNoExport});
+
+        assert(wait_until([&] { return hub.engine()->loc_rib_snapshot().size() == 3; }));
+
+        // Inspect exports received by `peer` and `up`:
+        // - `up` (Provider) must receive `10.30.1.0/24` AND `10.30.2.0/24` (NOPEER allows Provider!),
+        //   but NOT `10.30.3.0/24` (NO_EXPORT blocks all eBGP)!
+        // - `peer` (Peer) must receive ONLY `10.30.1.0/24` (stamped with `OTC = 65200`),
+        //   and NEITHER `10.30.2.0/24` (blocked by NOPEER!) NOR `10.30.3.0/24` (blocked by NO_EXPORT)!
+        auto drain_updates = [](std::shared_ptr<MockPeerLink>& raw_side) {
+            std::vector<uint8_t> buf;
+            uint8_t tmp[1024];
+            for (;;) {
+                size_t n = raw_side->bgp_channel().try_read(tmp);
+                if (n == 0) break;
+                buf.insert(buf.end(), tmp, tmp + n);
+            }
+            std::vector<DecodedBgpUpdate> out;
+            size_t off = 0;
+            while (off + 19 <= buf.size()) {
+                uint16_t mlen = static_cast<uint16_t>((uint16_t(buf[off + 16]) << 8) | buf[off + 17]);
+                if (off + mlen > buf.size()) break;
+                if (buf[off + 18] == uint8_t(BgpMessageType::Update)) {
+                    out.push_back(decode_bgp_update(
+                        std::span<const uint8_t>(buf.data() + off, mlen), {true, true, true}));
+                }
+                off += mlen;
+            }
+            return out;
+        };
+
+        std::vector<DecodedBgpUpdate> peer_upds;
+        std::vector<DecodedBgpUpdate> up_upds;
+        assert(wait_until([&] {
+            auto p_more = drain_updates(raw_peer);
+            peer_upds.insert(peer_upds.end(), p_more.begin(), p_more.end());
+            auto u_more = drain_updates(raw_up);
+            up_upds.insert(up_upds.end(), u_more.begin(), u_more.end());
+            return peer_upds.size() >= 1 && up_upds.size() >= 2;
+        }));
+
+        bool peer_saw_1 = false, peer_saw_2 = false, peer_saw_3 = false;
+        for (const auto& u : peer_upds) {
+            for (const auto& p : u.attrs.mp_reach_nlri) {
+                if (p == must_cidr("10.30.1.0/24")) {
+                    peer_saw_1 = true;
+                    assert(u.attrs.otc == 65200u);  // Stamped with Hub's local ASN!
+                }
+                if (p == must_cidr("10.30.2.0/24")) peer_saw_2 = true;
+                if (p == must_cidr("10.30.3.0/24")) peer_saw_3 = true;
+            }
+        }
+        assert(peer_saw_1 && !peer_saw_2 && !peer_saw_3);
+
+        bool up_saw_1 = false, up_saw_2 = false, up_saw_3 = false;
+        for (const auto& u : up_upds) {
+            for (const auto& p : u.attrs.mp_reach_nlri) {
+                if (p == must_cidr("10.30.1.0/24")) {
+                    up_saw_1 = true;
+                    assert(!u.attrs.otc.has_value());  // Never stamp OTC toward Provider!
+                }
+                if (p == must_cidr("10.30.2.0/24")) up_saw_2 = true;
+                if (p == must_cidr("10.30.3.0/24")) up_saw_3 = true;
+            }
+        }
+        assert(up_saw_1 && up_saw_2 && !up_saw_3);
+
+        // (b) Now Customer leaks `10.30.1.0/24` with an OTC attribute (`OTC = 65100`)!
+        //     Hub MUST reject it as a route leak, increment `route_leaks_rejected`, and
+        //     withdraw the previously accepted `10.30.1.0/24` from Loc-RIB!
+        send_cust_route("10.30.1.0/24", 65100u, {});
+        assert(wait_until([&] {
+            for (const auto& e : hub.engine()->loc_rib_snapshot()) {
+                if (e.prefix == must_cidr("10.30.1.0/24")) return false;
+            }
+            return true;
+        }));
+
+        // (c) Lateral Peer sends `10.29.1.0/24` with foreign `OTC = 65999 != 65299` -> leak rejected!
+        //     And sends `10.29.2.0/24` without OTC -> stamped with `OTC = 65299` on ingress!
+        auto send_peer_route = [&](const char* cidr, std::optional<uint32_t> otc) {
+            BgpUpdateAttributes a;
+            a.origin = 0;
+            a.as_path = {{2, {65299}}};
+            a.mp_next_hop = *derive_virtual_link_local(must_ip("10.29.9.1"));
+            a.mp_reach_afi = kAfiIpv4;
+            a.mp_reach_nlri = {must_cidr(cidr)};
+            a.otc = otc;
+            hub_to_peer->mock_channel().inject_raw_inbound(
+                encode_bgp_update({}, {}, 0, a, {}, {true, true, true}));
+        };
+        send_peer_route("10.29.1.0/24", 65999u);      // foreign OTC -> leak!
+        send_peer_route("10.29.2.0/24", std::nullopt); // legacy missing OTC -> stamped 65299!
+
+        assert(wait_until([&] {
+            bool has_2 = false;
+            for (const auto& e : hub.engine()->loc_rib_snapshot()) {
+                if (e.prefix == must_cidr("10.29.1.0/24")) return false;
+                if (e.prefix == must_cidr("10.29.2.0/24") && e.otc == 65299u) has_2 = true;
+            }
+            return has_2;
+        }));
+
+        uint64_t cust_leaks = 0, peer_leaks = 0;
+        for (const auto& ns : hub.engine()->neighbor_snapshots()) {
+            if (ns.link_name == "cust") cust_leaks = ns.route_leaks_rejected;
+            if (ns.link_name == "peer") peer_leaks = ns.route_leaks_rejected;
+        }
+        assert(cust_leaks == 1 && peer_leaks == 1);
+
+        hub.stop();
+    }
+}
+
+// ============================================================================
+// 9. RFC 7911 ADD-PATH + Multi-Peer HRW ECMP + Multipath Strict RPF
+// ============================================================================
+
+void test_rfc7911_add_path_and_multi_peer_ecmp() {
+    // 1. Wire codec: OPEN Capability 69 packing, unknown Send/Receive ignore, malformed length,
+    //    and 4-octet Path Identifier NLRI encode/decode + withdraw_paths.
+    {
+        BgpOpenMessage open;
+        open.my_as_2byte = 65001;
+        open.hold_time_sec = 90;
+        open.bgp_identifier = must_ip("10.0.0.1");
+        open.capabilities.four_octet_asn = 65001;
+        open.capabilities.add_path_ipv4 = BgpAddPathMode::Both;
+        open.capabilities.add_path_ipv6 = BgpAddPathMode::Send;
+
+        auto encoded = encode_bgp_open(open);
+        // Verify a single Capability 69 TLV of length 8 (two 4-octet tuples) was emitted.
+        size_t cap69_instances = 0;
+        const size_t opt_len = encoded[28];
+        size_t pos = 29;
+        while (pos < 29 + opt_len) {
+            const uint8_t ptype = encoded[pos];
+            const uint8_t plen = encoded[pos + 1];
+            pos += 2;
+            assert(ptype == 2);
+            size_t cpos = 0;
+            while (cpos < plen) {
+                const uint8_t ccode = encoded[pos + cpos];
+                const uint8_t clen = encoded[pos + cpos + 1];
+                if (ccode == 69) {
+                    ++cap69_instances;
+                    assert(clen == 8);
+                }
+                cpos += 2 + clen;
+            }
+            pos += plen;
+        }
+        assert(cap69_instances == 1);
+
+        BgpErrorCode ecode = BgpErrorCode::OpenMessageError;
+        uint8_t esub = 0;
+        std::vector<uint8_t> edata;
+        auto dec_open = decode_bgp_open(encoded, ecode, esub, edata);
+        assert(dec_open.has_value());
+        assert(dec_open->capabilities.add_path_ipv4 == BgpAddPathMode::Both);
+        assert(dec_open->capabilities.add_path_ipv6 == BgpAddPathMode::Send);
+
+        // RFC 7911 §4: unknown Send/Receive value (e.g. 99) MUST be ignored without error:
+        auto mutated = encoded;
+        for (size_t i = 29; i + 10 <= mutated.size(); ++i) {
+            if (mutated[i] == 69 && mutated[i + 1] == 8) {
+                mutated[i + 5] = 99;  // AFI=1 Send/Receive -> 99 (unknown)
+                break;
+            }
+        }
+        auto dec_unknown_sr = decode_bgp_open(mutated, ecode, esub, edata);
+        assert(dec_unknown_sr.has_value());
+        assert(dec_unknown_sr->capabilities.add_path_ipv4 == BgpAddPathMode::None);
+        assert(dec_unknown_sr->capabilities.add_path_ipv6 == BgpAddPathMode::Send);
+
+        // Malformed Capability 69 length (not a multiple of 4) MUST fail with OpenMessageError:
+        std::vector<uint8_t> bad_open = {
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x00, 36, 1,
+            4, 0xFD, 0xE9, 0x00, 90, 10, 0, 0, 1,
+            7, 2, 5, 69, 3, 0x00, 0x01, 0x01
+        };
+        assert(!decode_bgp_open(bad_open, ecode, esub, edata).has_value());
+        assert(ecode == BgpErrorCode::OpenMessageError);
+
+        // UPDATE codec with ADD-PATH active for both IPv4 and IPv6:
+        BgpSessionEncodeParams ap_params;
+        ap_params.is_ebgp = false;
+        ap_params.four_byte_asn = true;
+        ap_params.extended_message = true;
+        ap_params.add_path_ipv4 = true;
+        ap_params.add_path_ipv6 = true;
+
+        BgpUpdateAttributes attrs;
+        attrs.origin = 0;
+        attrs.as_path = {{2, {65101}}};
+        attrs.local_pref = 100;
+        attrs.next_hop_v4 = must_ip("10.1.0.1");
+        attrs.nlri_path_id = 42;
+        attrs.mp_next_hop = must_ip("2001:db8::1");
+        attrs.mp_reach_afi = kAfiIpv6;
+        attrs.mp_reach_paths = {
+            BgpNlriEntry{7, must_cidr("2001:db8:77::/48")},
+            BgpNlriEntry{9, must_cidr("2001:db8:88::/48")},
+        };
+
+        auto upd = encode_bgp_update({}, {}, 0, attrs, {must_cidr("10.77.0.0/16")}, ap_params);
+        auto dec_upd = decode_bgp_update(upd, ap_params);
+        assert(dec_upd.action == UpdateErrorAction::None);
+        assert(dec_upd.classic_nlri_v4_paths.size() == 1);
+        assert(dec_upd.classic_nlri_v4_paths[0].path_id == 42);
+        assert(dec_upd.classic_nlri_v4_paths[0].prefix == must_cidr("10.77.0.0/16"));
+        assert(dec_upd.attrs.mp_reach_paths.size() == 2);
+        assert(dec_upd.attrs.mp_reach_paths[0].path_id == 7);
+        assert(dec_upd.attrs.mp_reach_paths[1].path_id == 9);
+
+        auto wmsg = encode_bgp_withdraw_paths(
+            {BgpNlriEntry{42, must_cidr("10.77.0.0/16")}},
+            {BgpNlriEntry{7, must_cidr("2001:db8:77::/48")}},
+            kAfiIpv6, ap_params);
+        auto dec_w = decode_bgp_update(wmsg, ap_params);
+        assert(dec_w.action == UpdateErrorAction::None);
+        assert(dec_w.withdrawn_paths.size() == 2);
+        assert((dec_w.withdrawn_paths[0] == BgpNlriEntry{42, must_cidr("10.77.0.0/16")}));
+        assert((dec_w.withdrawn_paths[1] == BgpNlriEntry{7, must_cidr("2001:db8:77::/48")}));
+    }
+
+    // 2. Route-Reflector ADD-PATH reflection + Multi-Peer `maxPaths: 4` HRW ECMP forwarding,
+    //    Multipath `strictRpf`, and hitless ECMP leg failover:
+    //
+    //    Topology (all iBGP AS 65000):
+    //      Up1 (10.0.0.11, originates 10.77.0.0/16) --\
+    //                                                  +--> RR (10.0.0.1, addPath: "send") --> Collector (10.0.0.9, addPath: "receive")
+    //      Up2 (10.0.0.12, originates 10.77.0.0/16) --/
+    //      And Edge (10.0.0.2, maxPaths: 4) peers directly with Up1 and Up2 (`strictRpf: true`).
+    {
+        const std::vector<PrefixRule> allow_mesh = {
+            *PrefixRule::parse(nlohmann::json{{"prefix", "10.0.0.0/8"}, {"maxLength", 24}}),
+        };
+
+        auto [up1_to_rr, rr_to_up1] = make_mock_link_pair();
+        auto [up2_to_rr, rr_to_up2] = make_mock_link_pair();
+        auto [rr_to_col, col_to_rr] = make_mock_link_pair();
+        auto [edge_to_up1, up1_to_edge] = make_mock_link_pair();
+        auto [edge_to_up2, up2_to_edge] = make_mock_link_pair();
+
+        auto make_ibgp_nbr = [&](const char* link, bool rr_client,
+                                 BgpAddPathMode ap = BgpAddPathMode::None,
+                                 bool strict_rpf = false,
+                                 std::optional<IpAddr> nh4 = std::nullopt) {
+            LinkNeighborConfig n;
+            n.link = link;
+            n.remote_asn = 65000;
+            n.route_reflector_client = rr_client;
+            n.add_path = ap;
+            n.add_path_max = 4;
+            n.strict_rpf = strict_rpf;
+            n.next_hop_v4 = nh4;
+            n.keepalive_sec = 3;
+            n.hold_time_sec = 9;
+            n.allow_in_prefixes = allow_mesh;
+            n.allow_out_prefixes = allow_mesh;
+            return n;
+        };
+
+        RouterConfig cfg_up1;
+        cfg_up1.asn = 65000;
+        cfg_up1.router_id = must_ip("10.0.0.11");
+        cfg_up1.tun.enabled = true;
+        cfg_up1.tun.addresses = {IpCidr{must_ip("10.77.0.1"), 24}};
+        cfg_up1.networks = {must_cidr("10.77.0.0/16")};
+        cfg_up1.neighbors = {
+            make_ibgp_nbr("to-rr", false, BgpAddPathMode::None, false, must_ip("10.11.0.1")),
+            make_ibgp_nbr("to-edge", false),
+        };
+
+        RouterConfig cfg_up2;
+        cfg_up2.asn = 65000;
+        cfg_up2.router_id = must_ip("10.0.0.12");
+        cfg_up2.tun.enabled = true;
+        cfg_up2.tun.addresses = {IpCidr{must_ip("10.77.0.2"), 24}};
+        cfg_up2.networks = {must_cidr("10.77.0.0/16")};
+        cfg_up2.neighbors = {
+            make_ibgp_nbr("to-rr", false, BgpAddPathMode::None, false, must_ip("10.12.0.1")),
+            make_ibgp_nbr("to-edge", false),
+        };
+
+        RouterConfig cfg_rr;
+        cfg_rr.asn = 65000;
+        cfg_rr.router_id = must_ip("10.0.0.1");
+        cfg_rr.tun.enabled = false;
+        cfg_rr.neighbors = {
+            make_ibgp_nbr("to-up1", true),
+            make_ibgp_nbr("to-up2", true),
+            make_ibgp_nbr("to-col", true, BgpAddPathMode::Send),
+        };
+
+        RouterConfig cfg_col;
+        cfg_col.asn = 65000;
+        cfg_col.router_id = must_ip("10.0.0.9");
+        cfg_col.tun.enabled = false;
+        cfg_col.neighbors = {
+            make_ibgp_nbr("to-rr", false, BgpAddPathMode::Receive),
+        };
+
+        RouterConfig cfg_edge;
+        cfg_edge.asn = 65000;
+        cfg_edge.router_id = must_ip("10.0.0.2");
+        cfg_edge.max_paths = 4;
+        cfg_edge.tun.enabled = true;
+        cfg_edge.tun.addresses = {IpCidr{must_ip("10.88.0.1"), 24}};
+        cfg_edge.networks = {must_cidr("10.88.0.0/24")};
+        cfg_edge.neighbors = {
+            make_ibgp_nbr("to-up1", false, BgpAddPathMode::None, /*strict_rpf=*/true),
+            make_ibgp_nbr("to-up2", false, BgpAddPathMode::None, /*strict_rpf=*/true),
+        };
+
+        auto tun_up1 = std::make_shared<MemoryTunDevice>("tun-up1", 1360);
+        auto tun_up2 = std::make_shared<MemoryTunDevice>("tun-up2", 1360);
+        auto tun_edge = std::make_shared<MemoryTunDevice>("tun-edge", 1360);
+        OverlayRouter::Options opt_up1;
+        opt_up1.custom_tun = tun_up1;
+        OverlayRouter::Options opt_up2;
+        opt_up2.custom_tun = tun_up2;
+        OverlayRouter::Options opt_edge;
+        opt_edge.custom_tun = tun_edge;
+
+        OverlayRouter r_up1(cfg_up1, opt_up1);
+        OverlayRouter r_up2(cfg_up2, opt_up2);
+        OverlayRouter r_rr(cfg_rr);
+        OverlayRouter r_col(cfg_col);
+        OverlayRouter r_edge(cfg_edge, opt_edge);
+
+        std::string err;
+        assert(r_up1.add_peer_link("to-rr", up1_to_rr, err));
+        assert(r_up1.add_peer_link("to-edge", up1_to_edge, err));
+        assert(r_up2.add_peer_link("to-rr", up2_to_rr, err));
+        assert(r_up2.add_peer_link("to-edge", up2_to_edge, err));
+        assert(r_rr.add_peer_link("to-up1", rr_to_up1, err));
+        assert(r_rr.add_peer_link("to-up2", rr_to_up2, err));
+        assert(r_rr.add_peer_link("to-col", rr_to_col, err));
+        assert(r_col.add_peer_link("to-rr", col_to_rr, err));
+        assert(r_edge.add_peer_link("to-up1", edge_to_up1, err));
+        assert(r_edge.add_peer_link("to-up2", edge_to_up2, err));
+
+        assert(r_up1.start(err));
+        assert(r_up2.start(err));
+        assert(r_rr.start(err));
+        assert(r_col.start(err));
+        assert(r_edge.start(err));
+
+        // (a) Verify Collector receives BOTH reflected paths for `10.77.0.0/16` via ADD-PATH!
+        assert(wait_until([&] {
+            const auto snaps = r_col.engine()->neighbor_snapshots();
+            return !snaps.empty() && snaps[0].add_path_rx_v4 &&
+                   snaps[0].accepted_prefixes_v4 >= 2;
+        }));
+
+        // (b) Verify Edge installs 2 equal-cost ECMP legs (`to-up1` and `to-up2`) for `10.77.0.0/16`:
+        assert(wait_until([&] {
+            for (const auto& e : r_edge.engine()->loc_rib_snapshot()) {
+                if (e.prefix == must_cidr("10.77.0.0/16")) {
+                    return e.ecmp_links.size() == 2;
+                }
+            }
+            return false;
+        }));
+
+        // Send 64 distinct UDP 5-tuple flows from Edge TUN -> `10.77.1.50` and verify HRW ECMP
+        // distributes traffic across BOTH Up1 and Up2 while keeping per-flow stickiness!
+        std::atomic<size_t> up1_delivered{0};
+        std::atomic<size_t> up2_delivered{0};
+        const std::vector<uint8_t> payload(64, 0x42);
+        for (uint16_t sport = 20000; sport < 20064; ++sport) {
+            auto pkt = ip_stack::build_udp_ip_packet(
+                must_ip("10.88.0.10"), sport, must_ip("10.77.1.50"), 8080,
+                payload.data(), payload.size(), sport);
+            tun_edge->inject_from_host(pkt);
+        }
+        assert(wait_until([&] {
+            while (tun_up1->pop_to_host().has_value()) ++up1_delivered;
+            while (tun_up2->pop_to_host().has_value()) ++up2_delivered;
+            return (up1_delivered.load() + up2_delivered.load()) == 64;
+        }));
+        assert(up1_delivered.load() >= 16 && up2_delivered.load() >= 16);
+
+        // (c) Multipath Strict RPF (`RFC 3704 §2.2`): return packets from `10.77.1.50` -> `10.88.0.10`
+        //     arriving on BOTH `to-up1` AND `to-up2` MUST pass `strictRpf: true` on Edge!
+        const uint64_t rpf_before = r_edge.fib_router().stats().rpf_drops;
+        auto ret_pkt1 = ip_stack::build_udp_ip_packet(
+            must_ip("10.77.1.50"), 8080, must_ip("10.88.0.10"), 20001,
+            payload.data(), payload.size(), 901);
+        auto ret_pkt2 = ip_stack::build_udp_ip_packet(
+            must_ip("10.77.1.50"), 8080, must_ip("10.88.0.10"), 20002,
+            payload.data(), payload.size(), 902);
+        tun_up1->inject_from_host(ret_pkt1);
+        tun_up2->inject_from_host(ret_pkt2);
+
+        size_t edge_rx = 0;
+        assert(wait_until([&] {
+            while (tun_edge->pop_to_host().has_value()) ++edge_rx;
+            return edge_rx == 2;
+        }));
+        assert(r_edge.fib_router().stats().rpf_drops == rpf_before);
+
+        // (d) Degrade `edge_to_up1` (`data_ready = false`): HRW ECMP immediately shifts 100% of
+        //     subsequent flows to `to-up2` with zero drops!
+        edge_to_up1->transition_health(LinkHealthState::NoData, false, 0);
+        up1_to_edge->transition_health(LinkHealthState::NoData, false, 0);
+        for (uint16_t sport = 21000; sport < 21016; ++sport) {
+            auto pkt = ip_stack::build_udp_ip_packet(
+                must_ip("10.88.0.10"), sport, must_ip("10.77.1.50"), 8080,
+                payload.data(), payload.size(), sport);
+            tun_edge->inject_from_host(pkt);
+        }
+        size_t up2_after_failover = 0;
+        assert(wait_until([&] {
+            while (tun_up2->pop_to_host().has_value()) ++up2_after_failover;
+            return up2_after_failover == 16;
+        }));
+
+        r_edge.stop();
+        r_col.stop();
+        r_rr.stop();
+        r_up2.stop();
+        r_up1.stop();
+    }
+}
+
+// ============================================================================
+// 10. Programmable BGP `route-map` Engine (`importPolicy` & `exportPolicy`)
+// ============================================================================
+
+void test_programmable_route_maps() {
+    // 1. Unit evaluation: `continue: true` multi-clause pipeline, community mutations,
+    //    inbound `remoteAsn` vs outbound `localAsn` prepending, and implicit end-of-map deny.
+    {
+        std::string err;
+        std::vector<RouteMapRule> rules;
+        const auto j = nlohmann::json::parse(R"([
+            {
+                "action": "deny",
+                "prefixes": ["10.99.99.0/24"]
+            },
+            {
+                "action": "permit",
+                "communities": ["65100:10"],
+                "setLocalPref": 220,
+                "addCommunities": ["65200:99"],
+                "removeCommunities": ["65100:10"],
+                "addLargeCommunities": ["65200:1:2"],
+                "continue": true
+            },
+            {
+                "action": "permit",
+                "prefixes": [{"prefix": "10.50.0.0/16", "maxLength": 24}],
+                "prependCount": 2,
+                "setMed": 450,
+                "setOrigin": "incomplete"
+            }
+        ])");
+        assert(parse_route_map_rule_array(j, rules, err));
+
+        // Denied prefix:
+        RouteMapMutableRoute r1;
+        r1.as_path = {{2, {65100}}};
+        assert(!apply_route_map(rules, RouteMapDirection::Import, 65200, 65100,
+                                must_cidr("10.99.99.0/24"), r1));
+
+        // Matched clause 2 (`continue: true`) + clause 3 (terminal `permit`) on Import:
+        RouteMapMutableRoute r2;
+        r2.as_path = {{2, {65100}}};
+        r2.communities = {(65100u << 16) | 10u};
+        assert(apply_route_map(rules, RouteMapDirection::Import, 65200, 65100,
+                               must_cidr("10.50.1.0/24"), r2));
+        assert(r2.local_pref == 220);
+        assert(r2.med == 450u && r2.med_explicitly_set);
+        assert(r2.origin == 2);  // incomplete
+        assert(r2.communities.size() == 1 && r2.communities[0] == ((65200u << 16) | 99u));
+        assert(r2.large_communities.size() == 1 &&
+               (r2.large_communities[0] == BgpLargeCommunity{65200, 1, 2}));
+        // Import `prependCount: 2` MUST prepend `remote_asn` (65100), NEVER `local_asn` (65200)!
+        assert(compute_as_path_length(r2.as_path) == 3);
+        assert(!as_path_contains(r2.as_path, 65200));
+        assert(first_neighbor_as(r2.as_path) == 65100u);
+
+        // Matched clause 2 (`continue: true`) but missed clause 3 -> implicit end-of-map deny!
+        RouteMapMutableRoute r3;
+        r3.as_path = {{2, {65100}}};
+        r3.communities = {(65100u << 16) | 10u};
+        assert(!apply_route_map(rules, RouteMapDirection::Import, 65200, 65100,
+                                must_cidr("10.60.1.0/24"), r3));
+    }
+
+    // 2. Live `BgpEngine` E2E: `importPolicy` + iBGP export + eBGP `exportPolicy` (`prependCount` + `setMed`).
+    {
+        auto [hub_to_up, raw_up] = make_mock_link_pair();
+        auto [hub_to_ibgp, raw_ibgp] = make_mock_link_pair();
+        auto [hub_to_down, raw_down] = make_mock_link_pair();
+
+        std::string err;
+        const auto cfg_opt = RouterConfig::from_json(nlohmann::json::parse(R"({
+            "asn": 65200,
+            "routerId": "10.20.0.1",
+            "tun": { "enabled": false },
+            "routeMaps": {
+                "from-upstream": [
+                    { "action": "deny", "communities": ["65100:666"] },
+                    {
+                        "action": "permit",
+                        "communities": ["65100:200"],
+                        "setLocalPref": 190,
+                        "prependCount": 2,
+                        "addLargeCommunities": ["65200:10:20"]
+                    },
+                    { "action": "permit" }
+                ],
+                "to-downstream": [
+                    { "action": "deny", "prefixes": ["10.40.3.0/24"] },
+                    {
+                        "action": "permit",
+                        "firstAs": 65100,
+                        "prependCount": 2,
+                        "setMed": 777
+                    }
+                ]
+            },
+            "neighbors": [
+                {
+                    "link": "up",
+                    "remoteAsn": 65100,
+                    "keepaliveSec": 3,
+                    "holdTimeSec": 9,
+                    "allowInPrefixes": [{"prefix": "10.0.0.0/8", "maxLength": 24}],
+                    "allowOutPrefixes": [],
+                    "importPolicy": "from-upstream"
+                },
+                {
+                    "link": "ibgp",
+                    "remoteAsn": 65200,
+                    "keepaliveSec": 3,
+                    "holdTimeSec": 9,
+                    "allowInPrefixes": [],
+                    "allowOutPrefixes": [{"prefix": "10.0.0.0/8", "maxLength": 24}]
+                },
+                {
+                    "link": "down",
+                    "remoteAsn": 65300,
+                    "keepaliveSec": 3,
+                    "holdTimeSec": 9,
+                    "allowInPrefixes": [],
+                    "allowOutPrefixes": [{"prefix": "10.0.0.0/8", "maxLength": 24}],
+                    "exportPolicy": "to-downstream"
+                }
+            ]
+        })"), err);
+        assert(cfg_opt.has_value());
+
+        OverlayRouter hub(*cfg_opt);
+        assert(hub.add_peer_link("up", hub_to_up, err));
+        assert(hub.add_peer_link("ibgp", hub_to_ibgp, err));
+        assert(hub.add_peer_link("down", hub_to_down, err));
+        assert(hub.start(err));
+
+        auto complete_handshake = [](MockPeerLink& raw, uint32_t asn, const char* rid) {
+            std::vector<uint8_t> rx;
+            assert(wait_until([&] {
+                uint8_t tmp[512];
+                const size_t n = raw.bgp_channel().try_read(tmp);
+                if (n > 0) rx.insert(rx.end(), tmp, tmp + n);
+                return rx.size() >= 29;
+            }));
+            BgpOpenMessage o;
+            o.my_as_2byte = static_cast<uint16_t>(asn);
+            o.hold_time_sec = 9;
+            o.bgp_identifier = must_ip(rid);
+            o.capabilities.four_octet_asn = asn;
+            auto open_bytes = encode_bgp_open(o);
+            auto ka_bytes = encode_bgp_keepalive();
+            raw.bgp_channel().try_write(open_bytes);
+            raw.bgp_channel().try_write(ka_bytes);
+        };
+
+        complete_handshake(*raw_up, 65100, "10.10.0.1");
+        complete_handshake(*raw_ibgp, 65200, "10.20.0.2");
+        complete_handshake(*raw_down, 65300, "10.30.0.1");
+
+        assert(wait_until([&] {
+            for (const auto& ns : hub.engine()->neighbor_snapshots()) {
+                if (ns.fsm_state != BgpFsmState::Established) return false;
+            }
+            return true;
+        }));
+
+        // Drain initial KEEPALIVEs on `raw_ibgp` and `raw_down`.
+        uint8_t scratch[1024];
+        while (raw_ibgp->bgp_channel().try_read(scratch) > 0) {}
+        while (raw_down->bgp_channel().try_read(scratch) > 0) {}
+
+        auto inject_up = [&](const char* cidr, uint32_t comm) {
+            BgpUpdateAttributes a;
+            a.origin = 0;
+            a.as_path = {{2, {65100}}};
+            a.communities = {comm};
+            a.mp_next_hop = *derive_virtual_link_local(must_ip("10.10.0.1"));
+            a.mp_reach_afi = kAfiIpv4;
+            a.mp_reach_nlri = {must_cidr(cidr)};
+            hub_to_up->mock_channel().inject_raw_inbound(
+                encode_bgp_update({}, {}, 0, a, {}, {true, true, true}));
+        };
+
+        inject_up("10.40.1.0/24", (65100u << 16) | 666u);  // denied by importPolicy!
+        inject_up("10.40.2.0/24", (65100u << 16) | 200u);  // permitted: LP=190, prepend 2x 65100, large comm!
+        inject_up("10.40.3.0/24", (65100u << 16) | 1u);    // permitted on import, denied on `down` exportPolicy!
+
+        assert(wait_until([&] {
+            size_t count = 0;
+            for (const auto& e : hub.engine()->loc_rib_snapshot()) {
+                if (e.prefix == must_cidr("10.40.1.0/24")) return false;
+                if (e.prefix == must_cidr("10.40.2.0/24")) {
+                    assert(e.local_pref == 190 && e.as_path_len == 3);
+                    ++count;
+                }
+                if (e.prefix == must_cidr("10.40.3.0/24")) ++count;
+            }
+            return count == 2;
+        }));
+
+        // Verify `policy_rejects_in == 1` on `up` and `policy_rejects_out >= 1` on `down`:
+        for (const auto& ns : hub.engine()->neighbor_snapshots()) {
+            if (ns.link_name == "up") assert(ns.policy_rejects_in == 1);
+            if (ns.link_name == "down") assert(ns.policy_rejects_out >= 1);
+        }
+
+        // Read exported UPDATE on `raw_down` (eBGP AS 65300) and verify:
+        // - `10.40.2.0/24` was exported with `MED = 777`, Large Community `65200:10:20`, and
+        //   `AS_PATH` = `[65200, 65200, 65200, 65100, 65100, 65100]` (len 6 = 3x 65200 + 3x 65100)!
+        // - `10.40.3.0/24` was NOT exported!
+        std::vector<uint8_t> down_rx;
+        std::vector<DecodedBgpUpdate> down_upds;
+        assert(wait_until([&] {
+            const size_t n = raw_down->bgp_channel().try_read(scratch);
+            if (n > 0) down_rx.insert(down_rx.end(), scratch, scratch + n);
+            while (down_rx.size() >= kBgpHeaderSize) {
+                BgpErrorCode ec;
+                uint8_t es;
+                std::vector<uint8_t> ed;
+                auto hdr = peek_bgp_frame_header(down_rx, true, ec, es, ed);
+                if (!hdr.has_value() || down_rx.size() < hdr->length) break;
+                if (hdr->type == BgpMessageType::Update) {
+                    down_upds.push_back(decode_bgp_update(
+                        std::span<const uint8_t>(down_rx.data(), hdr->length),
+                        {true, true, true}));
+                }
+                down_rx.erase(down_rx.begin(),
+                              down_rx.begin() + static_cast<std::ptrdiff_t>(hdr->length));
+            }
+            return !down_upds.empty();
+        }));
+
+        bool saw_40_2 = false;
+        for (const auto& u : down_upds) {
+            for (const auto& p : u.attrs.mp_reach_nlri) {
+                assert(p != must_cidr("10.40.3.0/24"));
+                if (p == must_cidr("10.40.2.0/24")) {
+                    saw_40_2 = true;
+                    assert(u.attrs.med == 777u);
+                    assert(compute_as_path_length(u.attrs.as_path) == 6);
+                    assert(first_neighbor_as(u.attrs.as_path) == 65200u);
+                    assert(!u.attrs.large_communities.empty() &&
+                           (u.attrs.large_communities[0] == BgpLargeCommunity{65200, 10, 20}));
+                }
+            }
+        }
+        assert(saw_40_2);
+
+        hub.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
-    std::printf("[1/7] BGP wire codec, capabilities, extended message & RFC 7606...\n");
+    std::printf("[1/10] BGP wire codec, capabilities, extended message & RFC 7606...\n");
     test_bgp_wire_codec_and_rfc7606();
 
-    std::printf("[2/7] Prefix allowlists, default-route guard, bogons, loops & max_prefixes...\n");
+    std::printf("[2/10] Prefix allowlists, default-route guard, bogons, loops & max_prefixes...\n");
     test_prefix_policy_bogon_and_max_prefixes();
 
-    std::printf("[3/7] Fragment flow hashing, RFC 1624 TTL checksum & ICMP source guard...\n");
+    std::printf("[3/10] Fragment flow hashing, RFC 1624 TTL checksum & ICMP source guard...\n");
     test_flow_hash_and_rfc1624_and_icmp_source_guard();
 
-    std::printf("[4/7] 4-node diamond OverlayRouter mesh, MTU/fragmentation, RPF & <50ms failover...\n");
+    std::printf("[4/10] 4-node diamond OverlayRouter mesh, MTU/fragmentation, RPF & <50ms failover...\n");
     test_four_node_diamond_mesh_and_failover();
 
-    std::printf("[5/7] RFC 4456 route reflection, telemetry hysteresis & external TCP peering...\n");
+    std::printf("[5/10] RFC 4456 route reflection, telemetry hysteresis & external TCP peering...\n");
     test_route_reflection_telemetry_and_external_tcp();
 
-    std::printf("[6/7] KernelRouteSync underlay reservation, conflict decline & route ownership...\n");
+    std::printf("[6/10] KernelRouteSync underlay reservation, conflict decline & route ownership...\n");
     test_kernel_route_sync_ownership_and_underlay_reservation();
 
-    std::printf("[7/7] Multi-threaded lock-free FIB epoch rotation & FD leak parity...\n");
+    std::printf("[7/10] Multi-threaded lock-free FIB epoch rotation & FD leak parity...\n");
     test_multithreaded_lockfree_fib_and_fd_parity();
+
+    std::printf("[8/10] RFC 9234 BGP roles, valley-free OTC & RFC 1997/3765 communities...\n");
+    test_rfc9234_roles_otc_and_well_known_communities();
+
+    std::printf("[9/10] RFC 7911 ADD-PATH, multi-peer HRW ECMP & multipath strict RPF...\n");
+    test_rfc7911_add_path_and_multi_peer_ecmp();
+
+    std::printf("[10/10] Programmable BGP route-map policy engine (importPolicy & exportPolicy)...\n");
+    test_programmable_route_maps();
 
     std::printf("ALL BGP & FIB TESTS PASSED.\n");
     return 0;

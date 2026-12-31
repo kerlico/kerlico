@@ -132,6 +132,52 @@ uint32_t finalize_flow_hash(uint64_t h) noexcept {
     return out == 0 ? 1u : out;
 }
 
+uint64_t avalanche64(uint64_t h) noexcept {
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+
+uint64_t compute_ecmp_leg_seed(std::string_view name) noexcept {
+    const uint64_t fnv = fnv1a_mix(14695981039346656037ULL,
+                                   reinterpret_cast<const uint8_t*>(name.data()),
+                                   name.size());
+    return avalanche64(fnv ^ 0xA5A5F0F05A5A0F0FULL);
+}
+
+PeerLink* select_live_ecmp_peer_link(const FibRouteEntry& route, uint32_t flow_hash) noexcept {
+    auto is_leg_live = [](const std::shared_ptr<PeerLink>& link,
+                          const std::shared_ptr<std::atomic<bool>>& retired) noexcept -> bool {
+        if (!link) return false;
+        if (retired && retired->load(std::memory_order_acquire)) return false;
+        return link->metrics().data_ready;
+    };
+
+    if (route.ecmp_legs.size() <= 1) {
+        if (!route.ecmp_legs.empty()) {
+            const auto& leg = route.ecmp_legs.front();
+            return is_leg_live(leg.peer_link, leg.link_retired) ? leg.peer_link.get() : nullptr;
+        }
+        return is_leg_live(route.peer_link, route.link_retired) ? route.peer_link.get() : nullptr;
+    }
+
+    const uint64_t mixed_flow = static_cast<uint64_t>(flow_hash) * 0x9E3779B97F4A7C15ULL;
+    PeerLink* best_link = nullptr;
+    uint64_t best_score = 0;
+    for (const auto& leg : route.ecmp_legs) {
+        if (!is_leg_live(leg.peer_link, leg.link_retired)) continue;
+        const uint64_t score = avalanche64(mixed_flow ^ leg.hash_seed);
+        if (best_link == nullptr || score > best_score) {
+            best_link = leg.peer_link.get();
+            best_score = score;
+        }
+    }
+    return best_link;
+}
+
 struct Ipv6HeaderWalkResult {
     bool valid{false};
     bool is_fragmented{false};
@@ -298,6 +344,27 @@ bool NeighborIngressPolicy::allows_prefix_and_accepted(
 void FibSnapshot::add_route(FibRouteEntry entry) {
     if (!entry.prefix.network.valid()) return;
     entry.prefix = canonicalize_cidr(entry.prefix);
+    if (entry.disposition == FibDisposition::PeerLink) {
+        if (entry.ecmp_legs.empty() && entry.peer_link) {
+            FibEcmpNextHop leg;
+            leg.neighbor_name = entry.neighbor_name;
+            leg.peer_link = entry.peer_link;
+            leg.link_retired = entry.link_retired;
+            leg.hash_seed = compute_ecmp_leg_seed(leg.neighbor_name);
+            entry.ecmp_legs.push_back(std::move(leg));
+        } else if (!entry.ecmp_legs.empty()) {
+            for (auto& leg : entry.ecmp_legs) {
+                if (leg.hash_seed == 0) {
+                    leg.hash_seed = compute_ecmp_leg_seed(leg.neighbor_name);
+                }
+            }
+            if (!entry.peer_link) {
+                entry.neighbor_name = entry.ecmp_legs.front().neighbor_name;
+                entry.peer_link = entry.ecmp_legs.front().peer_link;
+                entry.link_retired = entry.ecmp_legs.front().link_retired;
+            }
+        }
+    }
     const int32_t idx = static_cast<int32_t>(entries_.size());
     const bool is_v4 = entry.prefix.network.is_v4();
     entries_.push_back(std::move(entry));
@@ -327,9 +394,19 @@ bool FibSnapshot::validate_ingress_source(const std::string& ingress_neighbor,
     if (!it->second.allows_prefix_and_accepted(src_ip)) return false;
     if (it->second.strict_rpf) {
         const FibRouteEntry* best = lookup(src_ip);
-        if (best == nullptr ||
-            best->disposition != FibDisposition::PeerLink ||
-            best->neighbor_name != ingress_neighbor) {
+        if (best == nullptr || best->disposition != FibDisposition::PeerLink) {
+            return false;
+        }
+        bool matches_leg = (best->neighbor_name == ingress_neighbor);
+        if (!matches_leg) {
+            for (const auto& leg : best->ecmp_legs) {
+                if (leg.neighbor_name == ingress_neighbor) {
+                    matches_leg = true;
+                    break;
+                }
+            }
+        }
+        if (!matches_leg) {
             return false;
         }
     }
@@ -651,19 +728,14 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
     std::atomic<uint64_t>* ok_counter = nullptr;
 
     if (route.disposition == FibDisposition::PeerLink) {
-        if (!route.peer_link ||
-            (route.link_retired && route.link_retired->load(std::memory_order_acquire))) {
+        const uint32_t pkt_flow_hash = compute_flow_hash(working_pkt);
+        PeerLink* link_raw = select_live_ecmp_peer_link(route, pkt_flow_hash);
+        if (link_raw == nullptr) {
             link_unavailable_drops_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        const LinkMetrics lm = route.peer_link->metrics();
-        if (!lm.data_ready) {
-            link_unavailable_drops_.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        egress_mtu = route.peer_link->effective_mtu();
+        egress_mtu = link_raw->effective_mtu();
         if (egress_mtu == 0) egress_mtu = 1360;
-        PeerLink* link_raw = route.peer_link.get();
         send_one = [link_raw](std::span<const uint8_t> frame) {
             const uint32_t fh = compute_flow_hash(frame);
             return link_raw->send_ip_packet(frame, fh);
@@ -892,18 +964,19 @@ void FibRouter::dispatch_generated_icmp(
     }
 
     if (back_route->disposition == FibDisposition::PeerLink) {
-        if (!back_route->peer_link ||
-            (back_route->link_retired &&
-             back_route->link_retired->load(std::memory_order_acquire)) ||
-            !back_route->peer_link->metrics().data_ready) {
+        // Select any live ECMP leg deterministically from target_ip bytes for generated ICMP.
+        const uint64_t tseed = fnv1a_mix(14695981039346656037ULL, target_ip.bytes.data(),
+                                         target_ip.is_v4() ? 4 : 16);
+        PeerLink* link_raw = select_live_ecmp_peer_link(*back_route, finalize_flow_hash(tseed));
+        if (link_raw == nullptr) {
             return;
         }
-        uint16_t out_mtu = back_route->peer_link->effective_mtu();
+        uint16_t out_mtu = link_raw->effective_mtu();
         if (out_mtu == 0) out_mtu = 1280;
         auto icmp_pkt = build_fn(out_mtu);
         if (icmp_pkt.empty()) return;
         const uint32_t fh = compute_flow_hash(icmp_pkt);
-        if (back_route->peer_link->send_ip_packet(icmp_pkt, fh)) {
+        if (link_raw->send_ip_packet(icmp_pkt, fh)) {
             icmp_errors_sent_.fetch_add(1, std::memory_order_relaxed);
         }
         return;

@@ -430,6 +430,279 @@ int main() {
       }
     })").has_value());
 
+    // 4. RFC 9234 `localRole` and `strictRole` validation + Gao-Rexford default `localPref`.
+    {
+        auto role_cfg = ok(R"({
+          "inbounds": [],
+          "links": {
+            "up":   { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500 },
+            "lat":  { "protocol": "p", "mode": "dial", "address": "1.1.1.2", "port": 4500 },
+            "down": { "protocol": "p", "mode": "dial", "address": "1.1.1.3", "port": 4500 },
+            "over": { "protocol": "p", "mode": "dial", "address": "1.1.1.4", "port": 4500 }
+          },
+          "bgp": {
+            "asn": 65200,
+            "routerId": "10.20.0.1",
+            "neighbors": [
+              { "link": "up",   "remoteAsn": 65100, "localRole": "customer", "strictRole": true, "allowInPrefixes": [], "allowOutPrefixes": [] },
+              { "link": "lat",  "remoteAsn": 65201, "localRole": "peer",     "allowInPrefixes": [], "allowOutPrefixes": [] },
+              { "link": "down", "remoteAsn": 65300, "localRole": "provider", "allowInPrefixes": [], "allowOutPrefixes": [] },
+              { "link": "over", "remoteAsn": 65101, "localRole": "customer", "localPref": 100, "allowInPrefixes": [], "allowOutPrefixes": [] }
+            ],
+            "externalNeighbors": [
+              { "address": "192.0.2.20", "remoteAsn": 65400, "localRole": "rs-client", "strictRole": true, "allowInPrefixes": [], "allowOutPrefixes": [] },
+              { "address": "192.0.2.21", "remoteAsn": 65401, "localRole": "rs", "allowInPrefixes": [], "allowOutPrefixes": [] }
+            ]
+          }
+        })");
+        assert(role_cfg.has_value());
+        assert(role_cfg->bgp->neighbors[0].local_role == std::optional<std::string>("customer"));
+        assert(role_cfg->bgp->neighbors[0].strict_role);
+        assert(role_cfg->bgp->neighbors[0].local_pref == 50 && !role_cfg->bgp->neighbors[0].local_pref_explicit);
+        assert(role_cfg->bgp->neighbors[1].local_pref == 100);
+        assert(role_cfg->bgp->neighbors[2].local_pref == 150);
+        assert(role_cfg->bgp->neighbors[3].local_pref == 100 && role_cfg->bgp->neighbors[3].local_pref_explicit);
+        assert(role_cfg->bgp->external_neighbors[0].local_pref == 100 && role_cfg->bgp->external_neighbors[0].strict_role);
+        assert(role_cfg->bgp->external_neighbors[1].local_pref == 150);
+
+        // Unknown role, localRole on iBGP (remoteAsn == asn), and strictRole without localRole:
+        assert(rejected(R"({
+          "inbounds": [],
+          "bgp": {
+            "asn": 65200, "routerId": "10.20.0.1",
+            "externalNeighbors": [{ "address": "192.0.2.10", "remoteAsn": 65099, "localRole": "tier1", "allowInPrefixes": [], "allowOutPrefixes": [] }]
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "bgp": {
+            "asn": 65200, "routerId": "10.20.0.1",
+            "externalNeighbors": [{ "address": "192.0.2.10", "remoteAsn": 65200, "localRole": "peer", "allowInPrefixes": [], "allowOutPrefixes": [] }]
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "bgp": {
+            "asn": 65200, "routerId": "10.20.0.1",
+            "externalNeighbors": [{ "address": "192.0.2.10", "remoteAsn": 65099, "strictRole": true, "allowInPrefixes": [], "allowOutPrefixes": [] }]
+          }
+        })"));
+    }
+
+    // 5. ECMP `maxPaths`, RFC 7911 `addPath`, `routeMaps`, and opt-in `p2pAssist` / `links.<name>.p2p`.
+    {
+        auto full_cfg = ok(R"({
+          "inbounds": [
+            { "tag": "s", "protocol": "p", "listen": "127.0.0.1", "port": 1080 }
+          ],
+          "p2pAssist": {
+            "enabled": true,
+            "listen": "::",
+            "port": 19443,
+            "secretFile": "/tmp/p2p.key",
+            "waitLeaseMs": 12000,
+            "dualStack": true
+          },
+          "links": {
+            "nat-dial": {
+              "protocol": "p",
+              "mode": "dial",
+              "settings": { "linkId": "00112233445566778899aabbccddeeff" },
+              "p2p": {
+                "assistAddress": "assist.ddns.example.com",
+                "assistPort": 19443,
+                "secretFile": "/tmp/p2p.key",
+                "enableIpv6": true,
+                "maxFailures": 3,
+                "cooldownMs": 45000
+              }
+            },
+            "nat-listen": {
+              "protocol": "p",
+              "mode": "listen",
+              "p2p": {
+                "assistAddress": "203.0.113.10",
+                "assistPort": 19443,
+                "secretFile": "/tmp/p2p.key",
+                "rendezvousId": "fedcba98765432100123456789abcdef",
+                "bindAddress": "0.0.0.0",
+                "bindPort": 24500,
+                "bindAddressV6": "::",
+                "bindPortV6": 24500,
+                "mappedEndpoints": [
+                  "node-b.dynv6.net:24500",
+                  "[2001:db8::8]:24500",
+                  "198.51.100.8:24500"
+                ]
+              }
+            }
+          },
+          "bgp": {
+            "asn": 65200,
+            "routerId": "10.20.0.1",
+            "maxPaths": 8,
+            "routeMaps": {
+              "in-map": [
+                { "action": "permit", "communities": ["no-export"], "setLocalPref": 180, "continue": true },
+                { "action": "permit", "prependCount": 2 }
+              ]
+            },
+            "neighbors": [
+              {
+                "link": "nat-dial",
+                "remoteAsn": 65201,
+                "localRole": "peer",
+                "addPath": "both",
+                "addPathMax": 8,
+                "importPolicy": "in-map",
+                "exportPolicy": [
+                  { "action": "permit", "setMed": 120, "addLargeCommunities": ["65200:1:1"] }
+                ],
+                "allowInPrefixes": ["10.0.0.0/8"],
+                "allowOutPrefixes": ["10.0.0.0/8"]
+              }
+            ]
+          }
+        })");
+        assert(full_cfg.has_value());
+        assert(full_cfg->p2p_assist.has_value() && full_cfg->p2p_assist->enabled);
+        assert(full_cfg->bgp->max_paths == 8);
+        assert(full_cfg->bgp->neighbors[0].add_path == bgp::BgpAddPathMode::Both);
+        assert(full_cfg->bgp->neighbors[0].add_path_max == 8);
+        assert(full_cfg->bgp->neighbors[0].import_policy.has_value());
+        assert(full_cfg->bgp->neighbors[0].export_policy.has_value());
+        // `nat-dial` inherited `rendezvousId` from `settings.linkId`, and `nat-listen` parsed
+        // IPv6 + DDNS `mappedEndpoints`:
+        assert(full_cfg->p2p_assist->listen == "::" && full_cfg->p2p_assist->dual_stack);
+        for (const auto& l : full_cfg->links) {
+            if (l.name == "nat-dial") {
+                assert(l.p2p.has_value() &&
+                       l.p2p->rendezvous_id_hex == "00112233445566778899aabbccddeeff" &&
+                       l.p2p->enable_ipv6 &&
+                       l.p2p->max_consecutive_failures == 3 &&
+                       l.p2p->cooldown_ms == 45000);
+            } else if (l.name == "nat-listen") {
+                assert(l.p2p.has_value() &&
+                       l.p2p->bind_address_v6 == "::" &&
+                       l.p2p->bind_port_v6 == 24500 &&
+                       l.p2p->mapped_endpoints.size() == 3 &&
+                       l.p2p->mapped_endpoints[0] == "node-b.dynv6.net:24500");
+            }
+        }
+
+        // Dual-stack `p2pAssist` (`listen: "::"`, `dualStack: true`) ALSO claims IPv4 `0.0.0.0:port`,
+        // so an IPv4 inbound on the same port MUST be rejected unless `dualStack: false`:
+        assert(rejected(R"({
+          "inbounds": [{ "tag": "s4", "protocol": "p", "listen": "127.0.0.1", "port": 19443 }],
+          "p2pAssist": { "enabled": true, "listen": "::", "port": 19443, "secretFile": "/tmp/k", "dualStack": true }
+        })"));
+        assert(ok(R"({
+          "inbounds": [{ "tag": "s4", "protocol": "p", "listen": "127.0.0.1", "port": 19443 }],
+          "p2pAssist": { "enabled": true, "listen": "::", "port": 19443, "secretFile": "/tmp/k", "dualStack": false }
+        })").has_value());
+
+        // Rejections for invalid `bindAddressV6`, invalid `mappedEndpoints` (unbracketed IPv6,
+        // port 0, >4 entries), and out-of-range `cooldownMs`:
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "bad-v6": {
+              "protocol": "p", "mode": "dial",
+              "p2p": {
+                "assistAddress": "1.2.3.4", "assistPort": 19443, "secretFile": "/tmp/k",
+                "rendezvousId": "00112233445566778899aabbccddeeff",
+                "bindAddressV6": "0.0.0.0"
+              }
+            }
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "bad-map": {
+              "protocol": "p", "mode": "listen",
+              "p2p": {
+                "assistAddress": "1.2.3.4", "assistPort": 19443, "secretFile": "/tmp/k",
+                "rendezvousId": "00112233445566778899aabbccddeeff",
+                "mappedEndpoints": ["2001:db8::1:24500"]
+              }
+            }
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "too-many-map": {
+              "protocol": "p", "mode": "listen",
+              "p2p": {
+                "assistAddress": "1.2.3.4", "assistPort": 19443, "secretFile": "/tmp/k",
+                "rendezvousId": "00112233445566778899aabbccddeeff",
+                "mappedEndpoints": ["a.test:1", "b.test:2", "c.test:3", "d.test:4", "e.test:5"]
+              }
+            }
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "bad-cd": {
+              "protocol": "p", "mode": "dial",
+              "p2p": {
+                "assistAddress": "1.2.3.4", "assistPort": 19443, "secretFile": "/tmp/k",
+                "rendezvousId": "00112233445566778899aabbccddeeff",
+                "cooldownMs": 100
+              }
+            }
+          }
+        })"));
+
+        // Rejections: p2pAssist colliding with inbound port, unknown routeMap name,
+        // maxPaths > 64, deny rule with mutations, and p2p link combined with `via`:
+        assert(rejected(R"({
+          "inbounds": [{ "tag": "s", "protocol": "p", "listen": "0.0.0.0", "port": 19443 }],
+          "p2pAssist": { "enabled": true, "listen": "127.0.0.1", "port": 19443, "secretFile": "/tmp/k" }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "bgp": {
+            "asn": 65200, "routerId": "10.20.0.1", "maxPaths": 65
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "bgp": {
+            "asn": 65200, "routerId": "10.20.0.1",
+            "externalNeighbors": [{
+              "address": "192.0.2.10", "remoteAsn": 65099,
+              "importPolicy": "missing-map",
+              "allowInPrefixes": [], "allowOutPrefixes": []
+            }]
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "bgp": {
+            "asn": 65200, "routerId": "10.20.0.1",
+            "routeMaps": {
+              "bad": [{ "action": "deny", "setLocalPref": 200 }]
+            }
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "landings": { "e1": { "protocol": "p", "address": "1.2.3.4", "port": 443 } },
+          "links": {
+            "bad-p2p": {
+              "protocol": "p", "mode": "dial", "via": "landing:e1",
+              "p2p": {
+                "assistAddress": "1.2.3.4", "assistPort": 19443,
+                "secretFile": "/tmp/k", "rendezvousId": "00112233445566778899aabbccddeeff"
+              }
+            }
+          }
+        })"));
+    }
+
     std::printf("server link and bgp config tests ok\n");
     return 0;
 }

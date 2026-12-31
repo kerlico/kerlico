@@ -31,8 +31,10 @@ target_include_directories(kerlico-json INTERFACE ${SDK}/third_party)
 add_library(kerlico-dns STATIC ${K}/dns/dns.cpp)
 target_link_libraries(kerlico-dns PUBLIC kerlico-core kerlico-json)
 
-add_library(kerlico-outbound STATIC ${K}/outbound/outbound.cpp)
-target_link_libraries(kerlico-outbound PUBLIC kerlico-core kerlico-dns)
+add_library(kerlico-outbound STATIC
+  ${K}/outbound/outbound.cpp
+  ${K}/outbound/p2p_assist.cpp)
+target_link_libraries(kerlico-outbound PUBLIC kerlico-core kerlico-dns PRIVATE kerlico-crypto)
 
 add_library(kerlico-ipstack STATIC ${K}/ip_stack/ip_stack.cpp)
 target_include_directories(kerlico-ipstack PUBLIC ${K}/ip_stack)
