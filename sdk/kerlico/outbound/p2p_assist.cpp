@@ -1303,7 +1303,7 @@ void P2pAssistServer::stop() {
     impl_->stop_flag.store(true, std::memory_order_release);
     if (impl_->stop_wfd >= 0) {
         const uint8_t b = 1;
-        (void)::write(impl_->stop_wfd, &b, 1);
+        if (::write(impl_->stop_wfd, &b, 1) < 0) {}
     }
     if (impl_->thread.joinable()) {
         impl_->thread.join();
@@ -1432,7 +1432,7 @@ bool P2pPunchCoordinator::init_locked(std::string& error) {
     stop_write_fd_ = pfd[1];
     if (stopped_.load(std::memory_order_acquire)) {
         const uint8_t b = 1;
-        (void)::write(stop_write_fd_, &b, 1);
+        if (::write(stop_write_fd_, &b, 1) < 0) {}
     }
     initialized_ = true;
     return true;
@@ -1443,7 +1443,7 @@ void P2pPunchCoordinator::stop() {
     const bool already = stopped_.exchange(true, std::memory_order_acq_rel);
     if (!already && stop_write_fd_ >= 0) {
         const uint8_t b = 1;
-        (void)::write(stop_write_fd_, &b, 1);
+        if (::write(stop_write_fd_, &b, 1) < 0) {}
     }
     lifecycle_cv_.notify_all();
 }

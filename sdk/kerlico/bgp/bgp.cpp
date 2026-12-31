@@ -2923,7 +2923,7 @@ void BgpEngine::wake_loop() noexcept {
     if (wfd < 0) return;
     if (!wake_pending_.exchange(true, std::memory_order_acq_rel)) {
         const uint8_t b = 1;
-        (void)::write(wfd, &b, 1);
+        if (::write(wfd, &b, 1) < 0) {}
     }
 }
 
