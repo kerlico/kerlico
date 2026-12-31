@@ -70,6 +70,167 @@ bool tcp_binds_collide(const CanonicalIpBind& a, const CanonicalIpBind& b) {
     return a.wildcard || b.wildcard || a.canonical == b.canonical;
 }
 
+struct CanonicalIpRangeBind {
+    int family{0};
+    std::string canonical;
+    bool wildcard{false};
+    uint16_t start_port{0};
+    uint16_t end_port{0};
+};
+
+bool ip_hosts_overlap(int fam_a, bool wild_a, const std::string& ip_a,
+                      int fam_b, bool wild_b, const std::string& ip_b) {
+    if (fam_a != fam_b) return false;
+    return wild_a || wild_b || ip_a == ip_b;
+}
+
+bool range_collides_with_single(const CanonicalIpRangeBind& r, const CanonicalIpBind& b) {
+    if (b.port < r.start_port || b.port > r.end_port) return false;
+    return ip_hosts_overlap(r.family, r.wildcard, r.canonical,
+                            b.family, b.wildcard, b.canonical);
+}
+
+bool ranges_collide(const CanonicalIpRangeBind& a, const CanonicalIpRangeBind& b) {
+    if (a.end_port < b.start_port || b.end_port < a.start_port) return false;
+    return ip_hosts_overlap(a.family, a.wildcard, a.canonical,
+                            b.family, b.wildcard, b.canonical);
+}
+
+constexpr size_t kMaxForwardSocketBindings = 16384;
+
+bool parse_strict_port_u16(std::string_view s, uint16_t& out) {
+    if (s.empty() || s.size() > 5) return false;
+    if (s.size() > 1 && s.front() == '0') return false;
+    uint32_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10u + static_cast<uint32_t>(c - '0');
+    }
+    if (v == 0 || v > 65535u) return false;
+    out = static_cast<uint16_t>(v);
+    return true;
+}
+
+bool parse_port_range_item(const json& item, PortRange& out, std::string& error) {
+    if (item.is_number_integer() || item.is_number_unsigned()) {
+        uint64_t p = 0;
+        if (!read_u64_strict(item, p) || p == 0 || p > 65535) {
+            error = "forward port out of range 1..65535";
+            return false;
+        }
+        out.start = static_cast<uint16_t>(p);
+        out.end = static_cast<uint16_t>(p);
+        return true;
+    }
+    if (!item.is_string()) {
+        error = "forward port entry must be an integer or 'start-end' string";
+        return false;
+    }
+    const std::string s = item.get<std::string>();
+    const auto dash = s.find('-');
+    if (dash == std::string::npos) {
+        uint16_t p = 0;
+        if (!parse_strict_port_u16(s, p)) {
+            error = "bad forward port '" + s + "'";
+            return false;
+        }
+        out.start = p;
+        out.end = p;
+        return true;
+    }
+    if (s.find('-', dash + 1) != std::string::npos) {
+        error = "bad forward port range '" + s + "'";
+        return false;
+    }
+    uint16_t p0 = 0;
+    uint16_t p1 = 0;
+    if (!parse_strict_port_u16(std::string_view(s).substr(0, dash), p0) ||
+        !parse_strict_port_u16(std::string_view(s).substr(dash + 1), p1) ||
+        p0 > p1) {
+        error = "bad forward port range '" + s + "'";
+        return false;
+    }
+    out.start = p0;
+    out.end = p1;
+    return true;
+}
+
+bool parse_forward_ports(const json& val, std::vector<PortRange>& out, std::string& error) {
+    out.clear();
+    if (val.is_array()) {
+        if (val.empty()) {
+            error = "forward ports array cannot be empty";
+            return false;
+        }
+        out.reserve(val.size());
+        for (const auto& item : val) {
+            PortRange r{};
+            if (!parse_port_range_item(item, r, error)) return false;
+            out.push_back(r);
+        }
+    } else {
+        PortRange r{};
+        if (!parse_port_range_item(val, r, error)) return false;
+        out.push_back(r);
+    }
+    // Reject overlapping or duplicate ports within the same forward rule.
+    for (size_t i = 0; i < out.size(); ++i) {
+        for (size_t j = i + 1; j < out.size(); ++j) {
+            if (out[i].start <= out[j].end && out[j].start <= out[i].end) {
+                error = "forward ports contain overlapping or duplicate ranges";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void compute_bgp_local_forward_families(const BgpServerConfig& bgp,
+                                        bool forward_client_enabled,
+                                        bool& has_v4,
+                                        bool& has_v6) {
+    has_v4 = false;
+    has_v6 = false;
+    auto scan_cidrs = [&](const std::vector<std::string>& cidrs) {
+        for (const auto& text : cidrs) {
+            auto ic = bgp::parse_interface_cidr(text);
+            if (!ic.has_value() || !ic->network.valid()) continue;
+            if (ic->network.is_v4()) has_v4 = true;
+            if (ic->network.is_v6() && !bgp::is_link_local_v6(ic->network)) has_v6 = true;
+        }
+    };
+    if (!bgp.tun.addresses.empty()) {
+        scan_cidrs(bgp.tun.addresses);
+        return;
+    }
+    if (bgp.tun.enabled || !forward_client_enabled) return;
+
+    const auto rid = ip_stack::IpAddr::parse(bgp.router_id);
+    for (const auto& text : bgp.networks) {
+        auto net = bgp::parse_strict_cidr(text);
+        if (!net.has_value() || !net->network.valid() || bgp::is_bogon_or_reserved_nlri(*net)) {
+            continue;
+        }
+        if (!has_v4 && rid.has_value() && rid->is_v4() &&
+            net->network.is_v4() && net->contains(*rid)) {
+            has_v4 = true;
+        }
+        if (!has_v4 && net->network.is_v4() && net->prefix == 32 &&
+            !bgp::is_unspecified_addr(net->network) &&
+            !bgp::is_loopback_addr(net->network) &&
+            !bgp::is_multicast_or_broadcast_addr(net->network)) {
+            has_v4 = true;
+        }
+        if (!has_v6 && net->network.is_v6() && net->prefix == 128 &&
+            !bgp::is_unspecified_addr(net->network) &&
+            !bgp::is_loopback_addr(net->network) &&
+            !bgp::is_link_local_v6(net->network) &&
+            !bgp::is_multicast_or_broadcast_addr(net->network)) {
+            has_v6 = true;
+        }
+    }
+}
+
 bool parse_cidr(const std::string& text, bool allow_zero_prefix, uint8_t& prefix_len_out,
                 uint8_t& family_bits_out) {
     auto slash = text.find('/');
@@ -415,6 +576,25 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
 
     ServerConfig config;
 
+    if (root.contains("processName")) {
+        if (!root["processName"].is_string()) {
+            error = "processName must be a string";
+            return std::nullopt;
+        }
+        const std::string pname = root["processName"].get<std::string>();
+        if (pname.empty() || pname.size() > 63) {
+            error = "processName length must be in 1..63";
+            return std::nullopt;
+        }
+        for (unsigned char ch : pname) {
+            if (ch < 0x21u || ch > 0x7Eu || ch == '/') {
+                error = "processName must contain only non-slash printable ASCII characters";
+                return std::nullopt;
+            }
+        }
+        config.process_name = pname;
+    }
+
     // Named landing endpoints. Names are unique and never collide with a
     // policy name (docs/architecture.md §3.2).
     std::set<std::string> endpoint_names;
@@ -668,7 +848,8 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             error = "duplicate node tag " + node.tag;
             return std::nullopt;
         }
-        if (node.tag.empty() || node.protocol.empty() || node.port == 0) {
+        if (node.tag.empty() || node.tag.find('>') != std::string::npos ||
+            node.protocol.empty() || node.port == 0) {
             error = "bad node " + node.tag;
             return std::nullopt;
         }
@@ -884,6 +1065,28 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
     // Optional peer-link definitions (`links.<name>`).
     std::set<std::string> link_names;
     std::vector<CanonicalIpBind> link_binds;
+    std::vector<CanonicalIpBind> udp_binds;
+    if (config.dns.listen.has_value()) {
+        uint16_t dport = config.dns.listen_port.value_or(53);
+        if (auto b = make_canonical_bind(*config.dns.listen, dport)) {
+            udp_binds.push_back(std::move(*b));
+        }
+    }
+    for (const auto& node : config.nodes) {
+        if (auto b = make_canonical_bind(node.listen, node.port)) {
+            udp_binds.push_back(std::move(*b));
+        }
+    }
+    if (config.p2p_assist.has_value() && config.p2p_assist->enabled) {
+        if (auto b = make_canonical_bind(config.p2p_assist->listen, config.p2p_assist->port)) {
+            udp_binds.push_back(std::move(*b));
+        }
+        if (config.p2p_assist->listen == "::" && config.p2p_assist->dual_stack) {
+            if (auto b4 = make_canonical_bind("0.0.0.0", config.p2p_assist->port)) {
+                udp_binds.push_back(std::move(*b4));
+            }
+        }
+    }
     if (root.contains("links")) {
         if (!root["links"].is_object()) {
             error = "links is not a JSON object";
@@ -1327,6 +1530,170 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 link.fast_failover_explicit = true;
             }
 
+            if (item.contains("reliability")) {
+                if (!item["reliability"].is_object()) {
+                    error = "link " + name + " has non-object reliability";
+                    return std::nullopt;
+                }
+                const auto& jr = item["reliability"];
+                static const std::set<std::string> kAllowedReliabilityKeys = {
+                    "enabled", "mode", "windowMs", "flushMs", "jitterBufferMs",
+                    "dataShards", "parityShards", "smallPacketBytes", "stripeLandings",
+                };
+                for (auto rit = jr.begin(); rit != jr.end(); ++rit) {
+                    if (kAllowedReliabilityKeys.count(rit.key()) == 0) {
+                        error = "link " + name + " reliability has unknown key " + rit.key();
+                        return std::nullopt;
+                    }
+                }
+                LinkReliabilityConfig rcfg;
+                rcfg.enabled = true;
+                bool explicit_enabled = false;
+                if (jr.contains("enabled")) {
+                    if (!jr["enabled"].is_boolean()) {
+                        error = "link " + name + " reliability enabled must be boolean";
+                        return std::nullopt;
+                    }
+                    rcfg.enabled = jr["enabled"].get<bool>();
+                    explicit_enabled = true;
+                }
+                if (jr.contains("mode")) {
+                    if (!jr["mode"].is_string()) {
+                        error = "link " + name + " reliability mode must be string";
+                        return std::nullopt;
+                    }
+                    const std::string m = jr["mode"].get<std::string>();
+                    if (m == "off") {
+                        rcfg.mode = LinkReliabilityMode::Off;
+                        if (!explicit_enabled) {
+                            rcfg.enabled = false;
+                        } else if (rcfg.enabled) {
+                            error = "link " + name + " reliability cannot enable mode 'off'";
+                            return std::nullopt;
+                        }
+                    } else if (m == "adaptive") {
+                        rcfg.mode = LinkReliabilityMode::Adaptive;
+                    } else if (m == "fec") {
+                        rcfg.mode = LinkReliabilityMode::Fec;
+                    } else if (m == "duplicate") {
+                        rcfg.mode = LinkReliabilityMode::Duplicate;
+                    } else {
+                        error = "link " + name + " reliability has bad mode " + m;
+                        return std::nullopt;
+                    }
+                }
+                if (jr.contains("windowMs")) {
+                    uint64_t wm = 0;
+                    if (!read_u64_strict(jr["windowMs"], wm) || wm < 1 || wm > 50) {
+                        error = "link " + name + " reliability windowMs must be in 1..50";
+                        return std::nullopt;
+                    }
+                    rcfg.window_ms = static_cast<uint32_t>(wm);
+                }
+                if (jr.contains("flushMs")) {
+                    uint64_t fm = 0;
+                    if (!read_u64_strict(jr["flushMs"], fm) || fm < 1 || fm > 25) {
+                        error = "link " + name + " reliability flushMs must be in 1..25";
+                        return std::nullopt;
+                    }
+                    rcfg.flush_ms = static_cast<uint32_t>(fm);
+                } else if (rcfg.flush_ms > rcfg.window_ms) {
+                    rcfg.flush_ms = rcfg.window_ms;
+                }
+                if (rcfg.flush_ms > rcfg.window_ms) {
+                    error = "link " + name + " reliability flushMs cannot exceed windowMs";
+                    return std::nullopt;
+                }
+                if (jr.contains("jitterBufferMs")) {
+                    uint64_t jm = 0;
+                    if (!read_u64_strict(jr["jitterBufferMs"], jm) || jm > 20) {
+                        error = "link " + name + " reliability jitterBufferMs must be in 0..20";
+                        return std::nullopt;
+                    }
+                    rcfg.jitter_buffer_ms = static_cast<uint32_t>(jm);
+                }
+                if (rcfg.jitter_buffer_ms > rcfg.window_ms) {
+                    error = "link " + name + " reliability jitterBufferMs cannot exceed windowMs";
+                    return std::nullopt;
+                }
+                if (jr.contains("dataShards")) {
+                    uint64_t ds = 0;
+                    if (!read_u64_strict(jr["dataShards"], ds) || ds < 2 || ds > 16) {
+                        error = "link " + name + " reliability dataShards must be in 2..16";
+                        return std::nullopt;
+                    }
+                    rcfg.data_shards = static_cast<uint8_t>(ds);
+                }
+                if (jr.contains("parityShards")) {
+                    uint64_t ps = 0;
+                    if (!read_u64_strict(jr["parityShards"], ps) || ps < 1 || ps > 4) {
+                        error = "link " + name + " reliability parityShards must be in 1..4";
+                        return std::nullopt;
+                    }
+                    rcfg.parity_shards = static_cast<uint8_t>(ps);
+                }
+                if (jr.contains("smallPacketBytes")) {
+                    uint64_t sb = 0;
+                    if (!read_u64_strict(jr["smallPacketBytes"], sb) || sb > 1500) {
+                        error = "link " + name + " reliability smallPacketBytes must be in 0..1500";
+                        return std::nullopt;
+                    }
+                    rcfg.small_packet_bytes = static_cast<uint16_t>(sb);
+                }
+                if (jr.contains("stripeLandings")) {
+                    if (!jr["stripeLandings"].is_boolean()) {
+                        error = "link " + name + " reliability stripeLandings must be boolean";
+                        return std::nullopt;
+                    }
+                    rcfg.stripe_landings = jr["stripeLandings"].get<bool>();
+                }
+                link.reliability = std::move(rcfg);
+            }
+
+            if (item.contains("allowFrom")) {
+                if (link.mode != LinkMode::Listen) {
+                    error = "dial link " + name + " cannot set allowFrom";
+                    return std::nullopt;
+                }
+                if (!item["allowFrom"].is_array() || item["allowFrom"].empty()) {
+                    error = "listen link " + name + " allowFrom must be a non-empty array";
+                    return std::nullopt;
+                }
+                for (const auto& entry : item["allowFrom"]) {
+                    if (!entry.is_string() || entry.get<std::string>().empty()) {
+                        error = "listen link " + name + " allowFrom entry must be a non-empty string";
+                        return std::nullopt;
+                    }
+                    const std::string raw = entry.get<std::string>();
+                    const auto slash = raw.find('/');
+                    if (slash == std::string::npos) {
+                        auto ip = ip_stack::IpAddr::parse(raw);
+                        if (!ip.has_value()) {
+                            error = "listen link " + name + " allowFrom has invalid IP " + raw;
+                            return std::nullopt;
+                        }
+                        link.allow_from.push_back(ip->to_string() + (ip->is_v4() ? "/32" : "/128"));
+                    } else {
+                        std::string why;
+                        auto cidr = bgp::parse_interface_cidr(raw, &why);
+                        if (!cidr.has_value()) {
+                            // Also allow `/0` if explicitly configured as `"0.0.0.0/0"` or `"::/0"`.
+                            auto sc = bgp::parse_strict_cidr(raw, &why);
+                            if (!sc.has_value()) {
+                                error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
+                                return std::nullopt;
+                            }
+                            link.allow_from.push_back(sc->network.to_string() + "/" +
+                                                      std::to_string(sc->prefix));
+                        } else {
+                            const ip_stack::IpCidr canon = bgp::canonicalize_cidr(*cidr);
+                            link.allow_from.push_back(canon.network.to_string() + "/" +
+                                                      std::to_string(canon.prefix));
+                        }
+                    }
+                }
+            }
+
             config.links.push_back(std::move(link));
         }
     }
@@ -1462,11 +1829,6 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 }
                 bgp.networks.push_back(cidr);
             }
-        }
-
-        if (!bgp.tun.enabled && !bgp.networks.empty()) {
-            error = "bgp transit-only node cannot originate networks when tun is disabled";
-            return std::nullopt;
         }
 
         if (bgp_obj.contains("neighbors")) {
@@ -1656,6 +2018,274 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
         }
 
         config.bgp = std::move(bgp);
+    }
+
+    // Optional native BGP overlay port-forwarding rules (`forwards`).
+    if (root.contains("forwards")) {
+        if (!root["forwards"].is_array()) {
+            error = "forwards is not a JSON array";
+            return std::nullopt;
+        }
+        std::vector<CanonicalIpBind> all_tcp_binds = existing_binds;
+        all_tcp_binds.insert(all_tcp_binds.end(), link_binds.begin(), link_binds.end());
+        if (config.bgp.has_value() && config.bgp->listen.has_value()) {
+            if (auto b = make_canonical_bind(*config.bgp->listen, config.bgp->listen_port)) {
+                all_tcp_binds.push_back(std::move(*b));
+            }
+        }
+
+        std::vector<CanonicalIpBind> all_udp_binds = udp_binds;
+        for (const auto& link : config.links) {
+            if (link.p2p.has_value() && link.p2p->enabled) {
+                const std::string& b4 =
+                    link.p2p->bind_address.empty() ? link.listen : link.p2p->bind_address;
+                if (!b4.empty() && link.p2p->bind_port != 0) {
+                    if (auto b = make_canonical_bind(b4, link.p2p->bind_port)) {
+                        all_udp_binds.push_back(std::move(*b));
+                    }
+                }
+                if (link.p2p->enable_ipv6 && !link.p2p->bind_address_v6.empty() &&
+                    link.p2p->bind_port_v6 != 0) {
+                    if (auto b6 = make_canonical_bind(link.p2p->bind_address_v6,
+                                                      link.p2p->bind_port_v6)) {
+                        all_udp_binds.push_back(std::move(*b6));
+                    }
+                }
+            }
+        }
+
+        std::set<std::string> forward_tags;
+        std::vector<CanonicalIpRangeBind> tcp_fwd_ranges;
+        std::vector<CanonicalIpRangeBind> udp_fwd_ranges;
+        size_t total_forward_bindings = 0;
+
+        static const std::set<std::string> kAllowedForwardKeys = {
+            "tag", "listen", "ports", "transport",
+            "target", "targetPort", "targetPortMode",
+        };
+
+        for (const auto& item : root["forwards"]) {
+            if (!item.is_object()) {
+                error = "bad forward entry";
+                return std::nullopt;
+            }
+            for (auto it = item.begin(); it != item.end(); ++it) {
+                if (kAllowedForwardKeys.count(it.key()) == 0) {
+                    error = "forward has unknown key " + it.key();
+                    return std::nullopt;
+                }
+            }
+
+            ForwardConfig fwd;
+            if (!item.contains("tag") || !item["tag"].is_string()) {
+                error = "forward entry needs string tag";
+                return std::nullopt;
+            }
+            fwd.tag = item["tag"].get<std::string>();
+            if (fwd.tag.empty() || fwd.tag.find('>') != std::string::npos) {
+                error = "bad forward tag " + fwd.tag;
+                return std::nullopt;
+            }
+            if (!forward_tags.insert(fwd.tag).second || node_tags.count(fwd.tag) != 0) {
+                error = "duplicate forward tag " + fwd.tag;
+                return std::nullopt;
+            }
+
+            if (item.contains("listen")) {
+                if (!item["listen"].is_string()) {
+                    error = "forward " + fwd.tag + " listen must be string";
+                    return std::nullopt;
+                }
+                fwd.listen = item["listen"].get<std::string>();
+            }
+            auto host_bind = make_canonical_bind(fwd.listen, 1);
+            if (!host_bind.has_value()) {
+                error = "forward " + fwd.tag + " has bad listen address " + fwd.listen;
+                return std::nullopt;
+            }
+
+            if (!item.contains("ports") ||
+                !parse_forward_ports(item["ports"], fwd.port_ranges, error)) {
+                if (error.empty()) error = "forward " + fwd.tag + " needs ports";
+                return std::nullopt;
+            }
+
+            if (item.contains("transport")) {
+                if (!item["transport"].is_string()) {
+                    error = "forward " + fwd.tag + " transport must be string";
+                    return std::nullopt;
+                }
+                const std::string tr = item["transport"].get<std::string>();
+                if (tr == "tcp") {
+                    fwd.transport = ForwardTransport::Tcp;
+                } else if (tr == "udp") {
+                    fwd.transport = ForwardTransport::Udp;
+                } else if (tr == "both") {
+                    fwd.transport = ForwardTransport::Both;
+                } else {
+                    error = "forward " + fwd.tag + " has bad transport " + tr;
+                    return std::nullopt;
+                }
+            }
+
+            if (!item.contains("target") || !item["target"].is_string()) {
+                error = "forward " + fwd.tag + " needs string target";
+                return std::nullopt;
+            }
+            std::string clean_target = item["target"].get<std::string>();
+            if (clean_target.size() >= 2 &&
+                clean_target.front() == '[' && clean_target.back() == ']') {
+                clean_target = clean_target.substr(1, clean_target.size() - 2);
+            }
+            if (clean_target.empty() ||
+                dns_wire::normalize_host(clean_target) == "localhost") {
+                error = "forward " + fwd.tag + " has invalid target";
+                return std::nullopt;
+            }
+            if (auto tip = ip_stack::IpAddr::parse(clean_target); tip.has_value()) {
+                if (bgp::is_unspecified_addr(*tip) || bgp::is_loopback_addr(*tip) ||
+                    bgp::is_multicast_or_broadcast_addr(*tip) || bgp::is_link_local_v6(*tip)) {
+                    error = "forward " + fwd.tag + " target cannot be loopback, unspecified, link-local, or multicast";
+                    return std::nullopt;
+                }
+            }
+            fwd.target = std::move(clean_target);
+
+            if (item.contains("targetPort")) {
+                uint64_t tp = 0;
+                if (!read_u64_strict(item["targetPort"], tp) || tp > 65535) {
+                    error = "forward " + fwd.tag + " has bad targetPort";
+                    return std::nullopt;
+                }
+                fwd.target_port = static_cast<uint16_t>(tp);
+            }
+
+            std::optional<std::string> mode_text;
+            if (item.contains("targetPortMode")) {
+                if (!item["targetPortMode"].is_string()) {
+                    error = "forward " + fwd.tag + " targetPortMode must be string";
+                    return std::nullopt;
+                }
+                mode_text = item["targetPortMode"].get<std::string>();
+            }
+
+            if (fwd.target_port == 0) {
+                if (mode_text.has_value() && *mode_text != "same") {
+                    error = "forward " + fwd.tag + " targetPortMode requires nonzero targetPort";
+                    return std::nullopt;
+                }
+                fwd.target_port_mode = ForwardTargetPortMode::Same;
+            } else {
+                if (!mode_text.has_value() || *mode_text == "offset") {
+                    if (fwd.port_ranges.size() != 1) {
+                        error = "forward " + fwd.tag +
+                                " with multiple port ranges and targetPort requires targetPortMode 'fixed'";
+                        return std::nullopt;
+                    }
+                    const uint32_t span =
+                        uint32_t(fwd.port_ranges.front().end) - fwd.port_ranges.front().start;
+                    if (uint32_t(fwd.target_port) + span > 65535u) {
+                        error = "forward " + fwd.tag + " targetPort range overflows 65535";
+                        return std::nullopt;
+                    }
+                    fwd.target_port_mode = ForwardTargetPortMode::Offset;
+                } else if (*mode_text == "fixed") {
+                    fwd.target_port_mode = ForwardTargetPortMode::Fixed;
+                } else {
+                    error = "forward " + fwd.tag + " has bad targetPortMode " + *mode_text;
+                    return std::nullopt;
+                }
+            }
+
+            const bool use_tcp = (fwd.transport == ForwardTransport::Tcp ||
+                                  fwd.transport == ForwardTransport::Both);
+            const bool use_udp = (fwd.transport == ForwardTransport::Udp ||
+                                  fwd.transport == ForwardTransport::Both);
+            const size_t proto_mult = (use_tcp && use_udp) ? 2u : 1u;
+
+            for (const auto& pr : fwd.port_ranges) {
+                const size_t count = static_cast<size_t>(pr.end - pr.start) + 1u;
+                total_forward_bindings += count * proto_mult;
+                if (total_forward_bindings > kMaxForwardSocketBindings) {
+                    error = "forwards exceed maximum " +
+                            std::to_string(kMaxForwardSocketBindings) + " bound sockets";
+                    return std::nullopt;
+                }
+
+                CanonicalIpRangeBind rb{host_bind->family, host_bind->canonical,
+                                        host_bind->wildcard, pr.start, pr.end};
+                if (use_tcp) {
+                    for (const auto& prev : all_tcp_binds) {
+                        if (range_collides_with_single(rb, prev)) {
+                            error = "forward " + fwd.tag + " collides with TCP listener on port " +
+                                    std::to_string(prev.port);
+                            return std::nullopt;
+                        }
+                    }
+                    for (const auto& prev_r : tcp_fwd_ranges) {
+                        if (ranges_collide(rb, prev_r)) {
+                            error = "forward " + fwd.tag + " collides with existing TCP forward range";
+                            return std::nullopt;
+                        }
+                    }
+                    tcp_fwd_ranges.push_back(rb);
+                }
+                if (use_udp) {
+                    for (const auto& prev : all_udp_binds) {
+                        if (range_collides_with_single(rb, prev)) {
+                            error = "forward " + fwd.tag + " collides with UDP listener on port " +
+                                    std::to_string(prev.port);
+                            return std::nullopt;
+                        }
+                    }
+                    for (const auto& prev_r : udp_fwd_ranges) {
+                        if (ranges_collide(rb, prev_r)) {
+                            error = "forward " + fwd.tag + " collides with existing UDP forward range";
+                            return std::nullopt;
+                        }
+                    }
+                    udp_fwd_ranges.push_back(rb);
+                }
+            }
+
+            config.forwards.push_back(std::move(fwd));
+        }
+    }
+
+    const bool forward_client_used = !config.forwards.empty();
+    if (forward_client_used) {
+        if (!config.bgp.has_value()) {
+            error = "forwards require bgp configuration";
+            return std::nullopt;
+        }
+        bool has_local_v4 = false;
+        bool has_local_v6 = false;
+        compute_bgp_local_forward_families(*config.bgp, /*forward_client_enabled=*/true,
+                                           has_local_v4, has_local_v6);
+        if (!has_local_v4 && !has_local_v6) {
+            error = "forwards require a local BGP address in bgp.tun.addresses or bgp.networks";
+            return std::nullopt;
+        }
+        for (const auto& fwd : config.forwards) {
+            if (auto tip = ip_stack::IpAddr::parse(fwd.target); tip.has_value()) {
+                if (tip->is_v4() && !has_local_v4) {
+                    error = "forward " + fwd.tag + " targets IPv4 without a local IPv4 BGP address";
+                    return std::nullopt;
+                }
+                if (tip->is_v6() && !has_local_v6) {
+                    error = "forward " + fwd.tag + " targets IPv6 without a local IPv6 BGP address";
+                    return std::nullopt;
+                }
+            }
+        }
+    }
+
+    if (config.bgp.has_value()) {
+        const auto& bgp = *config.bgp;
+        if (!bgp.tun.enabled && !forward_client_used && !bgp.networks.empty()) {
+            error = "bgp transit-only node cannot originate networks when tun is disabled";
+            return std::nullopt;
+        }
     }
 
     return config;

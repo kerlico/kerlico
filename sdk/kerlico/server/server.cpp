@@ -3,9 +3,38 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstring>
+#include <pthread.h>
 #include <set>
 
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+
 namespace kerlico {
+
+void apply_process_name(std::string_view name, int argc, char** argv) noexcept {
+    if (name.empty()) return;
+#if defined(__linux__)
+    char comm[16]{};
+    std::memcpy(comm, name.data(), std::min<size_t>(name.size(), 15));
+    (void)::prctl(PR_SET_NAME, comm, 0, 0, 0);
+#elif defined(__APPLE__)
+    char comm[64]{};
+    std::memcpy(comm, name.data(), std::min<size_t>(name.size(), 63));
+    (void)::pthread_setname_np(comm);
+#endif
+    if (argc > 0 && argv != nullptr && argv[0] != nullptr) {
+        const size_t avail = std::strlen(argv[0]);
+        if (avail > 0) {
+            const size_t copy_n = std::min(avail, name.size());
+            std::memcpy(argv[0], name.data(), copy_n);
+            if (copy_n < avail) {
+                std::memset(argv[0] + copy_n, '\0', avail - copy_n);
+            }
+        }
+    }
+}
 
 namespace {
 
@@ -86,6 +115,8 @@ LinkSpec make_link_spec_from_config(const LinkConfig& link) {
     spec.fast_failover_ms = link.fast_failover_ms;
     spec.fast_failover_explicit = link.fast_failover_explicit;
     spec.p2p_enabled = link.p2p.has_value() && link.p2p->enabled;
+    spec.reliability = link.reliability;
+    spec.allow_from = link.allow_from;
     spec.settings = parse_object(link.settings_json);
     return spec;
 }
@@ -109,6 +140,7 @@ bool convert_prefix_rules(const std::vector<BgpPrefixRuleConfig>& in,
 
 std::optional<bgp::RouterConfig> build_bgp_router_config(
     const BgpServerConfig& src,
+    bool forward_client_enabled,
     const std::map<std::string, LinkDefaults>& link_defaults,
     std::string& error) {
     bgp::RouterConfig cfg;
@@ -121,6 +153,7 @@ std::optional<bgp::RouterConfig> build_bgp_router_config(
     cfg.router_id = *rid;
     cfg.max_paths = src.max_paths;
     cfg.route_maps = src.route_maps;
+    cfg.forward_client_enabled = forward_client_enabled;
 
     cfg.tun.enabled = src.tun.enabled;
     cfg.tun.name = src.tun.name;
@@ -275,7 +308,8 @@ bool validate_links_and_bgp(const ServerConfig& config,
         defaults_out[link.name] = defs;
     }
     if (config.bgp.has_value()) {
-        bgp_out = build_bgp_router_config(*config.bgp, defaults_out, error);
+        const bool want_forward_client = !config.forwards.empty();
+        bgp_out = build_bgp_router_config(*config.bgp, want_forward_client, defaults_out, error);
         if (!bgp_out.has_value()) return false;
     }
     return true;
@@ -293,13 +327,17 @@ void Server::set_overlay_options(bgp::OverlayRouter::Options options) {
 void Server::stop() {
     // 1. Drain API callbacks while handlers still exist.
     api_server_.reset();
-    // 2. Withdraw BGP exports, fence routing callbacks, remove owned routes, and release TUN
-    //    before stopping link workers.
+    // 2. Stop host port forwarders before tearing down BGP.
+    if (port_forwards_) {
+        port_forwards_->stop();
+        port_forwards_.reset();
+    }
+    // 3. Withdraw BGP exports, fence routing callbacks, abort forward client streams,
+    //    remove owned routes, and release TUN before stopping link workers.
     if (overlay_router_) {
         overlay_router_->stop();
-        overlay_router_.reset();
     }
-    // 3. Signal any P2P hole-punch coordinators, then stop and join peer link streams and workers.
+    // 4. Signal any P2P hole-punch coordinators, then stop and join peer link streams and workers.
     for (auto& [name, coord] : p2p_coordinators_) {
         if (coord) coord->stop();
     }
@@ -312,7 +350,8 @@ void Server::stop() {
         p2p_assist_server_->stop();
         p2p_assist_server_.reset();
     }
-    // 4. Stop inbound proxy nodes and DNS listener.
+    // 5. Destroy BGP router, stop inbound proxy nodes, and release DNS.
+    overlay_router_.reset();
     nodes_.clear();
     {
         std::lock_guard<std::mutex> lock(user_ops_mutex_);
@@ -525,9 +564,11 @@ bool Server::start(const ServerConfig& config, std::string& error) {
     }
 
     std::vector<std::string> local_tun_ips;
-    if (config.bgp.has_value()) {
-        for (const auto& cidr_text : config.bgp->tun.addresses) {
-            local_tun_ips.push_back(modjson::strip_cidr_prefix(cidr_text));
+    if (bgp_cfg.has_value()) {
+        for (const auto& cidr : bgp_cfg->effective_local_addresses()) {
+            if (cidr.network.valid()) {
+                local_tun_ips.push_back(cidr.network.to_string());
+            }
         }
     }
 
@@ -575,6 +616,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         } else if (spec.mode == LinkMode::Dial) {
             if (link.via.has_value()) {
                 const std::string via_ref = *link.via;
+                spec.via_endpoints = outbound_.list_landing_endpoints(via_ref);
                 const Destination dst{link.address, link.port, Transport::Tcp};
                 spec.dial = [this, via_ref, dst](const std::string& pinned, std::string& derr) {
                     return outbound_.dial_landing_stream(via_ref, dst, pinned, derr);
@@ -621,8 +663,8 @@ bool Server::start(const ServerConfig& config, std::string& error) {
             if (!ep.address.empty()) underlay_endpoint_hosts_.push_back(ep.address);
         }
         for (const auto& ds : config.dns.servers) {
-            if (ds.outbound != "landing" && ds.outbound.rfind("landing:", 0) != 0 &&
-                !ds.address.empty()) {
+            if (ds.outbound != "landing" &&
+                ds.outbound.rfind("landing:", 0) != 0 && !ds.address.empty()) {
                 underlay_endpoint_hosts_.push_back(ds.address);
             }
         }
@@ -655,6 +697,21 @@ bool Server::start(const ServerConfig& config, std::string& error) {
             return fail();
         }
         overlay_router_ = std::move(router);
+    }
+
+    // 5b. Start optional built-in BGP port-forwarding reactor (`forwards`).
+    if (!config.forwards.empty()) {
+        if (!overlay_router_ || !overlay_router_->has_forward_client_stack()) {
+            error = "forwards require an active bgp forward client stack";
+            return fail();
+        }
+        auto pf = std::make_unique<PortForwardManager>(*overlay_router_, resolver, stats_);
+        std::string why;
+        if (!pf->start(config.forwards, why)) {
+            error = why;
+            return fail();
+        }
+        port_forwards_ = std::move(pf);
     }
 
     // 6. Start optional gRPC management API over HTTP/2.
@@ -708,6 +765,10 @@ std::optional<ServerConfig> Server::check_config(const std::string& text,
 bool Server::run(const std::string& config_text, std::string& error) {
     auto config = check_config(config_text, modules_, error);
     if (!config) return false;
+
+    if (config->process_name.has_value()) {
+        apply_process_name(*config->process_name);
+    }
 
     install_landings(*config, error);
     if (!error.empty()) return false;

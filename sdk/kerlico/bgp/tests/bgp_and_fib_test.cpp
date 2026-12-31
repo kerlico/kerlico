@@ -329,6 +329,11 @@ public:
         if (cb) cb(snap);
     }
 
+    void set_congested(bool congested) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        metrics_.congested = congested;
+    }
+
     std::vector<uint32_t> recorded_flow_hashes() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return flow_hashes_;
@@ -2689,6 +2694,24 @@ void test_rfc7911_add_path_and_multi_peer_ecmp() {
             return edge_rx == 2;
         }));
         assert(r_edge.fib_router().stats().rpf_drops == rpf_before);
+
+        // (c2) Congestion-aware ECMP steering: while `edge_to_up1` remains `data_ready = true`
+        //      but marks `congested = true` (e.g. TCP write backpressure), `FibRouter` immediately
+        //      steers 100% of ECMP flows onto uncongested `to-up2`, and falls back if both congest!
+        edge_to_up1->set_congested(true);
+        for (uint16_t sport = 20500; sport < 20516; ++sport) {
+            auto pkt = ip_stack::build_udp_ip_packet(
+                must_ip("10.88.0.10"), sport, must_ip("10.77.1.50"), 8080,
+                payload.data(), payload.size(), sport);
+            tun_edge->inject_from_host(pkt);
+        }
+        size_t up2_while_up1_congested = 0;
+        assert(wait_until([&] {
+            assert(!tun_up1->pop_to_host().has_value());
+            while (tun_up2->pop_to_host().has_value()) ++up2_while_up1_congested;
+            return up2_while_up1_congested == 16;
+        }));
+        edge_to_up1->set_congested(false);
 
         // (d) Degrade `edge_to_up1` (`data_ready = false`): HRW ECMP immediately shifts 100% of
         //     subsequent flows to `to-up2` with zero drops!

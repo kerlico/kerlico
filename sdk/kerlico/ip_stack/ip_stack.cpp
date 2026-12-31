@@ -26,18 +26,20 @@ constexpr uint8_t kTcpRst = 0x04;
 constexpr uint8_t kTcpPsh = 0x08;
 constexpr uint8_t kTcpAck = 0x10;
 
-constexpr size_t kMaxRcvBuffer = 256 * 1024;
-constexpr size_t kMaxSndBuffer = 256 * 1024;
-constexpr size_t kMaxOooSegments = 64;
+constexpr size_t kMaxRcvBuffer = 8 * 1024 * 1024;
+constexpr size_t kMaxSndBuffer = 8 * 1024 * 1024;
+constexpr uint8_t kDefaultRcvWsShift = 7;  // 65535 << 7 (~8 MiB) RFC 7323 window scale
+constexpr size_t kReactorReadQuantum = 256 * 1024;
+constexpr size_t kMaxOooSegments = 512;
 constexpr int kMaxTcpRetries = 8;
 constexpr int kMaxSynReceivedRetries = 3;
 constexpr int kSynReceivedTimeoutSec = 10;
 constexpr int kTcpIdleSeconds = 300;
 constexpr int kUdpIdleSeconds = 60;
 
-// RFC 6298 initial RTO = 1000ms, clamped to [200ms, 60000ms].
+// RFC 6298 initial RTO = 1000ms, clamped to [60ms, 60000ms].
 constexpr uint32_t kInitialRtoMs = 1000;
-constexpr uint32_t kMinRtoMs = 200;
+constexpr uint32_t kMinRtoMs = 60;
 constexpr uint32_t kMaxRtoMs = 60000;
 
 // RFC 9293 §3.8.6.1 zero-window persist probe backoff: 500ms -> 5000ms cap.
@@ -315,6 +317,11 @@ std::optional<ParsedIpPacket> parse_ip_packet(const uint8_t* data, size_t len) {
     return std::nullopt;
 }
 
+struct SackBlock {
+    uint32_t left{0};
+    uint32_t right{0};
+};
+
 struct ParsedTcpSegment {
     uint16_t src_port{0};
     uint16_t dst_port{0};
@@ -324,6 +331,9 @@ struct ParsedTcpSegment {
     uint16_t window{0};
     std::optional<uint16_t> mss;
     std::optional<uint8_t> ws_shift;
+    bool sack_permitted{false};
+    std::array<SackBlock, 4> sack_blocks{};
+    uint8_t sack_block_count{0};
     const uint8_t* payload{nullptr};
     size_t payload_len{0};
 };
@@ -368,6 +378,20 @@ std::optional<ParsedTcpSegment> parse_tcp_segment(const IpAddr& src_ip,
                                             l4[opt_pos + 3]);
         } else if (kind == 3 && olen == 3) {
             seg.ws_shift = std::min<uint8_t>(l4[opt_pos + 2], 14);
+        } else if (kind == 4 && olen == 2) {
+            seg.sack_permitted = true;
+        } else if (kind == 5 && olen >= 10 && ((olen - 2) % 8) == 0) {
+            const size_t blocks = std::min<size_t>((olen - 2) / 8, 4);
+            for (size_t bi = 0; bi < blocks; ++bi) {
+                const uint8_t* bp = l4 + opt_pos + 2 + bi * 8;
+                const uint32_t left = (uint32_t(bp[0]) << 24) | (uint32_t(bp[1]) << 16) |
+                                      (uint32_t(bp[2]) << 8) | bp[3];
+                const uint32_t right = (uint32_t(bp[4]) << 24) | (uint32_t(bp[5]) << 16) |
+                                       (uint32_t(bp[6]) << 8) | bp[7];
+                if (seq_gt(right, left) && seg.sack_block_count < seg.sack_blocks.size()) {
+                    seg.sack_blocks[seg.sack_block_count++] = SackBlock{left, right};
+                }
+            }
         }
         opt_pos += olen;
     }
@@ -656,15 +680,46 @@ public:
         if (n > 0) counters.add_up(n);
     }
 
+    bool set_datagram_sink(TunnelStream::DatagramSinkFn sink) {
+        std::deque<std::vector<uint8_t>> drained;
+        std::shared_ptr<const TunnelStream::DatagramSinkFn> sink_ref;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_ || is_adopted()) return false;
+            if (sink) {
+                sink_ref = std::make_shared<const TunnelStream::DatagramSinkFn>(std::move(sink));
+                drained.swap(rx_queue_);
+            }
+            datagram_sink_ = sink_ref;
+        }
+        if (sink_ref) {
+            for (const auto& pkt : drained) {
+                (*sink_ref)(pkt.data(), pkt.size());
+            }
+        }
+        return true;
+    }
+
     void enqueue(const uint8_t* data, size_t size) {
         if (closed_) return;
         last_active_ns_.store(relay_ns(), std::memory_order_relaxed);
         if (!is_adopted()) {
-            std::lock_guard lock(mutex_);
-            if (closed_) return;
-            if (!is_adopted()) {
-                if (rx_queue_.size() < 512) rx_queue_.emplace_back(data, data + size);
-                cv_.notify_all();
+            std::shared_ptr<const TunnelStream::DatagramSinkFn> sink_ref;
+            {
+                std::lock_guard lock(mutex_);
+                if (closed_) return;
+                if (!is_adopted()) {
+                    if (datagram_sink_) {
+                        sink_ref = datagram_sink_;
+                    } else {
+                        if (rx_queue_.size() < 512) rx_queue_.emplace_back(data, data + size);
+                        cv_.notify_all();
+                        return;
+                    }
+                }
+            }
+            if (sink_ref) {
+                (*sink_ref)(data, size);
                 return;
             }
         }
@@ -754,6 +809,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             closed_ = true;
+            datagram_sink_.reset();
             if (abort_flag) {
                 aborted_ = true;
                 std::deque<std::vector<uint8_t>>().swap(rx_queue_);
@@ -778,6 +834,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::vector<uint8_t>> rx_queue_;
+    std::shared_ptr<const TunnelStream::DatagramSinkFn> datagram_sink_;
     std::atomic<int64_t> last_active_ns_;
     std::atomic<int> adopted_fd_{-1};
     std::atomic<unsigned> borrowers_{0};
@@ -804,6 +861,9 @@ public:
         if (!ok) flow_->close(true);
     }
     bool is_adopted() const override { return flow_->is_adopted(); }
+    bool set_datagram_sink(DatagramSinkFn sink) override {
+        return flow_->set_datagram_sink(std::move(sink));
+    }
     bool try_adopt_native_udp_fd(int fd, const TrafficCounters& stats, int idle,
                                   const uint8_t* first, size_t size) override {
         return flow_->adopt(flow_, fd, stats, idle, first, size);
@@ -844,6 +904,7 @@ public:
         std::chrono::steady_clock::time_point sent_at{};
         uint32_t rto_ms{kInitialRtoMs};
         int retries{0};
+        bool sacked{false};
 
         const uint8_t* payload_data() const { return payload.data() + offset; }
         size_t payload_len() const { return payload.size() - offset; }
@@ -874,8 +935,9 @@ public:
         if (syn.ws_shift.has_value()) {
             conn->use_ws_ = true;
             conn->snd_ws_ = *syn.ws_shift;
-            conn->rcv_ws_ = 2;
+            conn->rcv_ws_ = kDefaultRcvWsShift;
         }
+        conn->use_sack_ = syn.sack_permitted;
         conn->irs_ = syn.seq;
         conn->rcv_nxt_ = syn.seq + 1;
         conn->iss_ = random_u32();
@@ -905,8 +967,9 @@ public:
         conn->local_mss_ = max_mss;
         conn->peer_mss_ = max_mss;
         conn->use_ws_ = true;
-        conn->rcv_ws_ = 2;
+        conn->rcv_ws_ = kDefaultRcvWsShift;
         conn->snd_ws_ = 0;
+        conn->use_sack_ = true;
         conn->iss_ = random_u32();
         conn->snd_una_ = conn->iss_;
         conn->snd_nxt_ = conn->iss_ + 1;
@@ -1036,7 +1099,7 @@ public:
         const size_t avail = limit - in_flight_bytes_;
         // With no outstanding ACK, allow a short advertised window or one persist byte.
         if (avail < peer_mss_ && in_flight_bytes_) return 0;
-        return std::min<size_t>(avail, 65536);
+        return std::min<size_t>(avail, kReactorReadQuantum);
     }
 
     void refresh_locked() {
@@ -1055,7 +1118,7 @@ public:
         uint32_t seq, ack;
         uint16_t length, window;
     };
-    using Pending = SmallVec<PendingSegment, 64>;
+    using Pending = SmallVec<PendingSegment, 256>;
 
     void emit(const Pending& packets) {
         for (const auto& p : packets) {
@@ -1087,7 +1150,7 @@ public:
             }
             const size_t budget = available_locked();
             if ((events & Reactor::Read) && budget && !io_error_) {
-                scratch.ensure_capacity(65536);
+                scratch.ensure_capacity(kReactorReadQuantum);
                 ssize_t n = ::recv(adopted_fd_, scratch.data(), budget, MSG_DONTWAIT);
                 if (n > 0) {
                     stage_locked(scratch.data(), size_t(n), packets);
@@ -1153,6 +1216,7 @@ public:
                     snd_ws_ = 0;
                     rcv_ws_ = 0;
                 }
+                use_sack_ = seg.sack_permitted;
                 peer_wnd_ = std::max<uint32_t>(seg.window, peer_mss_);
                 snd_wl1_ = seg.seq;
                 snd_wl2_ = seg.ack;
@@ -1282,10 +1346,57 @@ public:
                     break;
                 }
             }
+            if (use_sack_ && seg.sack_block_count > 0) {
+                (void)apply_sack_blocks_locked(
+                    std::span<const SackBlock>(seg.sack_blocks.data(), seg.sack_block_count));
+            }
+            if (in_fast_recovery_) {
+                if (tx_unacked_.empty() || seq_ge(snd_una_, recover_seq_)) {
+                    in_fast_recovery_ = false;
+                    dup_ack_count_ = 0;
+                } else {
+                    // RFC 6582 NewReno Partial ACK: retransmit next missing unsacked segment now.
+                    auto& missing = tx_unacked_.front();
+                    if (!missing.sacked && missing.retries < kMaxTcpRetries) {
+                        ++missing.retries;
+                        missing.sent_at = now;
+                        missing.rto_ms = std::min<uint32_t>(
+                            std::max<uint32_t>(missing.rto_ms, rto_ms_) * 2u, kMaxRtoMs);
+                        out_pkts.push_back(build_data_packet_locked(missing));
+                    }
+                }
+            } else {
+                dup_ack_count_ = 0;
+            }
             if (fin_queued_ && tx_unacked_.empty()) {
                 std::deque<TxSeg>().swap(tx_unacked_);
             }
             write_cv_.notify_all();
+        } else if (seg.ack == snd_una_ && !tx_unacked_.empty() &&
+                   seg.payload_len == 0 && !(seg.flags & (kTcpSyn | kTcpFin))) {
+            uint32_t highest_sacked = snd_una_;
+            bool newly_sacked = false;
+            if (use_sack_ && seg.sack_block_count > 0) {
+                highest_sacked = apply_sack_blocks_locked(
+                    std::span<const SackBlock>(seg.sack_blocks.data(), seg.sack_block_count),
+                    &newly_sacked);
+            }
+            if (peer_wnd_ == prev_wnd) {
+                ++dup_ack_count_;
+                if (!in_fast_recovery_ && (dup_ack_count_ >= 3 ||
+                    (use_sack_ && seq_gt(highest_sacked,
+                                         snd_una_ + uint32_t(2u * peer_mss_))))) {
+                    in_fast_recovery_ = true;
+                    recover_seq_ = snd_nxt_;
+                    retransmit_missing_locked(now, highest_sacked, /*max_burst=*/4,
+                                              /*allow_retried_head=*/true, out_pkts);
+                } else if (in_fast_recovery_ && newly_sacked) {
+                    retransmit_missing_locked(now, highest_sacked, /*max_burst=*/2,
+                                              /*allow_retried_head=*/false, out_pkts);
+                }
+            } else if (peer_wnd_ > 0 && ack_in_range && window_newer) {
+                write_cv_.notify_all();
+            }
         } else if (peer_wnd_ > 0 && ack_in_range && window_newer) {
             // Window opened up on duplicate ACK.
             write_cv_.notify_all();
@@ -1378,8 +1489,8 @@ public:
                     ooo_segs_.push_back(std::move(ooo));
                 }
             }
-            // Send duplicate ACK so sender knows `rcv_nxt_`.
-            out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+            // Send duplicate ACK (with RFC 2018 SACK blocks when negotiated) so sender knows `rcv_nxt_`.
+            out_pkts.push_back(build_dup_ack_packet_locked());
         }
     }
 
@@ -1656,7 +1767,9 @@ public:
 
         // Retransmit unacknowledged data / FIN segments.
         size_t resent = 0;
-        for (auto& seg : tx_unacked_) {
+        for (size_t idx = 0; idx < tx_unacked_.size(); ++idx) {
+            auto& seg = tx_unacked_[idx];
+            if (seg.sacked && idx > 0) continue;
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                now - seg.sent_at)
                                .count();
@@ -1664,6 +1777,12 @@ public:
                 if (seg.retries >= kMaxTcpRetries) {
                     mark_aborted_locked();
                     return true;
+                }
+                if (idx == 0) {
+                    // RFC 2018 §5.1: clear SACK scoreboard on RTO in case peer reneged.
+                    for (auto& s : tx_unacked_) s.sacked = false;
+                    in_fast_recovery_ = false;
+                    dup_ack_count_ = 0;
                 }
                 ++seg.retries;
                 seg.rto_ms = std::min<uint32_t>(seg.rto_ms * 2, kMaxRtoMs);
@@ -1777,17 +1896,75 @@ private:
         write_cv_.notify_all();
     }
 
+    uint32_t apply_sack_blocks_locked(std::span<const SackBlock> blocks,
+                                      bool* newly_sacked = nullptr) {
+        if (newly_sacked) *newly_sacked = false;
+        uint32_t highest = snd_una_;
+        for (auto& tx : tx_unacked_) {
+            const size_t plen = tx.payload_len();
+            if (plen == 0) continue;
+            const uint32_t tx_end = tx.seq + static_cast<uint32_t>(plen);
+            for (const auto& blk : blocks) {
+                if (seq_ge(tx.seq, blk.left) && seq_le(tx_end, blk.right)) {
+                    if (!tx.sacked) {
+                        tx.sacked = true;
+                        if (newly_sacked) *newly_sacked = true;
+                    }
+                    break;
+                }
+            }
+            if (tx.sacked && seq_gt(tx_end, highest)) {
+                highest = tx_end;
+            }
+        }
+        return highest;
+    }
+
+    void retransmit_missing_locked(std::chrono::steady_clock::time_point now,
+                                   uint32_t highest_sacked,
+                                   size_t max_burst,
+                                   bool allow_retried_head,
+                                   std::vector<std::vector<uint8_t>>& out_pkts) {
+        size_t sent = 0;
+        for (size_t i = 0; i < tx_unacked_.size() && sent < max_burst; ++i) {
+            auto& tx = tx_unacked_[i];
+            if (tx.sacked) continue;
+            if (tx.retries > 0 && (i > 0 || !allow_retried_head)) continue;
+            const uint32_t tx_end = tx.seq + static_cast<uint32_t>(tx.seq_len());
+            if (i > 0 && (!seq_gt(highest_sacked, snd_una_) ||
+                          !seq_le(tx_end, highest_sacked))) {
+                continue;
+            }
+            if (tx.retries >= kMaxTcpRetries) break;
+            ++tx.retries;
+            tx.sent_at = now;
+            tx.rto_ms = std::min<uint32_t>(
+                std::max<uint32_t>(tx.rto_ms, rto_ms_) * 2u, kMaxRtoMs);
+            out_pkts.push_back(build_data_packet_locked(tx));
+            ++sent;
+        }
+    }
+
     std::vector<uint8_t> build_syn_packet_locked(bool is_ack) {
         // Note per RFC 7323 §2.2: SYN / SYN-ACK window field is never scaled.
         uint16_t syn_wnd = static_cast<uint16_t>(
             std::min<size_t>(available_rcv_window_locked(), 65535));
-        uint8_t opts[8] = {
-            2, 4,
-            static_cast<uint8_t>((local_mss_ >> 8) & 0xFFu),
-            static_cast<uint8_t>(local_mss_ & 0xFFu),
-            1, 3, 3, rcv_ws_,
-        };
-        size_t opts_len = use_ws_ ? 8 : 4;
+        uint8_t opts[12]{};
+        opts[0] = 2;
+        opts[1] = 4;
+        opts[2] = static_cast<uint8_t>((local_mss_ >> 8) & 0xFFu);
+        opts[3] = static_cast<uint8_t>(local_mss_ & 0xFFu);
+        size_t opts_len = 4;
+        if (use_ws_) {
+            opts[opts_len++] = 1;
+            opts[opts_len++] = 3;
+            opts[opts_len++] = 3;
+            opts[opts_len++] = rcv_ws_;
+        }
+        if (use_sack_) {
+            opts[opts_len++] = 4;
+            opts[opts_len++] = 2;
+        }
         uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
         uint8_t flags = is_ack ? (kTcpSyn | kTcpAck) : kTcpSyn;
         uint32_t ack = is_ack ? rcv_nxt_ : 0;
@@ -1795,6 +1972,74 @@ private:
                                        tuple_.src_ip, tuple_.src_port,
                                        iss_, ack, flags, syn_wnd,
                                        opts, opts_len, nullptr, 0, ip_id);
+    }
+
+    std::vector<uint8_t> build_dup_ack_packet_locked() {
+        if (!use_sack_ || ooo_segs_.empty()) {
+            return build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck);
+        }
+        // RFC 2018 §4: first SACK block reports the contiguous range containing the
+        // most recently arrived out-of-order segment (`ooo_segs_.back()`).
+        SmallVec<SackBlock, 8> merged;
+        for (const auto& seg : ooo_segs_) {
+            if (seg.payload.empty()) continue;
+            merged.push_back(SackBlock{
+                seg.seq,
+                seg.seq + static_cast<uint32_t>(seg.payload.size()),
+            });
+        }
+        if (merged.empty()) {
+            return build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck);
+        }
+        const uint32_t latest_seq = merged.back().left;
+        std::sort(merged.begin(), merged.end(), [](const SackBlock& a, const SackBlock& b) {
+            return seq_lt(a.left, b.left);
+        });
+        SmallVec<SackBlock, 8> coalesced;
+        for (const auto& blk : merged) {
+            if (!coalesced.empty() && seq_le(blk.left, coalesced.back().right)) {
+                if (seq_gt(blk.right, coalesced.back().right)) {
+                    coalesced.back().right = blk.right;
+                }
+            } else {
+                coalesced.push_back(blk);
+            }
+        }
+        size_t first_idx = coalesced.size() - 1;
+        for (size_t i = 0; i < coalesced.size(); ++i) {
+            if (seq_le(coalesced[i].left, latest_seq) && seq_gt(coalesced[i].right, latest_seq)) {
+                first_idx = i;
+                break;
+            }
+        }
+        if (first_idx != 0) {
+            std::swap(coalesced[0], coalesced[first_idx]);
+        }
+        const size_t count = std::min<size_t>(coalesced.size(), 3);
+        uint8_t opts[28]{};
+        opts[0] = 1;  // NOP
+        opts[1] = 1;  // NOP
+        opts[2] = 5;  // SACK
+        opts[3] = static_cast<uint8_t>(2 + count * 8);
+        for (size_t i = 0; i < count; ++i) {
+            uint8_t* p = opts + 4 + i * 8;
+            const uint32_t l = coalesced[i].left;
+            const uint32_t r = coalesced[i].right;
+            p[0] = static_cast<uint8_t>((l >> 24) & 0xFFu);
+            p[1] = static_cast<uint8_t>((l >> 16) & 0xFFu);
+            p[2] = static_cast<uint8_t>((l >> 8) & 0xFFu);
+            p[3] = static_cast<uint8_t>(l & 0xFFu);
+            p[4] = static_cast<uint8_t>((r >> 24) & 0xFFu);
+            p[5] = static_cast<uint8_t>((r >> 16) & 0xFFu);
+            p[6] = static_cast<uint8_t>((r >> 8) & 0xFFu);
+            p[7] = static_cast<uint8_t>(r & 0xFFu);
+        }
+        const uint16_t wnd = scaled_rcv_window_locked();
+        const uint16_t ip_id = owner_.next_ip_id_.fetch_add(1, std::memory_order_relaxed);
+        return build_tcp_ip_packet_raw(tuple_.dst_ip, tuple_.dst_port,
+                                       tuple_.src_ip, tuple_.src_port,
+                                       snd_nxt_, rcv_nxt_, kTcpAck, wnd,
+                                       opts, 4 + count * 8, nullptr, 0, ip_id);
     }
 
     std::vector<uint8_t> build_ctrl_packet_locked(uint32_t seq, uint32_t ack, uint8_t flags) {
@@ -1837,8 +2082,12 @@ private:
     uint16_t local_mss_{1380};
     uint16_t peer_mss_{1380};
     bool use_ws_{false};
+    bool use_sack_{false};
     uint8_t rcv_ws_{0};
     uint8_t snd_ws_{0};
+    uint32_t dup_ack_count_{0};
+    bool in_fast_recovery_{false};
+    uint32_t recover_seq_{0};
 
     uint32_t iss_{0};
     uint32_t irs_{0};
@@ -1990,6 +2239,46 @@ void UserSpaceStack::receive_ip_packet(uint64_t peer_id, const uint8_t* data, si
     } else if (ip->proto == kProtoTcp) {
         handle_tcp(peer_id, ip->src, ip->dst, ip->l4, ip->l4_len);
     }
+}
+
+bool UserSpaceStack::consume_if_tracked(uint64_t peer_id, const uint8_t* data, size_t len) {
+    if (closed_.load(std::memory_order_relaxed)) return false;
+    auto ip = parse_ip_packet(data, len);
+    if (!ip.has_value() || ip->l4 == nullptr) return false;
+
+    if (ip->proto == kProtoTcp) {
+        if (ip->l4_len < 20) return false;
+        const uint16_t src_port = static_cast<uint16_t>((uint16_t(ip->l4[0]) << 8) | ip->l4[1]);
+        const uint16_t dst_port = static_cast<uint16_t>((uint16_t(ip->l4[2]) << 8) | ip->l4[3]);
+        const FlowTuple tuple{peer_id, ip->src, src_port, ip->dst, dst_port};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_.load(std::memory_order_relaxed) ||
+                tcp_conns_.find(tuple) == tcp_conns_.end()) {
+                return false;
+            }
+        }
+        handle_tcp(peer_id, ip->src, ip->dst, ip->l4, ip->l4_len);
+        return true;
+    }
+
+    if (ip->proto == kProtoUdp) {
+        if (ip->l4_len < 8) return false;
+        const uint16_t src_port = static_cast<uint16_t>((uint16_t(ip->l4[0]) << 8) | ip->l4[1]);
+        const uint16_t dst_port = static_cast<uint16_t>((uint16_t(ip->l4[2]) << 8) | ip->l4[3]);
+        const FlowTuple tuple{peer_id, ip->src, src_port, ip->dst, dst_port};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_.load(std::memory_order_relaxed) ||
+                udp_flows_.find(tuple) == udp_flows_.end()) {
+                return false;
+            }
+        }
+        handle_udp(peer_id, ip->src, ip->dst, ip->l4, ip->l4_len);
+        return true;
+    }
+
+    return false;
 }
 
 void UserSpaceStack::handle_icmp(uint64_t peer_id, const IpAddr& src_ip,

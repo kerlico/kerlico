@@ -227,6 +227,8 @@ public:
     // Resolves `landing` (default policy) or `landing:<name>`.
     // Returns nullopt when the name is unknown or the default is unset.
     std::optional<LandingSelection> resolve_landing(const std::optional<std::string>& name) const;
+    // Returns the ordered endpoint names resolved by a `via` reference (`"landing"` or `"landing:<name>"`).
+    std::vector<std::string> list_landing_endpoints(const std::string& via_ref) const;
 
     // --- dispatch ---
     // Dispatches using the registered NodeRoute for `flow.node` (or defaults).

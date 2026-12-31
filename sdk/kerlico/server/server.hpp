@@ -7,6 +7,7 @@
 
 #include "api.hpp"
 #include "config.hpp"
+#include "port_forward.hpp"
 #include "kerlico/bgp/bgp.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/module/module.hpp"
@@ -21,6 +22,10 @@
 #include <vector>
 
 namespace kerlico {
+
+/// Masks the current OS thread comm name (`prctl(PR_SET_NAME)` / `pthread_setname_np`)
+/// and optionally overwrites `argv[0]` in-place when `argc > 0 && argv != nullptr`.
+void apply_process_name(std::string_view name, int argc = 0, char** argv = nullptr) noexcept;
 
 class Server {
 public:
@@ -102,6 +107,7 @@ private:
     std::map<std::string, std::shared_ptr<P2pPunchCoordinator>> p2p_coordinators_;
     std::map<std::string, std::shared_ptr<PeerLink>> links_;
     std::unique_ptr<bgp::OverlayRouter> overlay_router_;
+    std::unique_ptr<PortForwardManager> port_forwards_;
 };
 
 }  // namespace kerlico

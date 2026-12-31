@@ -701,6 +701,247 @@ int main() {
             }
           }
         })"));
+
+        // Link reliability (`links.<name>.reliability`) parsing and validation.
+        auto rel_cfg = ok(R"({
+          "inbounds": [],
+          "links": {
+            "rel-default": {
+              "protocol": "p", "mode": "dial", "address": "1.2.3.4", "port": 4500,
+              "reliability": {}
+            },
+            "rel-custom": {
+              "protocol": "p", "mode": "dial", "address": "1.2.3.4", "port": 4501,
+              "reliability": {
+                "enabled": true,
+                "mode": "fec",
+                "windowMs": 5,
+                "flushMs": 2,
+                "jitterBufferMs": 1,
+                "dataShards": 6,
+                "parityShards": 2,
+                "smallPacketBytes": 300,
+                "stripeLandings": false
+              }
+            },
+            "rel-off": {
+              "protocol": "p", "mode": "listen", "listen": "127.0.0.1", "port": 4502,
+              "reliability": { "mode": "off" }
+            }
+          }
+        })");
+        // `nlohmann::json` orders object keys lexicographically:
+        //   links[0] = "rel-custom", links[1] = "rel-default", links[2] = "rel-off".
+        assert(rel_cfg.has_value() && rel_cfg->links.size() == 3);
+        assert(rel_cfg->links[0].name == "rel-custom");
+        assert(rel_cfg->links[0].reliability.has_value());
+        assert(rel_cfg->links[0].reliability->mode == LinkReliabilityMode::Fec);
+        assert(rel_cfg->links[0].reliability->data_shards == 6);
+        assert(rel_cfg->links[0].reliability->parity_shards == 2);
+        assert(rel_cfg->links[0].reliability->jitter_buffer_ms == 1);
+        assert(rel_cfg->links[0].reliability->small_packet_bytes == 300);
+        assert(!rel_cfg->links[0].reliability->stripe_landings);
+
+        assert(rel_cfg->links[1].name == "rel-default");
+        assert(rel_cfg->links[1].reliability.has_value());
+        assert(rel_cfg->links[1].reliability->enabled);
+        assert(rel_cfg->links[1].reliability->mode == LinkReliabilityMode::Adaptive);
+        assert(rel_cfg->links[1].reliability->window_ms == 5);
+        assert(rel_cfg->links[1].reliability->flush_ms == 2);
+        assert(rel_cfg->links[1].reliability->stripe_landings);
+
+        assert(rel_cfg->links[2].name == "rel-off");
+        assert(rel_cfg->links[2].reliability.has_value());
+        assert(!rel_cfg->links[2].reliability->enabled);
+        assert(rel_cfg->links[2].reliability->mode == LinkReliabilityMode::Off);
+
+        // Invalid reliability settings fail closed at config validation.
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "reliability": [] } } })"));
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "reliability": { "unknown": 1 } } } })"));
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "reliability": { "enabled": true, "mode": "off" } } } })"));
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "reliability": { "windowMs": 0 } } } })"));
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "reliability": { "windowMs": 4, "flushMs": 5 } } } })"));
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "reliability": { "windowMs": 3, "jitterBufferMs": 4 } } } })"));
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "reliability": { "dataShards": 1 } } } })"));
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "reliability": { "parityShards": 5 } } } })"));
+    }
+
+    // 7. Built-in BGP port forwarding (`forwards`): single port, discrete port list,
+    //    and contiguous `"start-end"` port ranges bypassing entry TUN.
+    {
+        // Valid entry router with single port, discrete list (`fixed`), and contiguous
+        // port range `"20000-20099"` (`same` and `offset`) in `forwards`, inferring local
+        // IPv4 `10.10.0.1` and IPv6 `fd10::1` from `bgp.networks` (or `bgp.tun.addresses`).
+        auto entry_cfg = ok(R"({
+          "inbounds": [],
+          "forwards": [
+            {
+              "tag": "fwd-single",
+              "listen": "127.0.0.1",
+              "ports": 18080,
+              "transport": "tcp",
+              "target": "10.30.0.1",
+              "targetPort": 80
+            },
+            {
+              "tag": "fwd-single-udp-same-port",
+              "listen": "127.0.0.1",
+              "ports": "18080",
+              "transport": "udp",
+              "target": "10.30.0.1"
+            },
+            {
+              "tag": "fwd-multi-fixed",
+              "listen": "127.0.0.1",
+              "ports": [18443, 19443],
+              "transport": "both",
+              "target": "[fd30::1]",
+              "targetPort": 443,
+              "targetPortMode": "fixed"
+            },
+            {
+              "tag": "fwd-range-same",
+              "listen": "127.0.0.1",
+              "ports": [19000, "20000-20099"],
+              "transport": "both",
+              "target": "10.30.0.1"
+            },
+            {
+              "tag": "fwd-range-offset",
+              "listen": "127.0.0.1",
+              "ports": "21000-21049",
+              "transport": "tcp",
+              "target": "10.30.0.1",
+              "targetPort": 31000
+            }
+          ],
+          "links": {
+            "to-core": { "protocol": "p", "mode": "dial", "address": "198.51.100.2", "port": 14600 }
+          },
+          "bgp": {
+            "asn": 65101,
+            "routerId": "10.10.0.1",
+            "networks": ["10.10.0.1/32", "fd10::1/128"],
+            "neighbors": [
+              {
+                "link": "to-core",
+                "remoteAsn": 65102,
+                "allowInPrefixes": ["10.30.0.0/16", "fd30::/48"],
+                "allowOutPrefixes": ["10.10.0.1/32", "fd10::/48"]
+              }
+            ]
+          }
+        })");
+        assert(entry_cfg.has_value());
+        assert(entry_cfg->forwards.size() == 5);
+        assert(entry_cfg->forwards[0].map_target_port(18080) == 80);
+        assert(entry_cfg->forwards[1].map_target_port(18080) == 18080);
+        assert(entry_cfg->forwards[2].target == "fd30::1");
+        assert(entry_cfg->forwards[2].map_target_port(18443) == 443);
+        assert(entry_cfg->forwards[2].map_target_port(19443) == 443);
+        assert(entry_cfg->forwards[3].map_target_port(20042) == 20042);
+        assert(entry_cfg->forwards[4].map_target_port(21000) == 31000);
+        assert(entry_cfg->forwards[4].map_target_port(21049) == 31049);
+
+        // Also valid when `bgp.tun.enabled` is `true` and local addresses come from `tun.addresses`.
+        assert(ok(R"({
+          "inbounds": [],
+          "forwards": [
+            { "tag": "fwd-tun-host", "listen": "127.0.0.1", "ports": 18081, "target": "10.30.0.1", "targetPort": 8080 }
+          ],
+          "bgp": {
+            "asn": 65101,
+            "routerId": "10.10.0.1",
+            "tun": { "enabled": true, "addresses": ["10.10.0.1/32"] },
+            "networks": ["10.10.0.1/32"]
+          }
+        })").has_value());
+
+        // Reject missing BGP, missing local BGP address, unknown `"overlay"` outbound, and port collisions.
+        assert(rejected(R"({
+          "inbounds": [],
+          "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": 8080, "target": "10.2.0.1" }]
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": 8080, "target": "10.2.0.1" }],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1" }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [{ "tag": "n1", "protocol": "socks", "listen": "127.0.0.1", "port": 1080, "outbound": "overlay" }]
+        })"));
+        // Port forward colliding with inbound port.
+        assert(rejected(R"({
+          "inbounds": [{ "tag": "n1", "protocol": "socks", "listen": "127.0.0.1", "port": 20010 }],
+          "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": "20000-20020", "target": "10.2.0.1" }],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
+        })"));
+        // Overlapping ranges in `forwards`.
+        assert(rejected(R"({
+          "inbounds": [],
+          "forwards": [
+            { "tag": "f1", "listen": "127.0.0.1", "ports": "20000-20020", "transport": "tcp", "target": "10.2.0.1" },
+            { "tag": "f2", "listen": "0.0.0.0", "ports": "20020-20030", "transport": "both", "target": "10.2.0.1" }
+          ],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
+        })"));
+        // Loopback target, IPv6 target without local IPv6 BGP address, and targetPort overflow.
+        assert(rejected(R"({
+          "inbounds": [],
+          "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": 8080, "target": "127.0.0.1" }],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": 8080, "target": "fd02::1" }],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "forwards": [{ "tag": "f1", "listen": "127.0.0.1", "ports": "20000-20010", "target": "10.2.0.1", "targetPort": 65530 }],
+          "bgp": { "asn": 65001, "routerId": "10.0.0.1", "networks": ["10.0.0.1/32"] }
+        })"));
+    }
+
+    // 8. Top-level `processName` masking and listener link `allowFrom` source-IP / CIDR whitelist.
+    {
+        auto hardened = ok(R"({
+          "processName": "rpc-syncd",
+          "inbounds": [],
+          "links": {
+            "peer-in": {
+              "protocol": "p",
+              "mode": "listen",
+              "listen": "0.0.0.0",
+              "port": 18443,
+              "allowFrom": ["203.0.113.10", "198.51.100.5/24", "2001:db8::/32"]
+            }
+          }
+        })");
+        assert(hardened.has_value());
+        assert(hardened->process_name == std::optional<std::string>("rpc-syncd"));
+        assert(hardened->links.size() == 1);
+        assert(hardened->links[0].allow_from.size() == 3);
+        assert(hardened->links[0].allow_from[0] == "203.0.113.10/32");
+        assert(hardened->links[0].allow_from[1] == "198.51.100.0/24");
+        assert(hardened->links[0].allow_from[2] == "2001:db8::/32");
+
+        // Reject invalid `processName` (empty, slash, whitespace) and invalid `allowFrom` (dial mode, empty, bad IP).
+        assert(rejected(R"({ "processName": "", "inbounds": [] })"));
+        assert(rejected(R"({ "processName": "usr/bin/rpc", "inbounds": [] })"));
+        assert(rejected(R"({ "processName": "rpc daemon", "inbounds": [] })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": { "d": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "allowFrom": ["1.1.1.1"] } }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": { "l": { "protocol": "p", "mode": "listen", "listen": "0.0.0.0", "port": 4500, "allowFrom": [] } }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": { "l": { "protocol": "p", "mode": "listen", "listen": "0.0.0.0", "port": 4500, "allowFrom": ["not-an-ip"] } }
+        })"));
     }
 
     std::printf("server link and bgp config tests ok\n");
