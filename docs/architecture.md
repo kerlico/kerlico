@@ -248,6 +248,8 @@ A top-level `forwards` entry specifies `tag`, `listen`, `ports` (single port, ar
 
 The manager can raise the soft `RLIMIT_NOFILE` limit. One `kqueue` or `epoll` reactor monitors listeners. `IpStackRelayReactor` adopts accepted TCP sockets. `TunnelStream::set_datagram_sink` delivers UDP replies without a thread per session. `UserSpaceStack::consume_if_tracked` identifies return traffic by five-tuple.
 
+Each rule caches successful lookups for 30 seconds. After 24 seconds UDP can serve a cached address while a worker refreshes it. A failed initial lookup drops queued datagrams and permits a retry after one second. A failed background refresh retains the address and delays the next refresh by one second. Exceptions from DNS callbacks follow the same cleanup path as empty answers. A TCP worker closes its client socket unless the tunnel accepts ownership.
+
 #### Neighbors, roles and routing policy
 
 `bgp.asn` supports four-octet ASNs (`1..4294967295`). Allocate private ASNs from `64512..65534` or `4200000000..4294967294`. Use distinct ASNs for eBGP across administrative domains. Routers sharing an ASN use iBGP directly or through a route reflector (`routeReflectorClient`). Path selection considers `LOCAL_PREF`, `AS_PATH`, AIGP and MED.
@@ -314,6 +316,7 @@ The executable and integration tests link the server library and the generated r
 | --- | --- |
 | Configuration | `server/config.cpp` coordinates validation. `server/config/` separates addresses and bind conflicts, proxy nodes and policies, links, BGP and port forwards. |
 | Management API | `server/api.cpp` owns the listener and workers. In `server/api/`, `http2.cpp` handles frame I/O, `connection.cpp` tracks streams and windows, and `rpc.cpp` parses and dispatches requests. |
+| Port forwarding | `server/port_forward.cpp` owns binding and shutdown. In `server/forward/`, `reactor.cpp` handles readiness, `targets.cpp` maintains the DNS cache, `workers.cpp` owns workers and TCP admission, and `udp.cpp` manages datagram sessions. |
 | DNS | `dns/dns.cpp` owns the resolver, cache and FakeDNS. `wire.cpp` handles DNS messages, `io.cpp` handles upstream exchanges and `listener.cpp` owns client sockets. |
 | Proxy traffic | `outbound/routing.cpp` selects routes. `destination.cpp` checks addresses, `sniff.cpp` inspects the first bytes, `stats.cpp` binds counters and `outbound.cpp` manages dialing and relay. |
 | Peer connection setup | In `outbound/`, `p2p_assist.cpp` parses settings, `p2p_wire.cpp` handles frames, `p2p_server.cpp` owns the broker and `p2p_coordinator.cpp` manages peer connections. |

@@ -100,6 +100,10 @@ add_library(kerlico-server STATIC
   ${K}/server/config/bgp.cpp
   ${K}/server/config/forwards.cpp
   ${K}/server/port_forward.cpp
+  ${K}/server/forward/reactor.cpp
+  ${K}/server/forward/targets.cpp
+  ${K}/server/forward/udp.cpp
+  ${K}/server/forward/workers.cpp
   ${K}/server/api.cpp
   ${K}/server/api/connection.cpp
   ${K}/server/api/http2.cpp
