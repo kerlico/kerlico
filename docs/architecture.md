@@ -13,6 +13,7 @@ The Kerlico server is a multi-protocol proxy server:
 - One process runs multiple inbound nodes at once (same or different protocols, different ports and credentials); each node can have its own routing rules and default exit.
 - A unified outbound module does all the dialing.
 - Multiple landings (multiple upstream exit nodes) with automatic failover (no load balancing).
+- Optional authenticated router-to-router peer links (`links`) and Multiprotocol BGP Layer-3 overlay routing (`bgp`) over a single host `TUN` or unprivileged user-space transit, separate from proxy node `OutboundChoice` rules.
 - A gRPC management API (add/remove users, traffic statistics).
 
 ### 1.1 Supported protocol combinations (server inbound / landing)
@@ -31,6 +32,7 @@ The Kerlico server is a multi-protocol proxy server:
 | 10 | hy2 | Hysteria 2 |
 | 11 | wg | WireGuard |
 | 12 | openvpn + tcp | TCP outer transport only |
+| 13 | nitrogen (`PeerLink`) | Authenticated router-to-router peer links (`noise`, `ipsec-tcp` `RFC 9329`, `gm-ipsec-tcp` `GM/T 0022-2023`) over direct TCP or an existing `Landing` |
 
 No other combination is supported (the historical implementations are archived in `archive/unsupported-combinations`).
 
@@ -350,22 +352,24 @@ flowchart TB
             OUT["kerlico/outbound<br/>kerlico-outbound"]
             IPS["kerlico/ip_stack<br/>kerlico-ipstack"]
             MOD["kerlico/module<br/>kerlico-module<br/>ProtocolModule + ModuleRegistry"]
+            BGP["kerlico/bgp<br/>kerlico-bgp<br/>MP-BGP + FibRouter + TUN"]
             SRV["kerlico/server<br/>kerlico-server<br/>config / gRPC API / Server"]
             APP["kerlico/app/main.cpp"]
             CM["cmake/<br/>Kerlico.cmake / KerlicoSdk.cmake"]
         end
         GEN["generated kerlico-modules<br/>builtin_modules()"]
         BIN["kerlico-server-bin<br/>output: kerlico-server"]
-        IT["tests/<br/>server + api integration"]
+        IT["tests/<br/>server + api + mesh integration"]
     end
     subgraph PROTOS["protocols/* (submodules, one repo each)"]
-        P["socks / shadowsocks / anytls / mieru /<br/>hysteria2 / vless / wireguard / openvpn"]
+        P["socks / shadowsocks / anytls / mieru /<br/>hysteria2 / vless / wireguard / openvpn / nitrogen"]
     end
     DNS --> CORE
     OUT --> CORE & DNS
     IPS --> OUT
     MOD --> OUT
-    SRV --> MOD
+    BGP --> MOD & IPS
+    SRV --> MOD & BGP
     P -->|"links"| MOD
     P -.->|"kerlico_add_protocol()"| GEN
     GEN --> MOD
@@ -384,7 +388,8 @@ The executable and the integration tests both link the server library and genera
 | `sdk/kerlico/dns` | `kerlico-dns` | standalone DNS: hosts, RFC 1035 upstreams, TTL cache, FakeDNS, UDP/TCP listeners |
 | `sdk/kerlico/outbound` | `kerlico-outbound` | the only dialer: rules, exits, landings + failover, sniffing, stats |
 | `sdk/kerlico/ip_stack` | `kerlico-ipstack` | user-space IPv4/IPv6 TCP/UDP stack (wireguard, openvpn) |
-| `sdk/kerlico/module` | `kerlico-module` | `ProtocolModule`, `InboundSpec`, `LandingSpec`, `InboundNode`, `ModuleRegistry`, `modjson::` helpers |
+| `sdk/kerlico/module` | `kerlico-module` | `ProtocolModule`, `InboundSpec`, `LandingSpec`, `LinkSpec`, `PeerLink`, `BgpByteChannel`, `InboundNode`, `ModuleRegistry`, `modjson::` helpers |
+| `sdk/kerlico/bgp` | `kerlico-bgp` | protocol-agnostic MP-BGP speaker, lock-free IPv4/IPv6 `FibSnapshot` / `FibRouter`, `TunDevice` (`MemoryTunDevice`, `/dev/net/tun`, `utun`), `KernelRouteSync` |
 | `sdk/kerlico/server` | `kerlico-server` | `ServerConfig`, gRPC API, `Server` (protocol-agnostic) |
 | `sdk/kerlico/app/main.cpp` | — | the `main()` every server binary uses |
 | `sdk/third_party` | `kerlico-crypto`, `kerlico-ssl`, `kerlico-json`, `kerlico-blake3`, `kerlico-lshpack` | BoringSSL, nlohmann JSON, BLAKE3, ls-hpack |
@@ -449,6 +454,7 @@ The signal stays readable because no waiter consumes the byte. A loop can finish
 | `protocols/vless` | `kerlico/vless` | `vless` | yes | — (uses SDK BLAKE3, ls-hpack) |
 | `protocols/wireguard` | `kerlico/wireguard` | `wg`, `wireguard` | yes | — (uses `kerlico-ipstack`) |
 | `protocols/openvpn` | `kerlico/openvpn` | `openvpn` | no | — (uses `kerlico-ipstack`) |
+| `protocols/nitrogen` | `kerlico/nitrogen` | `nitrogen` (`links` only) | no | GmSSL 3 ShangMi subset (`SM2`/`SM3`/`SM4`/`X.509`) |
 
 The [repository standard](standards.md#13-protocol-repositories-only) defines the protocol layout. Each repository supplies its own module, tests, example configuration and design document.
 
@@ -479,10 +485,10 @@ sequenceDiagram
     end
 ```
 
-- `Server::check_config` runs the shared parser and checks the registry without calling either factory. Both `--check` and `Server::run` use it. Only startup validates protocol-specific settings and tries to bind listeners.
-- The server uses one entry point per protocol: `const kerlico::ProtocolModule& kerlico::modules::<name>()`. Its `src/module.cpp` turns node / landing JSON into the protocol's own objects; nothing else in the repository is called by the server.
+- `Server::check_config` runs the shared parser, validates `links` (`validate_link`) and `bgp` policies, and checks the registry without calling runtime inbound, landing or link factories. Both `--check` and `Server::run` use it.
+- The server uses one entry point per protocol: `const kerlico::ProtocolModule& kerlico::modules::<name>()`. Its `src/module.cpp` turns node, landing or link JSON into the protocol's own objects; nothing else in the repository is called by the server.
 - `kerlico_add_protocol(NAME <name> TARGET <target>)` records the module. `kerlico_add_module_registry()` generates `builtin_modules()` over every recorded module, so adding a protocol never edits server code.
-- An unknown inbound alias fails startup with `protocol not compiled: <alias>`. An unknown landing alias fails with `landing protocol not compiled: <alias>`.
+- An unknown inbound alias fails startup with `protocol not compiled: <alias>`. An unknown landing alias fails with `landing protocol not compiled: <alias>`. An unknown link alias fails with `link protocol not compiled: <alias>`.
 
 ### 5.4 Builds
 
@@ -539,6 +545,7 @@ For every protocol combination, **the wire format, handshake and credential sema
 | hy2 | Official apernet/hysteria protocol docs | `lsquic` user-space **BBRv3** enabled by default (`LSQUIC_CC_BBR3` + `Medium` loss level + pacing; `congestion`/`lossMode` configurable), single-thread `Hy2Poller` (`kqueue` on macOS/BSD, `epoll`/`epoll_pwait2` on Linux) adopting native TCP and UDP descriptors from `Outbound::dial_native` via `try_adopt_native_tcp_fd` / `try_adopt_native_udp_fd` (zero per-stream or per-session relay threads; bounded `CompactWorkerPool` for dials; `QuicTcpBridge` with parked-reader direct copy for non-adopted landings), engine-private `Hy2PackoutPool` (`ea_pmi`) eliminating per-packet `stock_pmi` `malloc`/`free`, flow-control-budgeted TCP downlink (`hy2_lsquic_stream_write_avail`, `32 KiB` per-turn quantum, `kEvRead`/`wantwrite(1)` wakeup invariant) and `128 KiB` direct-send TCP uplink with `ContiguousByteRing` spillover, zero-alloc in-place UDP frame/address views + 2-way MRU target cache + 2-`iovec` `recvmsg` into pooled `DatagramSlab`s + proactive `lsquic_conn_set_min_datagram_size` preventing ACK-tail splits of `<= 1100 B` datagrams, pre-keyed `SalamanderCodec` + `16 KiB` SIMD ChaCha20 CSPRNG pool, lock-free `Hy2UserSnapshot`, BDP-adaptive flow-control auto-tuning (`512 KiB -> 8 MiB` stream, `2 MiB -> 20 MiB` connection), Linux 64-packet `recvmmsg`/`sendmmsg` batching, Salamander `-8B` MTU adjustment and isolation of unknown H3 streams |
 | wg | RFC 8436 / WireGuard whitepaper | Shared `libkerlico-ipstack` (RFC 9293 zero-window persist probes, `SND.WL1/WL2`, dispatch after the three-way handshake, RFC 6298 1s initial RTO), `TransportKeys` keeps a resident cached `EVP_AEAD_CTX`, 120s proactive rekey / 180s key expiry / two key slots / Type 3 `CookieReply` and `MAC2` |
 | openvpn | OpenVPN 2.x TCP transport and control/data frame formats | Shared `libkerlico-ipstack`, `EVP_AEAD_CTX_seal_scatter` writes reuse the send buffer, seamless renegotiation via hourly `key_id` soft reset with two data-key slots, 8-frame sliding retransmit window on the control channel, anti-spoofing of inner IPv4/IPv6 source addresses |
+| nitrogen | Noise rev 34 (`IK` / `IKpsk2`), `RFC 9329` + `RFC 7296` + `RFC 7383` + `RFC 4303` IPsec-TCP, and `GM/T 0022-2023` + `GM/T 0015` ShangMi IPsec-TCP | Single-connection priority muxing (`streams: 0`, `TCP_NOTSENT_LOWAT = 64 KiB`) or `1 + N` SipHash-2-4 rendezvous flow striping, `64 KiB` continuous `BGP_DATA`/`BGP_ACK` rebind ring preserving `BgpByteChannel` epochs across control-stream replacement, zero-header raw IPv4/IPv6 tunnel-mode ESP (`Next Header = 4 / 41`) with RFC 4303 padded control frames (`Next Header = 253`), activity-suppressed `RFC 7296 §2.4` `INFORMATIONAL` DPD and jittered probes, in-band `CREATE_CHILD_SA` Child SA and IKE SA rotation, and lock-free `FibRouter` 16-slot thread-local generation cache |
 
 Guarantees on the core outbound and DNS hot paths:
 

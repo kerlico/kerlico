@@ -1,304 +1,449 @@
-# Layered MP-BGP Router (`sdk/kerlico/bgp`) and Nitrogen TCP Link Module (`kerlico/nitrogen`)
+# Nitrogen encrypted peer links and MP-BGP routing
 
-- Status: proposed
+- Status: done
 - Owner: Kerlico maintainers
-- Repositories: kerlico/kerlico, kerlico/wireguard, kerlico/nitrogen
+- Repositories: kerlico/kerlico, kerlico/nitrogen
 
 ## Goal
 
-Add an optional, protocol-agnostic Layer-3 enterprise routing subsystem (`sdk/kerlico/bgp`) to `kerlico/kerlico` and implement a companion peer-to-peer TCP link module in a new protocol repository (`kerlico/nitrogen`, included at `protocols/nitrogen`) so `kerlico-server` nodes can form dynamic multi-hop IPv4/IPv6 enterprise networks using standard Multiprotocol BGP (`RFC 4271`, `RFC 4760`, `RFC 6793`, `RFC 8950`, `RFC 7311`, `RFC 4456`) over a single host `TUN` interface (or pure user-space transit with no `TUN`), running directly over TCP with `RFC 8229` (`IKETCP` + IKEv2/ESP) or length-framed WireGuard (`Noise_IKpsk2`) wire formats on domestic cross-province links and seamlessly layering over any existing `kerlico-outbound` `Landing` (`vless` with `REALITY` or `mlkem768x25519plus`, `anytls`, `mieru`, `hysteria2`, `shadowsocks`, `socks`) on cross-border links.
+Connect Kerlico servers as IPv4 and IPv6 routers. Nitrogen authenticates the server at the other end of each link and carries IP packets and a BGP byte stream over direct TCP or an existing landing. Direct domestic links run standard enterprise IPsec-over-TCP (`RFC 9329` IKEv2/ESP on TCP `4500`) or ShangMi IPsec-over-TCP (`GM/T 0022-2023` IKEv2/ESP on TCP `4500`) with zero cleartext domain names, zero cleartext certificates and wire behavior matching a routed tunnel-mode IPsec gateway. Links carried inside an encrypted landing use lightweight native Noise framing. The server can attach a single host `TUN` or forward between peers entirely in user space. A host with only proxy inbounds keeps its existing routing, privileges and listeners.
 
 ## Context
 
-Enterprise server-to-server networking across domestic multi-province clouds and cross-border links hits four structural constraints that neither standalone Layer-3 VPNs nor Layer-4 proxy protocols solve cleanly on their own:
+A landing supplies a byte stream to a destination. It may pool several streams on one connection, terminate encryption before reaching the destination or provide no encryption at all. The [SOCKS5 dialer](https://github.com/kerlico/socks/blob/927357a/src/socks.cpp#L798) returns a TCP stream after `CONNECT`. The [AnyTLS pool](https://github.com/kerlico/anytls/blob/f1178dd/src/anytls.cpp#L1298) and [Hysteria2 dialer](https://github.com/kerlico/hysteria2/blob/07ad37d/src/hy2.cpp#L4432) can share a transport between streams.
 
-1. **Cross-province UDP degradation vs. domestic inbound TLS restrictions**: Pure UDP tunnels (`WireGuard`, `IPSec/UDP`) suffer carrier UDP QoS throttling and state drops across domestic provincial boundaries and are actively blocked on cross-border links. Conversely, running TLS/HTTPS listeners on domestic cloud servers triggers IDC unfiled-SNI (`ICP`) inspection systems and long-lived TLS relay security controls while imposing domain and certificate management on IP-to-IP server links.
-2. **Proxy directionality vs. Layer-3 symmetry**: Censorship-resistant proxy protocols in `kerlico` (`vless`, `anytls`, `mieru`, `hysteria2`) traverse cross-border links reliably over outbound TCP `443`, where the domestic node has zero public listening ports. However, they implement unidirectional `Client -> Server` Layer-4 stream handoffs ([`sdk/kerlico/outbound/outbound.hpp`](../../sdk/kerlico/outbound/outbound.hpp)), terminate inner TCP connections (losing original client source IPs and breaking `connect()` failure propagation), carry no ICMP or routing protocol traffic, and suffer single-TCP head-of-line blocking plus control-packet starvation when carrying a whole `WireGuard` UDP interface inside one `XUDP` TCP stream.
-3. **`WireGuard + FRR/BIRD` interface proliferation**: External BGP daemons paired with standard `WireGuard` cannot assign `AllowedIPs = 0.0.0.0/0, ::/0` to multiple dynamic neighbors on one `wg0` device, forcing one kernel interface and port per peer.
-4. **Codebase integration points verified during survey**:
-   - [`sdk/kerlico/module/module.hpp`](../../sdk/kerlico/module/module.hpp) defines `ProtocolModule` (`name`, `aliases`, `make_inbound`, `make_landing`). Adding an optional `make_link` factory preserves aggregate initialization across all eight existing protocol repositories without source edits and obeys [`docs/standards.md` §1.2](../standards.md#12-main-repository-only) (`No SDK file names a specific protocol`).
-   - [`sdk/kerlico/outbound/outbound.cpp`](../../sdk/kerlico/outbound/outbound.cpp) (`private_ip_native_override` at lines `453`, `1925`, and `2083`) overrides `Exit::Landing` to `Exit::NativeV4`/`NativeV6` whenever `Server::start` sets `bypass_private_ip(true)` and the target is a private or loopback IP. For cross-border links where the domestic `kerlico-server` dials a remote `nitrogen` listener bound to `127.0.0.1:<port>` on the overseas `kerlico-server` *through* a `Landing` (for example `vless + reality`), `Outbound` needs a dedicated `dial_landing_stream(landing_ref, destination)` entry point that dials the resolved `LandingSelection` directly under `LandingRecursionGuard`. On the overseas `kerlico-server`, the existing `private_ip_native_override` on `127.0.0.1:<port>` already selects `Exit::NativeV4`, allowing `vless` (`eBPF SOCKHASH` / `splice()` / `VlessRelayReactor`) to forward into the local loopback `nitrogen` listener with zero extra configuration.
-   - [`kerlico/wireguard`](https://github.com/kerlico/wireguard) implements `RFC 7693` `BLAKE2s` privately in `src/wg.cpp`. Per [`docs/standards.md` §1.3](../standards.md#13-protocol-repositories-only), promoting `kerlico-blake2s` into `sdk/third_party/blake2s` lets `kerlico/wireguard` and `kerlico/nitrogen` share one tested `BLAKE2s` target alongside `kerlico-blake3` and BoringSSL (`kerlico-crypto`).
-   - When `bgp` (and `links`) are omitted from `config.json`, `kerlico-server` opens no `TUN` device, opens no Netlink/routing sockets, requires no `CAP_NET_ADMIN`, and preserves 100% of existing proxy server behavior.
+Direct server-to-server links across domestic clouds face different constraints from cross-border links:
+
+- Pure UDP tunnels (`WireGuard`, `IPsec/UDP 4500`) suffer carrier UDP QoS throttling across provincial boundaries, while cloud VPC virtual switches often drop raw `ESP` (IP protocol `50`), `GRE` (protocol `47`), `IPIP` (protocol `4`) and `VXLAN` (`UDP 4789`).
+- Data-center compliance DPI (`ISM`) extracts cleartext HTTP `Host` headers and TLS `ClientHello` `SNI` values across TCP ports to enforce ICP domain filing, line-rate decapsulates unencrypted `GRE` and `VXLAN` headers to inspect inner flows, and can inspect cleartext `Certificate` payloads in TLS 1.2 or TLCP 1.1 (`GM/T 0024` / `GB/T 38636` `0x0101`) handshakes. By contrast, IKEv2 over TCP (`RFC 9329` and `GM/T 0022-2023` on TCP `4500`) completes ephemeral Diffie-Hellman key agreement in `IKE_SA_INIT` and encrypts all peer identities, certificates and traffic selectors inside `IKE_AUTH` `SK` payloads, exposing zero domain names and zero certificate fields on the wire.
+- Cross-border public links actively fingerprint cleartext IKE handshakes on unapproved endpoints, so cross-border links dial outbound through an existing censorship-resistant `Landing` (`vless`, `anytls`, `mieru`, `hysteria2`).
+
+Nitrogen therefore authenticates and encrypts every stream, including loopback connections and streams opened through a landing. Encryption spans the two Nitrogen peers. A transit router decrypts each packet, applies routing policy, updates its hop count and encrypts it for the next peer. Applications that need confidentiality from the transit router still need end-to-end encryption. Observers can see connection endpoints, timing and outer frame sizes.
 
 ## Design
 
-### 1. Two-layer architecture and repository boundaries
-
-The design strictly separates **Layer 1 (point-to-peer authenticated packet/control links)** from **Layer 2 (MP-BGP control plane, LPM FIB, and optional host `TUN` routing)**.
-
-```mermaid
-flowchart TB
-    subgraph MAIN["kerlico/kerlico (sdk/kerlico/bgp + server)"]
-        TUN["TunDevice<br/>Linux /dev/net/tun · macOS utun · MemoryTun"]
-        BGP["BgpEngine (MP-BGP Speaker)<br/>RFC 4271 / 4760 / 6793 / 8950 / 7311 / 4456"]
-        FIB["Immutable FibSnapshot<br/>FlatRadixTrie v4/v6 + user-space transit"]
-        KSYNC["KernelRouteSync<br/>Linux NETLINK_ROUTE (RTPROT_BGP) · macOS PF_ROUTE"]
-        CONTRACT["sdk/kerlico/module<br/>PeerLink + LinkSpec + LinkDialFn"]
-        OUT["sdk/kerlico/outbound<br/>tune_tcp_socket + dial_landing_stream"]
-    end
-    subgraph N2["kerlico/nitrogen (protocols/nitrogen)"]
-        POOL["NitrogenPeerLink<br/>1 Control TCP + N Flow-Hashed Data TCPs"]
-        F1["ipsec-tcp: RFC 8229 IKETCP + IKEv2/ESP"]
-        F2["wg-tcp: 2B Length + Noise_IKpsk2 / Type 4"]
-        F3["plain: BLAKE3 auth + raw frames (via landing only)"]
-    end
-    subgraph LAND["Existing protocol landings (protocols/*)"]
-        VL["vless · anytls · mieru · hysteria2 · shadowsocks · socks"]
-    end
-
-    TUN --> FIB
-    BGP -->|"Loc-RIB updates"| FIB
-    BGP -->|"install / withdraw"| KSYNC
-    BGP -->|"in-band BgpByteChannel"| CONTRACT
-    FIB -->|"L3 IPv4/IPv6 spans"| CONTRACT
-    CONTRACT --> POOL
-    POOL --> F1 & F2 & F3
-    OUT -->|"LinkDialFn (direct TCP or via landing)"| POOL
-    OUT --> VL
-```
-
-`sdk/kerlico/bgp` depends only on `kerlico-core`, `kerlico-ipstack` (for `IpAddr`, `IpCidr`, and `trim_and_extract_ips`), and `kerlico-module`. It never includes headers from `protocols/nitrogen` or names any protocol alias. `Server` resolves `links[].protocol` through `ModuleRegistry::find(alias)->make_link(...)` and binds each named `PeerLink` instance to matching `bgp.neighbors[].link` references at startup.
-
-### 2. SDK `PeerLink` contract and `Outbound::dial_landing_stream`
-
-Extend `sdk/kerlico/module/module.hpp` while keeping `make_inbound` and `make_landing` unchanged:
-
-| Type / Method | Role |
-|---|---|
-| `LinkMode` | `Listen` (passive TCP acceptor) or `Dial` (active multi-stream connector with exponential backoff `100 ms -> 5,000 ms`). |
-| `LinkDialFn` | `std::function<std::shared_ptr<InboundStream>(std::string& error)>` supplied by `Server`: either dials direct non-blocking tuned TCP (`tune_tcp_socket`: `TCP_NODELAY`, `TCP_CONGESTION="bbr"`, `TCP_NOTSENT_LOWAT=131072`) or calls `Outbound::dial_landing_stream(via_ref, Destination{address, port, Transport::Tcp})`. |
-| `RawTcpStream` | Concrete `InboundStream` returned by direct TCP `LinkDialFn` exposing `int raw_fd()` / `release_fd()` so link reactors can adopt native descriptors onto `kqueue` / `epoll` / `io_uring` with zero relay threads. |
-| `LinkMetrics` | Lock-free snapshot `{ uint32_t rtt_us; uint32_t loss_ppm; uint16_t active_data_streams; bool control_up; }` updated by link probes. |
-| `BgpByteChannel` | Full-duplex reliable in-band byte channel (`read`, `write`, `close`, `on_state_change`) carried exclusively over the link's dedicated `Control` stream (`stream_index = 0`). |
-| `PeerLink` | Abstract link handle owned by `Server` and borrowed by `BgpEngine` / `FibRouter`: `send_ip_packet(std::span<const uint8_t> pkt, uint32_t flow_hash)`, `set_packet_sink(PacketSinkFn)`, `bgp_channel()`, `metrics()`, `set_link_state_callback(StateFn)`, and deterministic destructor shutdown. |
-| `ProtocolModule::make_link` | Optional factory `std::function<std::unique_ptr<PeerLink>(const LinkSpec&, Stats&, std::string& error)>` (defaults to empty `{}`). |
-
-**Cross-border `Outbound::dial_landing_stream` rules**:
-- Resolves `via` (`"landing"` or `"landing:<name>"`) through `Outbound::resolve_landing`.
-- Guards against recursion with `LandingRecursionGuard` (`g_in_landing_dial`) and skips `private_ip_native_override` on the *originating* host so `"address": "127.0.0.1", "port": 14500` is sent inside the `Landing` request to the remote server's loopback interface rather than looping back locally.
-- Tries ordered endpoints in a `LandingPolicy` before any link handshake bytes are committed; if the primary cross-border `vless` endpoint is unreachable, dialing fails over cleanly to the next policy endpoint (for example `xhttp` or `mieru`).
-- Never logs or surfaces landing credentials or link keys in error strings (`"link via landing dial failed"`).
-
-### 3. `kerlico/nitrogen`: `1 Control + N Data` multi-TCP link pool
-
-Running an overlay exclusively over TCP avoids domestic cross-province UDP throttling, but a single TCP connection carrying all tunnel traffic suffers two classic failure modes: (a) single-packet loss stalls unrelated inner flows (head-of-line blocking), and (b) bulk transfers fill `SO_SNDBUF` and delay BGP `KEEPALIVE` messages until `HoldTime` expires (route flapping). `kerlico/nitrogen` eliminates both by splitting every `PeerLink` into **`1` dedicated `Control` TCP stream (`stream_index = 0`) + `N` parallel `Data` TCP streams (`stream_index = 1..N`, default `N = 4`, configurable `1..16`)**:
+### Link and routing boundaries
 
 ```mermaid
 flowchart LR
-    BGP_CH["BgpByteChannel<br/>RFC 4271 frames"] --> CTRL["Stream 0 (Control TCP)<br/>BGP + 1 Hz ProbePing/Echo + small ICMP"]
-    PROBE["Telemetry timer (1 Hz)<br/>64-slot loss bitmap + EWMA RTT"] --> CTRL
-    FIB_TX["FIB egress IP packet"] --> HASH["5-tuple SipHash/XXH3<br/>(src, dst, sport, dport, proto)"]
-    HASH -->|"slot = active[h % count]"| D1["Stream 1 (Data TCP · BBR)"]
-    HASH -->|"slot = active[h % count]"| D2["Stream 2 (Data TCP · BBR)"]
-    HASH -->|"slot = active[h % count]"| DN["Stream N (Data TCP · BBR)"]
+    H["Host TUN"] <--> F["IPv4 and IPv6 FIB"]
+    B["MP-BGP speaker"] -->|"resolved routes"| F
+    F -->|"owned routes"| K["KernelRouteSync"]
+    B <-->|"BgpByteChannel"| C["Control slot 0"]
+    F <-->|"IP packets"| D["Shared slot 0 or data slots 1..N"]
+    C <--> N["Nitrogen peer authentication and framing"]
+    D <--> N
+    N <--> O["Direct TCP 4500 or landing"]
+    O <--> P["Remote Kerlico server"]
 ```
 
-Key data-plane invariants:
-1. **Strict control/data queue isolation**: `Stream 0` never carries bulk TCP/UDP data frames. It carries in-band BGP messages, `1 Hz` microsecond timestamp probes (`ProbePing` / `ProbeEcho`), and optional `<= 128 B` ICMP Echo packets. Even when `Streams 1..N` saturate a `10 Gbit/s` link, `Stream 0` maintains sub-millisecond queueing delay.
-2. **Order-preserving per-flow striping**: `FibRouter` computes a 32-bit flow hash from `(src_ip, dst_ip, src_port, dst_port, ip_proto)` (falling back to `(src_ip, dst_ip, ip_proto)` for fragmented or non-port IP packets). All packets of one inner TCP/UDP flow map to the same active data stream (`active_streams[flow_hash % active_count]`), preventing artificial inner TCP out-of-order DupACK storms while distributing concurrent flows across `N` independent TCP congestion windows.
-3. **Hitless data-stream healing and bounded `Control` grace window**:
-   - Dropping a `Data` stream (`1..N`) removes it atomically from `active_streams`, triggers background redial onto the same `128-bit session_id`, and **never** resets `BgpByteChannel` or withdraws BGP routes. Only when `active_count == 0` AND `Control` is down does the link declare physical down.
-   - If `Stream 0` (`Control`) resets transiently while at least one `Data` stream remains alive, the dialer attempts immediate reconnection within `fastFailoverMs` (default `1,500 ms`), rebinding the stream via `(session_id, role=Control, seq_ack)` replay buffer (`64 KiB` `ContiguousByteRing`) so brief TCP resets do not flap BGP; exceeding `fastFailoverMs` fires `on_link_down` immediately so BGP converges in `< 1.5 s` instead of waiting for `HoldTime`.
-4. **Reactor threading model**:
-   - Direct TCP sockets (`RawTcpStream`) run on a `1..4`-shard event-driven reactor (`kqueue` on macOS/BSD, `epoll` / `io_uring` on Linux) using `AlignedRawBuf` slabs (`64 KiB` per stream) and `ParallelCryptoPool` batch AEAD (`>= 6` frames), spawning **zero** per-stream threads.
-   - Non-fd `Landing` streams (`via = "landing:..."`) use bounded `1 MiB`-stack `CompactThread` readers paired with non-blocking ring-buffered batch writers (`256 KiB / 64 KiB` high/low watermarks).
+A `PeerLink` represents one authenticated neighbor. Each direction carries IP traffic even when only one side can dial. When `streams` is `0` (the default on `ipsec-tcp` and `gm-ipsec-tcp`), a single TCP connection (`slot = 0`) multiplexes control and IP traffic behind strict priority queuing so the link presents one outer `TCP 4500` tunnel on the wire. When `streams` is `1..16` (default `4` on `noise`), the dialer opens one dedicated control stream (`slot = 0`) and `streams` dedicated data streams (`slot = 1..streams`). The listener accepts all streams of a peer on one configured socket. The two ends use the same link identifier, security profile and reciprocal peer identities. Local names can differ.
 
-### 4. `kerlico/nitrogen`: Wire formats and session handshakes
+The routing engine owns the BGP state, prefix policy and forwarding table. Nitrogen owns the transport and never interprets an UPDATE. The overlay FIB is separate from proxy nodes' `OutboundChoice` rules. [The current server architecture](../architecture.md#53-the-module-contract) remains in effect for proxy nodes.
 
-`kerlico/nitrogen` supports three explicit `framing` modes over TCP, all sharing the same `1 + N` multi-stream session model and inner payload demultiplexer:
+### Native Nitrogen v1 encryption
+
+The default profile is `framing: "noise"`, intended for links carried over `via: "landing:<name>"` or private networks where minimal framing overhead (`19` bytes per packet) and zero IKE state are preferred. Nitrogen defines stream binding, records and recovery. [Noise Protocol Framework revision 34](https://noiseprotocol.org/noise.html) defines the handshake, key schedule and transport cipher states. This profile needs no DNS name, certificate authority or TLS listener.
+
+#### Identity and key material
+
+| Material | Ownership and use |
+|---|---|
+| Static X25519 key pair | Each endpoint generates a dedicated pair with BoringSSL `X25519_keypair`. Distribute only the 32-byte public key over an authenticated administrative channel. Pin the other endpoint's public key in `peerPublicKey`. |
+| `linkId` | A stable, public 16-byte identifier, unique per configured adjacency. Both ends use the same value. It separates parallel links between the same servers. |
+| Optional PSK | A separate 32-byte random secret per adjacency, generated with `RAND_bytes`. Setting `pskFile` selects `IKpsk2` on both peers. A password, proxy account or landing credential is never a PSK. |
+| Ephemeral X25519 key pair | Generate a fresh pair on each side of **every** stream handshake, including retries and replacement sockets. Discard the private value after the handshake. |
+| Traffic keys | Noise `Split()` produces a pair of 32-byte keys for this stream alone. The first protects dialer-to-listener records and the second protects listener-to-dialer records. |
+
+Select the full protocol name from local configuration before reading any network bytes. The default suite for `noise` is `Noise_IK_25519_ChaChaPoly_SHA256`.
+
+| `cipher` | Without `pskFile` | With `pskFile` |
+|---|---|---|
+| `chacha20-poly1305` | `Noise_IK_25519_ChaChaPoly_SHA256` | `Noise_IKpsk2_25519_ChaChaPoly_SHA256` |
+| `aes-256-gcm` | `Noise_IK_25519_AESGCM_SHA256` | `Noise_IKpsk2_25519_AESGCM_SHA256` |
+
+The protocol name initializes Noise's symmetric state. The exact prologue is ASCII `kerlico/nitrogen/v1` without a terminator followed by the 16 decoded `linkId` bytes. Use Noise's SHA-256 transcript and HMAC-SHA-256 HKDF operations, including the PSK pattern's additional `MixKey` operations on ephemeral keys. Leave the chaining key, handshake hash and AEAD nonce transitions to the Noise state machine. Use the SDK's BoringSSL `kerlico-crypto` for X25519, SHA-256, HMAC, random generation and AEAD. Fail on any failed DH operation or invalid authenticator. Never retry with a weaker suite, an omitted PSK or cleartext.
+
+#### Handshake and admission
 
 ```mermaid
 sequenceDiagram
-    participant O as Dialer (Originator)
-    participant R as Listener (Responder)
-    alt framing = ipsec-tcp (RFC 8229)
-        O->>R: "IKETCP" (6 B, originator only)
-        O->>R: Len(2B) | 0x00000000(4B) | IKE_SA_INIT (X25519 KE, Ni)
-        R-->>O: Len(2B) | 0x00000000(4B) | IKE_SA_INIT (X25519 KE, Nr)
-        O->>R: Len(2B) | 0x00000000(4B) | IKE_AUTH (IDi, AUTH, SA, session_id, role, idx)
-        R-->>O: Len(2B) | 0x00000000(4B) | IKE_AUTH (IDr, AUTH, SA, child SPIs)
-        O<<->>R: Len(2B) | ESP(SPI, Seq, 8B IV, AEAD[Payload + Pad + NextHdr], 16B ICV)
-    else framing = wg-tcp (Noise_IKpsk2)
-        O->>R: Len(2B)=148 | WG Type 1 Initiation (Noise_IKpsk2)
-        R-->>O: Len(2B)=92 | WG Type 2 Response
-        O->>R: Len(2B) | WG Type 4 AEAD[0x01 LinkBind(session_id, role, idx)]
-        R-->>O: Len(2B) | WG Type 4 AEAD[0x01 LinkBindAck]
-        O<<->>R: Len(2B) | WG Type 4 AEAD[IPv4 (0x4x) / IPv6 (0x6x) / Ctrl (0x0x)]
-    else framing = plain (permitted only when via = landing:*)
-        O->>R: Len(2B) | 0x01 AuthInit(client_nonce 32B, session_id, role, idx, BLAKE3-MAC)
-        R-->>O: Len(2B) | 0x02 AuthAck(server_nonce 32B, BLAKE3-MAC)
-        O<<->>R: Len(2B) | Type(1B) | Raw Payload (0 AEAD overhead)
+    participant D as Dialer
+    participant L as Listener
+    D->>L: M1 (96 bytes, empty handshake payload)
+    L->>L: Check dialer static public key against the configured pin
+    L-->>D: M2 (48 bytes, empty handshake payload)
+    D->>D: Authenticate M2 and split cipher states
+    D->>L: Encrypted OPEN on the first control stream
+    L-->>D: Encrypted OPEN_OK with session ID, data slot count and MTU
+    loop Each dedicated data slot 1..count on a fresh stream
+        D->>L: Independent M1
+        L-->>D: Independent M2
+        D->>L: Encrypted ATTACH with session ID, slot and generation
+        L-->>D: Encrypted ATTACH_OK
     end
 ```
 
-Exact wire layouts for all three framings:
+Every handshake message has a two-byte big-endian length followed by exactly that many Noise bytes. The length excludes itself. The responder static public key is the IK pre-message. M1 uses `e, es, s, ss` and M2 uses `e, ee, se` with a final `psk` token for `IKpsk2`. Both handshake payloads are empty and authenticated. The length prefixes are `00 60` and `00 30` respectively. There is no early application data.
 
-#### 4.1 `ipsec-tcp` (`RFC 8229` / `RFC 9329` + `RFC 7296` minimal IKEv2 + `RFC 4303` ESP)
+The listener compares the decrypted initiator static key with its pin using `CRYPTO_memcmp`. The dialer authenticates the listener through its preconfigured responder key and successful M2 processing. Successful M1 processing alone grants no authority to create a session, replace a stream or advertise a route. Only a valid first transport record under the fresh keys can change link state. Allow at most 32 pending handshakes per listener. Set a 10-second deadline from acceptance through the first authenticated binding and a separate 10-second opening timeout from `OPEN_OK` to the first data attachment when `count > 0`. Close failed candidates without changing a live session.
 
-Designed for domestic cross-province direct TCP links to match standard enterprise VPN TCP DPI signatures:
+#### Encrypted records
 
-- **Stream prefix**: Originator sends `6 B` ASCII `"IKETCP"` (`0x49 0x4B 0x45 0x54 0x43 0x50`) once at byte `0` of every TCP connection. Per `RFC 8229` §3, the responder waits for `"IKETCP"` and **never** sends `"IKETCP"` back. Connections with a mismatched prefix are closed silently after draining with a bounded timeout.
-- **IKEv2 control frames**:
-  - `Length` (`2 B` big-endian unsigned): total frame size **including** the `2 B` `Length` field and `4 B` `Non-ESP Marker` (`>= 34 B`).
-  - `Non-ESP Marker` (`4 B`): `0x00 0x00 0x00 0x00`.
-  - `IKEv2 Header` (`28 B`, `RFC 7296` §3.1): `Initiator SPI (8 B) | Responder SPI (8 B) | Next Payload (1 B) | Version 0x20 (1 B) | Exchange Type (1 B) | Flags (1 B) | Message ID (4 B BE) | Length (4 B BE)`.
-  - Supported minimal exchanges:
-    - `IKE_SA_INIT` (`34`): negotiates `ENCR_CHACHA20_POLY1305` (`28`, `RFC 7634`, default) or `ENCR_AES_GCM_16` (`20`, `256-bit`, `RFC 4106`), `PRF_HMAC_SHA2_256` (`5`), and `DH Group 31` (`Curve25519`, `RFC 8031`), exchanging `KE` (`32 B`) and `Ni`/`Nr` (`32 B`).
-    - `IKE_AUTH` (`35`): encrypted `SK` payload authenticating via `PSK` (`AUTH Method 2`, `psk`) or `Ed25519` (`AUTH Method 14`, `RFC 8420`), negotiating Child SA non-zero 32-bit `SPI`s, full-range `TSi`/`TSr` (`0.0.0.0–255.255.255.255` and `::–ffff:...`), plus private `NOTIFY` (`41001`) carrying `{ uint8_t session_id[16]; uint8_t role; uint8_t stream_index; uint64_t resume_seq; }`.
-    - `CREATE_CHILD_SA` (`36`) and `INFORMATIONAL` (`37`): lossless Child SA rekeying before `2^31` packets or `rekeySeconds` (default `3,600 s`) with two active inbound `SPI` slots during transition.
-- **ESP data frames (`RFC 8229` §3.2 + `RFC 4106` / `RFC 7634`)**:
+After `Split()`, each Noise transport message carries one Nitrogen record. All Nitrogen integers use network byte order. Noise's internal encodings follow the selected suite.
 
-| Offset | Field | Size | Encoding & Notes |
+| Wire offset | Size | Contents |
+|---|---|---|
+| 0 | 2 bytes | `L`, the number of following bytes, including the tag. Authenticate these exact two bytes as associated data. |
+| 2 | `L - 16` bytes | Ciphertext of a one-byte `kind` followed by the body. The record kind, session bindings, BGP bytes and IP headers are encrypted. |
+| `2 + L - 16` | 16 bytes | Full AEAD tag. |
+
+The plaintext limit is 16,384 bytes. Read exactly two bytes, require `17 <= L <= 16400` before allocating, then collect precisely `L` bytes. For an IP packet of `P` bytes the complete native record occupies `P + 19` bytes. A 1,360-byte IP packet yields a 1,379-byte record with length prefix `05 61`. No TCP, IP or landing overhead is included in that count.
+
+```text
+plaintext = u8(kind) || body
+header    = be16(size(plaintext) + 16)
+wire      = header || tx.EncryptWithAd(header, plaintext)
+plaintext = rx.DecryptWithAd(header, wire[2:])
+```
+
+Use the post-handshake `CipherState` operations with explicit associated data. A Noise wrapper that always supplies empty transport AD cannot implement this record format directly. Each direction starts at counter zero. Noise encodes its 96-bit nonce as four zero bytes followed by the 64-bit counter, little-endian for ChaChaPoly and big-endian for AESGCM. The peer infers the counter from record order. There is no nonce or key identifier on the wire.
+
+Each stream has exactly one transmit cipher owner and one receive cipher owner. Queue plaintext before sealing. Once sealed, retain the exact ciphertext and write cursor across short writes. Finish that record or close the stream. A single reader authenticates a complete record before dispatching any plaintext. Invalid lengths, truncated records, failed authentication, unknown kinds and illegal slot transitions terminate that stream. Never scan for another frame boundary, roll back a counter or reuse a cipher state on a different stream.
+
+#### Worked wire example
+
+These public, deterministic inputs describe the default `noise` suite. They are exclusively for reproducing the encoding. The four 32-byte X25519 private inputs are consecutive byte ranges in ascending order, inclusive on both ends. Use `00..1f` for the dialer static key, `20..3f` for the listener static key, `40..5f` for the dialer ephemeral key and `60..7f` for the listener ephemeral key. Derive the public keys with X25519. Set `linkId` to `00112233445566778899aabbccddeeff` and omit the PSK.
+
+The first dialer transport record requests four data slots and MTU 1,360. The listener assigns session ID `10..1f`. The next dialer record is a probe with token one. All wire values include their two-byte lengths.
+
+```text
+handshake hash       b9b934bdd976c1f23b124d48d70a8d39012c18433a21cef1592d836ce6a764cf
+OPEN       tx=0      01040550
+wire                 0014d20781fac4196774240ce5256d487db0d2fa341d
+OPEN_OK    tx=0      02101112131415161718191a1b1c1d1e1f040550
+wire                 0024865a8ce117391f4d7a3385426b788715c7d5a408543dda6122c09eadb1218ca23dd01c33
+PING       tx=1      200000000000000001
+wire                 001923d2823395fd141880a93a79b4350ee17f9c6668e534d357b5
+```
+
+The first two records use counter zero under different keys. The second dialer record illustrates counter advancement independent of the other direction. Never select deterministic ephemeral keys in a live process.
+
+#### Key lifetime and rotation
+
+- On `noise`, replace each stream with a fresh full handshake before the earlier of `rekeySeconds` (default `3,600` seconds) and `2^24` records in either direction. Start replacement by `90%` of the time budget (with `±10%` uniform jitter across slots) or `2^23` records. The dialer opens the replacement socket and the listener can send `REPLACE` on the affected stream. Keep the existing stream usable during the handshake; at a hard bound, close it even if replacement failed.
+- On `ipsec-tcp` and `gm-ipsec-tcp`, keep the long-lived TCP `4500` connection open and rekey **in-band** like a standard IPsec gateway: rekey Child SAs via `CREATE_CHILD_SA` before `rekeySeconds ± 10%` or `2^24` ESP packets, and rekey the parent IKE SA in-band via `CREATE_CHILD_SA` ([RFC 7296 §2.8](https://www.rfc-editor.org/rfc/rfc7296.html#section-2.8)) before `8 * rekeySeconds ± 10%`, retiring superseded SAs with `INFORMATIONAL` `DELETE`. Open a replacement TCP socket only when the underlying TCP stream closes or stalls.
+- Count every sealed or authenticated packet toward key budgets. Start timers from key activation on a monotonic clock. Both endpoints enforce hard bounds locally. Changing a session ID or resetting a counter never refreshes a key.
+- Retire handshake secrets as soon as transport keys are derived. Destroy old cipher contexts after their last outstanding I/O operation. Use `OPENSSL_cleanse` (and explicit volatile zeroization on ShangMi state) for temporary private material and release queued plaintext on shutdown. Persist only provisioned credentials. Restarting either process requires new handshakes.
+- A static key, certificate, peer pin or PSK change invalidates the whole session and its retransmission state. For a planned identity change, provision a second adjacency with a distinct `linkId` and credentials, shift routing preference and retire the old adjacency. On revocation, immediately remove the affected next hop, close all associated streams and erase their session state.
+
+### Session records and reconnection
+
+Every profile exchanges the same logical session records. In the table, `u8`, `u16` and `u64` are unsigned. `sid` is a 16-byte random value generated by the listener for each new session. When `count == 0`, `slot = 0` carries both control and IP traffic on one TCP connection. When `count > 0`, `slot = 0` carries control only and `slot = 1..count` carry IP traffic only. A generation is a monotonically increasing `u64` scoped to a session and slot.
+
+| Kind | Body in order | Meaning |
+|---|---|---|
+| `01 OPEN` | `count:u8, mtu:u16` | First record from the dialer on a new control stream. `count` is `0` (shared single stream) or `1..16` (dedicated data slots). |
+| `02 OPEN_OK` | `sid, count:u8, mtu:u16` | Listener chooses the smaller configured `count` (`0` if either side configures `streams: 0`) and `mtu`. Both must remain in range. |
+| `03 ATTACH` | `sid, slot:u8, generation:u64, rxNext:u64` | First record on a dedicated data stream (`slot = 1..count`) or replacement stream for `slot = 0`. `rxNext` is zero for `slot > 0`. |
+| `04 ATTACH_OK` | `sid, slot:u8, generation:u64, rxNext:u64` | Listener echoes the binding and supplies its own receive offset. |
+| `10 BGP_DATA` | `offset:u64, bytes[1..16375]` | Slot `0` only. Sequence space counts BGP bytes across record boundaries. |
+| `11 BGP_ACK` | `rxNext:u64` | Slot `0` only. Cumulative acknowledgement of contiguous bytes retained by the receiver. |
+| `20 PING`, `21 PONG` | `token:u64` | Echo on the same stream and generation (`noise` liveness or explicit `telemetryRouting` RTT sampling). |
+| `22 REPLACE` | Empty | Listener requests stream replacement (`noise`). Coalesce duplicate requests. |
+| `40 IPv4`, `60 IPv6` | One complete IP packet no larger than the negotiated MTU | Data slots `1..count`, or `slot = 0` when `count == 0`. Require the matching IP version and exact declared packet length. |
+
+Kind codes are hexadecimal. A slot carries no BGP or IP traffic until its opening exchange succeeds. Offsets start at zero in each direction. The initial `slot = 0` generation is zero. The first attachment on `slot = 1..count` (or first TCP replacement of `slot = 0`) uses generation one. The dialer increments the generation for every new attachment attempt, including retries after a lost reply. Exhaustion ends the session. Never wrap a counter.
+
+**Admission.** Index a session by local link, verified peer identity, selected profile and `sid`. A session ID alone authorizes nothing. Reject unknown sessions, out-of-range slots, mismatched credentials and stale generations. A new `OPEN` cannot displace an active session. Expire an unconfirmed opening if `slot = 0` closes or, when `count > 0`, no data slot attaches within the opening timeout. Allow one pending candidate per slot and serialize publication with retirement of the previous generation. Ignore delayed callbacks from retired generations. A failed candidate leaves the incumbent intact until cutover.
+
+**Control continuity.** Each direction maintains `txBase`, `txNext` and a 64 KiB ring of unacknowledged BGP bytes. The receiver advances `rxNext` only after the bytes enter its bounded, session-owned input queue. Keep the BGP parser and partially received message across stream replacement. Pause the producer when the ring fills. Reserve capacity to send acknowledgements and transport probes independently. Initialize `txBase = txNext = rxNext = 0`. Enqueuing BGP bytes advances `txNext`. A valid `BGP_ACK` advances `txBase` and frees the acknowledged prefix. Reject gaps, overlapping bytes and acknowledgements outside the retained interval. A full queue cannot block the BGP event loop.
+
+1. Freeze the old `slot = 0` stream at a record boundary. Discard incomplete ciphertext and preserve all unacknowledged BGP plaintext in the ring. Bind the new stream with a fresh handshake and `ATTACH` for slot zero. Each peer snapshots its receive position after fencing old callbacks.
+2. Require the peer's `rxNext` to fall within the retained interval `[txBase, txNext]`. Acknowledge only contiguous data. On the new stream, encrypt the suffix starting at the peer's offset under the fresh keys, then send new bytes. Never transfer ciphertext, counters or keys to the new stream.
+3. An impossible offset, lost parser state, expired grace period or peer restart closes the BGP channel and withdraws its routes. Discard the old session and begin with `OPEN` and a new BGP OPEN exchange. Only valid BGP messages refresh the HoldTimer. Resuming transport or receiving a probe does not refresh it.
+
+**Data continuity.** Mark a failed data carrier unavailable before selecting the next packet's path. Recover it with a fresh authenticated `ATTACH`. During planned stream replacement stop assigning packets to the old writer and drain it within the key budget. Drop any leftover packets on retirement. IP has no replay buffer. Reassignment can lose or reorder packets, and upper layers retain their normal recovery behavior.
+
+### Enterprise IPsec-over-TCP profiles
+
+`framing` selects one fixed wire format on a listener (`noise`, `ipsec-tcp` or `gm-ipsec-tcp`). There is no traffic sniffing or automatic fallback. Both IPsec profiles run over TCP port `4500` by convention using [RFC 9329](https://www.rfc-editor.org/rfc/rfc9329.html) encapsulation (`IKETCP`), share one in-process user-space IKEv2 and tunnel-mode ESP engine inside `kerlico/nitrogen`, require zero kernel `XFRM` / `PF_KEY` privileges, and expose **zero** cleartext domain names, certificates or peer identifiers on the wire.
+
+| Profile | Standard | Default IKEv2 & ESP suite | Outer TCP + ESP size for IP packet `P` |
 |---|---|---|---|
-| `0` | `Length` | `2 B` | Big-endian total length **including** these `2 B` (`2 + ESP size`). |
-| `2` | `SPI` | `4 B` | Big-endian Child SA Security Parameters Index (`!= 0`). |
-| `6` | `Sequence Number` | `4 B` | Big-endian monotonic counter (checked against 64-packet anti-replay window; TCP guarantees in-order delivery per stream). |
-| `10` | `Explicit IV` | `8 B` | Per-packet 64-bit counter (`12 B` AEAD nonce = `4 B SA Salt || 8 B IV`; `8 B` AAD = `SPI || SeqNum`). |
-| `18` | `Ciphertext` | `N + P + 2 B` | Encrypted `Inner Payload (N) || Padding (0..3 B to 4 B alignment) || PadLen (1 B) || NextHeader (1 B)`. |
-| `18+...` | `ICV` | `16 B` | `AES-256-GCM` or `ChaCha20-Poly1305` authentication tag (`36..39 B` total framing overhead per packet). |
+| `ipsec-tcp` | `RFC 9329` + `RFC 7296` IKEv2 + `RFC 4303` ESP | `AES-256-GCM-16` + `PRF_HMAC_SHA2_256` + `ECP_256` (`Group 19`) | `P + 36..39` B (`78` B for `40` B ACK; `1,398` B for `1,360` B IP) |
+| `gm-ipsec-tcp` | `GM/T 0022-2023` IPsec VPN over `RFC 9329` `IKETCP` | `SM4-GCM` + `PRF_HMAC_SM3` + `sm2p256v1` dual-SM2 | `P + 36..39` B (`78` B for `40` B ACK; `1,398` B for `1,360` B IP) |
 
-`NextHeader` values inside the ESP trailer:
-- `4` (`IPPROTO_IPIP`): inner IPv4 packet.
-- `41` (`IPPROTO_IPV6`): inner IPv6 packet.
-- `59` (`IPPROTO_NONE`): in-band link control payload (`1 B` subtype: `0x02 BgpData` `[4 B stream_offset + bytes]`, `0x03 BgpAck` `[4 B ack_offset]`, `0x04 ProbePing` `[8 B tx_mono_ns + 8 B seq]`, `0x05 ProbeEcho` `[8 B orig_tx_ns + 8 B rx_seq + 8 B peer_rx_bitmap]`).
+```mermaid
+sequenceDiagram
+    participant D as Dialer
+    participant L as Listener
+    D->>L: "IKETCP" (6 bytes, dialer only)
+    D->>L: be16(len) || 0x00000000 || IKE_SA_INIT (SA, KE, Ni, NAT_DETECTION_*, FRAG)
+    L-->>D: be16(len) || 0x00000000 || IKE_SA_INIT (SA, KE, Nr, NAT_DETECTION_*, FRAG)
+    D->>L: be16(len) || 0x00000000 || IKE_AUTH SK{IDi, CERT/AUTH, SA, TSi=0/0+::/0, TSr=0/0+::/0}
+    L-->>D: be16(len) || 0x00000000 || IKE_AUTH SK{IDr, CERT/AUTH, SA, TSi, TSr}
+    D->>L: be16(len) || ESP(NextHdr=253, padded OPEN + linkId)
+    L-->>D: be16(len) || ESP(NextHdr=253, padded OPEN_OK + linkId)
+    D<<->>L: be16(len) || ESP(NextHdr=4 raw IPv4 / NextHdr=41 raw IPv6 / NextHdr=253 BGP)
+    D<<->>L: be16(len) || 0x00000000 || INFORMATIONAL SK{} (idle DPD) and CREATE_CHILD_SA
+```
 
-#### 4.2 `wg-tcp` (Length-framed WireGuard `Noise_IKpsk2`)
+**Direct tunnel-mode ESP mapping (zero inner-envelope bloat).** Both IPsec profiles negotiate standard routed tunnel-mode Traffic Selectors covering `0.0.0.0–255.255.255.255` and `::–ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff` and demultiplex inside the AEAD-encrypted ESP trailer `Next Header` byte ([RFC 4303 §2.1](https://www.rfc-editor.org/rfc/rfc4303.html#section-2.1)):
 
-Provides lightweight Curve25519 static-key configuration reusing `Noise_IKpsk2` (`kerlico-blake2s` + `X25519` + `ChaCha20-Poly1305`):
+- `Next Header = 4` (`IPPROTO_IPIP`) carries the **raw inner IPv4 packet directly** as the ESP payload (`0` Nitrogen header bytes), and `Next Header = 41` (`IPPROTO_IPV6`) carries the **raw inner IPv6 packet directly** (`0` Nitrogen header bytes). Every forwarded IPv4 and IPv6 packet therefore has the exact byte length of a native tunnel-mode IPsec gateway (`2` B RFC 9329 length + `4` B `SPI` + `4` B `Seq` + `8` B explicit IV + 4-byte-aligned `[IP || pad(0..3) || PadLen(1) || NextHdr(1)]` + `16` B ICV).
+- `Next Header = 59` (`IPPROTO_NONE`) denotes an [RFC 4303 §2.6](https://www.rfc-editor.org/rfc/rfc4303.html#section-2.6) dummy packet and is discarded silently after ESP authentication.
+- `Next Header = 253` ([RFC 3692](https://www.rfc-editor.org/rfc/rfc3692.html) private protocol number, encrypted inside the ESP trailer and never visible on the wire) carries Nitrogen control records (`01` through `21`). Encode `OPEN`, `OPEN_OK`, `ATTACH` and `ATTACH_OK` as `kind || linkId[16] || body` and compare `linkId` in constant time before accepting the binding; encode `BGP_DATA`, `BGP_ACK`, `PING` and `PONG` as `kind || body`. When sealing a `Next Header = 253` record shorter than `60` bytes, use standard [RFC 4303 §2.4](https://www.rfc-editor.org/rfc/rfc4303.html#section-2.4) ESP `Padding` (`PadLen <= 255`) to pad `BGP_ACK` (`9` B) to `44` B ciphertext (`78` B outer frame, matching a `40` B inner TCP ACK) and `OPEN` / `OPEN_OK` / `BGP_DATA` `KEEPALIVE` to `64..100` B ciphertext (`98..134` B outer frame, matching an inner TCP/IP BGP packet over VTI IPsec).
 
-| Offset | Field | Size | Encoding & Notes |
-|---|---|---|---|
-| `0` | `Length` | `2 B` | Big-endian WireGuard message length **excluding** these `2 B` (`148` for Type 1, `92` for Type 2, `32 + N` for Type 4). |
-| `2` | `Type` | `1 B` | `1` (Initiation), `2` (Response), `4` (Transport Data); `reserved[3]` (`3..5`) fixed to `0x000000`. |
-| `6` | `WG Body` | `Length - 4` | Standard WireGuard fields (`receiver_index` `4 B LE`, `counter` `8 B LE`, `ChaCha20-Poly1305` ciphertext + `16 B` tag). |
+#### `ipsec-tcp`
 
-Inside decrypted `Type 4` payloads, the high nibble of byte `0` demultiplexes traffic without extra header bytes on IP packets:
-- `byte[0] >> 4 == 4`: raw IPv4 packet (`0 B` inner mux header).
-- `byte[0] >> 4 == 6`: raw IPv6 packet (`0 B` inner mux header).
-- `byte[0] >> 4 == 0`: link control frame (`0x01 LinkBind`, `0x02 BgpData`, `0x03 BgpAck`, `0x04 ProbePing`, `0x05 ProbeEcho`; `0 B` empty payload remains a valid WireGuard keepalive).
+Implement [RFC 9329](https://www.rfc-editor.org/rfc/rfc9329.html) TCP encapsulation of [IKEv2](https://www.rfc-editor.org/rfc/rfc7296.html) and [ESP](https://www.rfc-editor.org/rfc/rfc4303.html) on BoringSSL `kerlico-crypto`. Only the dialer sends the 6-byte ASCII `IKETCP` (`49 4b 45 54 43 50`) stream prefix. Every subsequent frame begins with a two-byte big-endian `Length` that **includes** the two length bytes and, for IKE control frames (`SPI == 0`), the four-byte `00 00 00 00` non-ESP marker. Close connections with a mismatched prefix or invalid length after bounded draining without cleartext replies.
 
-#### 4.3 `plain` (Authenticated zero-AEAD framing for encrypted `via` landings)
+- Default `IKE_SA_INIT` and Child SA proposals to [AES-256-GCM with a 16-byte ICV](https://www.rfc-editor.org/rfc/rfc4106.html) (`ENCR_AES_GCM_16`, ID `20`), `PRF_HMAC_SHA2_256` (ID `5`) and `ECP_256` (`DH Group 19`, `secp256r1`), including standard `NAT_DETECTION_SOURCE_IP`, `NAT_DETECTION_DESTINATION_IP`, [RFC 7383](https://www.rfc-editor.org/rfc/rfc7383.html) `IKEV2_FRAGMENTATION_SUPPORTED` and [RFC 7427](https://www.rfc-editor.org/rfc/rfc7427.html) `SIGNATURE_HASH_ALGORITHMS` notifications so cleartext `IKE_SA_INIT` messages match enterprise hardware gateways. Support explicit `cipher: "chacha20-poly1305"` ([RFC 7634](https://www.rfc-editor.org/rfc/rfc7634.html), ID `28`) and `ikeDhGroup: "x25519"` (`DH Group 31`, [RFC 8031](https://www.rfc-editor.org/rfc/rfc8031.html)).
+- Authenticate `localId` and `peerId` inside the encrypted `IKE_AUTH` `SK` payload (supporting [RFC 7383](https://www.rfc-editor.org/rfc/rfc7383.html) `SKF` encrypted fragmentation when certificates are carried) using one configured credential mode: a unique 32-byte random PSK (`pskFile`), an X.509 certificate pair verified against `caFile` (`signCertFile` and `signKeyFile`), or a pinned Ed25519 key ([RFC 8420](https://www.rfc-editor.org/rfc/rfc8420.html), `privateKeyFile` and `peerPublicKey`). Require distinct credentials per adjacency and keep signing keys, DH keys and ESP traffic keys separate.
 
-Permitted **only** when `links[].via` references a `Landing` (`ServerConfig::parse` rejects `framing: "plain"` on direct TCP links at startup so unencrypted frames never touch a public socket):
-- **Handshake (`1 RTT`)**: Mutual `BLAKE3` keyed-MAC (`blake3_hasher_init_keyed` over `32 B` key derived from `psk`) authenticating `client_nonce (32 B)`, `server_nonce (32 B)`, `session_id (16 B)`, `role (1 B)`, and `stream_index (1 B)`. This guarantees that even on the remote server's `127.0.0.1:<port>` loopback socket, an unauthorized proxy user on the same host cannot spoof or hijack a BGP link.
-- **Steady-state frame (`3 B` total overhead)**: `Length (2 B BE, payload + 1) | Type (1 B: 0x40 IPv4, 0x60 IPv6, 0x02..0x05 Control) | Payload`. Eliminates redundant inner AEAD encryption when outer `vless` (`REALITY` or `mlkem768x25519plus`) already provides confidentiality and integrity.
+#### `gm-ipsec-tcp`
 
-### 5. `sdk/kerlico/bgp`: Standard MP-BGP control plane
+Implement `GM/T 0022-2023` (*IPsec VPN Technical Specification*) over the same [RFC 9329](https://www.rfc-editor.org/rfc/rfc9329.html) `IKETCP` TCP `4500` framing, `RFC 7383` encrypted fragmentation and tunnel-mode ESP mapping as `ipsec-tcp`, parameterized with ShangMi algorithms (`SM2`, `SM3`, `SM4`).
 
-`BgpEngine` implements a self-contained, single-threaded deterministic event-loop BGP speaker operating over abstract `BgpByteChannel` instances — serving **both** in-band `PeerLink` control channels and optional standard kernel `TCP 179` sockets (for peering with external `FRRouting`, `BIRD2`, `Cilium`, `Calico`, or hardware routers).
+- Perform ephemeral key agreement on `sm2p256v1` (`GB/T 32918.3` / `GM/T 0003.3`, OID `1.2.156.10197.1.301`), exchanging 64-byte uncompressed `(x, y)` ephemeral SM2 points in `KE` with `Ni` and `Nr`, and derive `SKEYSEED`, `SK_*` and Child SA `KEYMAT` exclusively with `PRF_HMAC_SM3` (`GB/T 32905` / `GM/T 0004`, 256-bit output).
+- Default both IKE `SK` encryption and ESP tunnel protection to `SM4-GCM` (`GB/T 32907` and `GB/T 36624`, 128-bit key, 4-byte salt, 8-byte explicit per-packet IV, 8-byte `SPI || SeqNum` AAD and 16-byte tag) under `GM/T 0022-2023`. Support explicit `cipher: "sm4-cbc"` (`128-bit` `SM4-CBC` with `16-byte` explicit IV, 16-byte CBC block padding and `HMAC-SM3` integrity) for policies pinned to legacy `GM/T 0022-2014` suites.
+- Authenticate peers inside the encrypted `IKE_AUTH` `SK` / `SKF` payload using `GM/T 0015` dual SM2 identities — separating the **signing** SM2 key/certificate (`SM2-with-SM3` `ZA || M` signature using default user ID `"1234567812345678"`) from the **encryption** SM2 key/certificate bound to key establishment — or using an explicit 32-byte `pskFile`. All `CERT` and `ID` payloads travel strictly inside `IKE_AUTH` encryption, never in cleartext. Never use the signing private key for decryption or key encipherment, and never use the encryption private key to sign `AUTH`.
+- Ship one canonical `GM/T 0022-2023` Transform ID mapping by default and allow optional numeric overrides in `gmTransforms` (`encr`, `prf`, `integ`, `dh` in the private-use `128..255` / `1024..65535` ranges) so `IKE_SA_INIT` proposals can match specific domestic hardware gateway registries. Reject unauthenticated downgrades or mixed international/ShangMi proposals.
+
+#### ShangMi dual-certificate and direct-key provisioning
+
+`gm-ipsec-tcp` accepts two dual-SM2 provisioning modes through the same startup validator:
+
+1. **External PKI dual-certificate mode (`signCertFile`, `signKeyFile`, `encCertFile`, `encKeyFile`, `caFile`)**: Load PEM-encoded `GM/T 0015` X.509v3 SM2 certificates (`sm2p256v1` `1.2.156.10197.1.301`, `sm2sign-with-sm3` `1.2.156.10197.1.501`), verify `caFile` signatures, validity timestamps and separated `KeyUsage` bits (`digitalSignature` / `nonRepudiation` on `signCert`; `keyEncipherment` / `dataEncipherment` / `keyAgreement` on `encCert`), and optionally pin `peerSignPublicKey` on top of CA validation.
+2. **Direct SM2 key mode (`signKeyFile`, `encKeyFile`, `peerSignPublicKey`, `peerEncPublicKey`)**: Provision two distinct 32-byte Base64 SM2 private keys locally and pin the peer's two Base64 SM2 public keys (`33`-byte compressed or `65`-byte uncompressed) inline with zero external CA files. At startup, Nitrogen deterministically synthesizes compliant in-memory `GM/T 0015` X.509v3 signing and encryption certificates (`sm2sign-with-sm3`, separated `KeyUsage`, neutral enterprise `Subject` / `Issuer` DNs derived from `localId` with no software-identifying strings) for the encrypted `IKE_AUTH` exchange while verifying the peer's pinned signing and encryption public keys with `CRYPTO_memcmp`.
+
+Reject configurations that mix partial certificate and direct-key fields, reuse the same SM2 key pair for signing and encryption, supply expired PEM certificates or omit peer verification.
+
+### Stream scheduling, traffic shaping and link health
+
+- **Single-connection default on enterprise IPsec (`streams: 0`)**: `ipsec-tcp` and `gm-ipsec-tcp` default to `streams: 0`, opening **one** long-lived `TCP 4500` connection (`OPEN` `count = 0`) that carries one IKE SA, one pair of active tunnel-mode Child SAs, BGP control records and forwarded IP packets — matching the 1-connection topology of a physical site-to-site IPsec gateway. `slot = 0` maintains a high-priority bounded control queue drained strictly ahead of the IP packet queue and sets `TCP_NOTSENT_LOWAT` (`64 KiB` where supported) on direct TCP sockets so bulk IP transfers cannot build multi-megabyte kernel `SO_SNDBUF` delays ahead of BGP `KEEPALIVE` or IKE DPD frames.
+- **Multi-stream flow striping (`streams: 1..16`, default `4` on `noise`)**: `slot = 0` carries only BGP and slot-0 probes while `slot = 1..count` carry IP flows selected via a stable per-link keyed flow hash and rendezvous hashing over healthy data slots. Cache slot bindings for active 5-tuple flows (or `(src, dst, proto, frag_id)` across all IP fragments), reassigning only flows on a failed slot. When `streams >= 1` is explicitly configured on `ipsec-tcp` or `gm-ipsec-tcp`, pace initial attachment of data slots `1..count` by `50..250 ms` uniform random intervals instead of bursting parallel `IKETCP` handshakes in the same millisecond.
+
+**Protocol-native, activity-suppressed liveness checking.** Every stream tracks monotonic `lastRxAuthenticatedNs` advancing on any cryptographically authenticated inbound frame:
+
+- **Native IKEv2 DPD on `ipsec-tcp` and `gm-ipsec-tcp`**: Follow [RFC 7296 §2.4](https://www.rfc-editor.org/rfc/rfc7296.html#section-2.4) liveness rules. Default `probeIntervalMs` to `30,000 ms` (`±25%` uniform random jitter per timer arm, `probeTimeoutMs: 90,000 ms`). When the timer fires and `telemetryRouting` is `false`, send nothing if `lastRxAuthenticatedNs` advanced since the previous check; otherwise emit a standard encrypted **empty IKEv2 `INFORMATIONAL` DPD request** (`00 00 00 00` non-ESP marker) and require the peer's authenticated empty `INFORMATIONAL` response within `probeTimeoutMs`. Always answer inbound `INFORMATIONAL` DPD requests immediately. No Nitrogen `PING` or `PONG` ESP frames are sent when `telemetryRouting` is `false`.
+- **Session `PING` / `PONG` on `noise` (and explicit `telemetryRouting`)**: On `noise`, default `probeIntervalMs` to `1,000 ms` (`±25%` jitter, `probeTimeoutMs: 3,000 ms`), suppressing `PING` whenever `lastRxAuthenticatedNs` advanced during the interval unless `telemetryRouting` is `true`. Under strictly unidirectional traffic, the silent receiver's peer sees `lastRxAuthenticatedNs` stall and triggers one liveness exchange at the deadline, catching one-way blackholes without continuous heartbeat noise during bidirectional traffic.
+
+Expose queue drops, stalls, active slots and per-slot RTT separately. These are application observations. TCP retransmission can hide network loss, so probe timeouts never become a packet-loss estimate.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Idle
-    Idle --> Connect : peer enabled / link control_up
-    Connect --> OpenSent : channel ready, send OPEN
-    Connect --> Active : dial failed, retry timer
-    Active --> OpenSent : inbound channel accepted, send OPEN
-    OpenSent --> OpenConfirm : valid OPEN + capabilities matched, send KEEPALIVE
-    OpenSent --> Idle : capability mismatch -> NOTIFICATION
-    OpenConfirm --> Established : KEEPALIVE received, flush Adj-RIB-Out
-    Established --> Established : UPDATE / KEEPALIVE / telemetry AIGP refresh
-    Established --> Idle : HoldTimer expired / NOTIFICATION / fastFailoverMs down
+    [*] --> Down
+    Down --> Binding : OPEN accepted
+    Binding --> Ready : first usable data carrier
+    Binding --> Down : open timeout or control lost
+    Ready --> NoData : last dedicated data slot lost
+    NoData --> Ready : data slot recovers
+    Ready --> Recovering : slot 0 interrupted
+    Recovering --> Ready : slot 0 resumed
+    Recovering --> Down : grace expires or no data remains
+    NoData --> Down : control lost
+    Ready --> Down : session revoked
+    Down --> [*] : stopped
 ```
 
-Implemented BGP RFC feature set:
+Keep control continuity, usable data capacity and BGP state as distinct variables. Publishing a next hop requires an established BGP session, an authorized prefix, at least one usable data carrier and a live or resumable control channel. A slot becomes usable after authenticated binding (`OPEN_OK` on `count == 0`, or `ATTACH_OK` plus initial exchange on `slot = 1..count`). Enforce an absolute response deadline on every emitted liveness check even while writes queue, and remove a stalled slot from scheduling. Require a new authenticated exchange before reuse.
 
-| Specification | Exact Wire / Capability Behavior |
-|---|---|
-| `RFC 4271` (BGP-4) | `16 B` `0xFF` Marker + `2 B` BE Length (`19..4096 B`; `RFC 8654` `65535 B` optional) + `1 B` Type (`1 OPEN`, `2 UPDATE`, `3 NOTIFICATION`, `4 KEEPALIVE`). |
-| `RFC 5492` & `RFC 4760` (MP-BGP) | `OPEN` Capability Code `1`: `(AFI=1, Res=0, SAFI=1)` IPv4 Unicast and `(AFI=2, Res=0, SAFI=1)` IPv6 Unicast; Path Attributes `14` (`MP_REACH_NLRI`) and `15` (`MP_UNREACH_NLRI`). |
-| `RFC 6793` (4-Octet ASN) | `OPEN` Capability Code `65` (`4 B` local ASN); legacy `2 B` `My AS` field set to `AS_TRANS` (`23456`) whenever `asn > 65535`; `4 B` `AS_PATH` segment encoding. |
-| `RFC 8950` (BGP Unnumbered) | `OPEN` Capability Code `5` (`Extended Next Hop Encoding`): `(NLRI AFI=1, SAFI=1, NextHop AFI=2)`. Every `PeerLink` deterministically derives an IPv6 link-local address `fe80::...` from the speaker's `routerId` (`fe80::aefe:<router_id_hi>:<router_id_lo>`), advertising both IPv4 and IPv6 prefixes with `16 B` IPv6 link-local Next-Hop (`MP_REACH_NLRI` `NextHopLen = 16`) with zero `/30` or `/31` transit IP allocation. |
-| `RFC 7311` (`AIGP` Telemetry Routing) | Optional non-transitive Path Attribute Type `26` (`TLV Type=1, Length=11, uint64_t metric_us`). When `telemetryRouting: true` (default on internal `PeerLink`s), `link_cost_us = ewma_rtt_us + (loss_ppm * lossPenaltyUsPerPpm)`. Dampened updates (re-originated only when cost changes by `>= 20%` and `>= 5,000 us` over a `10 s` hysteresis window) prevent route churn while steering around high-loss direct links automatically. |
-| `RFC 4456` (Route Reflection) | Supports both multi-ASN `eBGP` topologies (recommended default: one private ASN per site) and single-ASN `iBGP` topologies via per-neighbor `routeReflectorClient: true`, stamping/checking Path Attributes `9` (`ORIGINATOR_ID`) and `10` (`CLUSTER_LIST`) to prevent iBGP loops without requiring full-mesh peering. |
+- **No data (`count > 0`).** Invalidate the forwarding next hop immediately, select a viable alternate and update advertisements and kernel routes. Keep `slot = 0` available for recovery. Do not advertise reachability across a link without data capacity. Each endpoint detects failure independently, including one-way stalls.
+- **Control interrupted (`slot = 0` lost).** When `count > 0` and dedicated data slots survive, keep existing routes only until the earlier of `fastFailoverMs` and the BGP HoldTimer. When `count == 0`, losing `slot = 0` also removes the sole data carrier, so suspend packet forwarding immediately while allowing BGP stream continuity recovery within `fastFailoverMs`. The deadline starts on the first failure and retries cannot extend it. On expiry reset the BGP session and discard its learned paths.
+- **No session.** Stop dispatch, withdraw routes and cancel all outstanding dials. The dialer uses bounded exponential backoff with jitter. Authentication errors never trigger a change of security profile.
 
-**Best-path selection order (`Loc-RIB`)**:
-1. **Inbound Prefix-List ACL (`allowInPrefixes`)**: Default-deny `0.0.0.0/0` and `::/0` unless explicitly listed in `allowInPrefixes`; reject prefixes overlapping local `tun` interface addresses or failing bogon checks.
-2. Highest `LOCAL_PREF` (default `100`; configurable per neighbor `localPref`).
-3. Lowest accumulated `AIGP` metric (`RFC 7311`, when present and enabled).
-4. Shortest `AS_PATH` length (routes containing local `asn` rejected on ingress).
-5. Lowest `ORIGIN` (`IGP = 0 < EGP = 1 < INCOMPLETE = 2`).
-6. Lowest `MED` (compared across paths from the same neighbor AS).
-7. `eBGP` preferred over `iBGP`.
-8. Lowest peer `BGP Identifier` (`routerId`).
+A direct TCP dial gives each stream its own socket. A pooled landing may put several streams on one connection. Track carrier sharing as `dedicated`, `shared` or `unknown` when supplied by the dialer. Report isolation only for a confirmed dedicated transport. A shared TCP connection can block several streams together. QUIC streams still share connection-level resources.
 
-**WAN timers**:
-- Internal `PeerLink` neighbors default to `keepaliveSec = 3`, `holdTimeSec = 9`, coupled with `PeerLink` `fastFailoverMs = 1500` physical-down notification.
-- External `TCP 179` neighbors (`externalNeighbors`) default to standard `keepaliveSec = 60`, `holdTimeSec = 180` (configurable down to `3 / 9`).
-
-### 6. `sdk/kerlico/bgp`: Lock-free LPM FIB, user-space transit, and OS `TUN` sync
+### Routing and host integration
 
 ```mermaid
 flowchart LR
-    TUN_RX["OS TUN RX / MemoryTun"] --> PARSE1["ip_stack::trim_and_extract_ips"]
-    LINK_RX["PeerLink A RX"] --> PARSE2["trim_and_extract_ips + RPF check"]
-    PARSE1 & PARSE2 --> FIB_LK["Atomic FibSnapshot<br/>FlatRadixTrie#lt;32#gt; / FlatRadixTrie#lt;128#gt;"]
-    FIB_LK -->|"NextHop = LocalTun"| TUN_TX["OS TUN TX<br/>(Linux raw IP / macOS 2-iovec AF hdr)"]
-    FIB_LK -->|"NextHop = PeerLink B<br/>(TTL #gt; 1)"| TRANSIT["Decrement TTL + RFC 1624 checksum<br/>PeerLink B->send_ip_packet()"]
-    FIB_LK -->|"TTL #lt;= 1 or unreachable"| ICMP["Inline ICMPv4/v6<br/>Time Exceeded / Dest Unreachable"]
+    P["PeerLink BGP channel"] --> R["Import policy and Adj-RIB-In"]
+    E["External BGP TCP session"] --> R
+    R --> V["Resolve next hops and select paths"]
+    V --> L["Loc-RIB"]
+    L --> X["Export policy per neighbor"]
+    L --> F["Immutable IPv4 and IPv6 FIB"]
+    F --> K["Owned host routes"]
+    T["TUN or peer packet"] --> S["Length and source policy"]
+    S --> Q["Longest prefix match"]
+    F --> Q
+    Q --> H["Local TUN or host gateway"]
+    Q --> A["Healthy egress PeerLink"]
 ```
 
-1. **Cache-resident `FibSnapshot`**:
-   - Built as two flat contiguous index arrays (`std::vector<RadixNode>`) for IPv4 (`32-bit`) and IPv6 (`128-bit`) using 8-bit stride multibit nodes (`< 64 KiB` memory residency for typical enterprise tables of `10..2,000` prefixes, preserving `kerlico`'s `2–4 MiB` process footprint baseline).
-   - Published via an atomic epoch counter + immutable `std::shared_ptr<const FibSnapshot>` (`thread_local` epoch-cached pointer on every `TUN` and `PeerLink` reactor thread — zero locks and zero `shared_ptr` refcount churn on steady-state packets).
-2. **User-space transit fast path (`PeerLink A -> PeerLink B`)**:
-   - On intermediate hub servers (for example `Beijing -> Shanghai -> Tokyo`), transit packets matching `NextHop::Peer(tokyo)` never enter or leave Shanghai's kernel `TUN` device.
-   - `FibRouter` checks `TTL > 1` (IPv4) or `Hop Limit > 1` (IPv6), decrements the field in place (updating the IPv4 header checksum incrementally in 3 instructions via `RFC 1624`), computes the 5-tuple flow hash, and dispatches straight to `PeerLink(tokyo)->send_ip_packet(...)`.
-   - When `TTL <= 1`, `FibRouter` synthesizes an inline `ICMPv4 Type 11 Code 0` or `ICMPv6 Type 3 Code 0` (`Time Exceeded`) packet sourced from `bgp.routerId` / IPv6 router address back to the ingress `PeerLink`, enabling multi-hop `mtr` and `traceroute` diagnostics across the overlay.
-   - Pure transit hubs can set `"tun": { "enabled": false }`, running the entire multi-hop BGP router and cross-border relay completely unprivileged without `/dev/net/tun`.
-3. **Cross-platform `TunDevice` and `KernelRouteSync`**:
-   - **Linux**: Opens `/dev/net/tun` (`IFF_TUN | IFF_NO_PI`, `O_NONBLOCK`); configures addresses, MTU, and `IFF_UP` via `AF_NETLINK` (`NETLINK_ROUTE`: `RTM_NEWADDR`, `RTM_NEWLINK`). Installs learned `Loc-RIB` prefixes via `RTM_NEWROUTE` (`NLM_F_CREATE | NLM_F_REPLACE`, `rtm_protocol = RTPROT_BGP` (`186`), `rtm_scope = RT_SCOPE_LINK`, `RTA_DST`, `RTA_OIF = tun_ifindex`, omitting `RTA_GATEWAY` so the kernel bypasses ARP/NDP on the Layer-3 `TUN` device). On startup and clean shutdown, sweeps stale `RTPROT_BGP` routes bound to `tun_ifindex`.
-   - **macOS**: Opens `PF_SYSTEM` / `SYSPROTO_CONTROL` (`"com.apple.net.utun_control"`); reads and writes packets using a `2-iovec` `::readv` / `::writev` with stack-resident 4-byte network-order `AF_INET` (`2`) / `AF_INET6` (`30`) family prefix (zero buffer shifting). Installs and withdraws kernel routes via `PF_ROUTE` (`RTM_ADD` / `RTM_DELETE` targeting the `utunN` `AF_LINK` interface index).
-   - **Unprivileged test backend (`MemoryTunDevice`)**: Injects and captures raw IPv4/IPv6 packets in memory so all CTest unit, sanitizers, multi-hop BGP convergence, failover, and `ABBA` throughput tests run unprivileged on Ubuntu and macOS CI runners.
+One event loop owns the BGP finite-state machines, RIBs and path selection. Build the FIB from resolved routes. A live slot check on the transmit path prevents stale snapshots from forwarding to a retired link. Route withdrawals and next-hop loss trigger recomputation independently of the BGP timers.
 
-### 7. Configuration model (`ServerConfig`) and safety rules
+#### BGP sessions and policy
 
-`ServerConfig` ([`sdk/kerlico/server/config.hpp`](../../sdk/kerlico/server/config.hpp)) gains two optional top-level sections: `links` (a named map, mirroring `landings`) and `bgp` (an object). Both are validated by `kerlico-server -t -c config.json` (`Server::check_config`) without opening sockets or `TUN` devices.
+- Run [BGP-4](https://www.rfc-editor.org/rfc/rfc4271.html) over `BgpByteChannel` or an explicitly configured external TCP session. External TCP peers are outside Nitrogen encryption. Bind them to a protected interface, restrict source addresses and use a protected network path. Use standard OPEN, UPDATE, KEEPALIVE and NOTIFICATION messages. Validate negotiated capabilities, message lengths and attributes, apply [RFC 7606](https://www.rfc-editor.org/rfc/rfc7606.html) UPDATE error handling, and enforce prefix limits before publishing routes. Use 4,096-byte messages unless both sides negotiate extended messages. OPEN remains limited to 4,096 bytes.
+- Negotiate IPv4 and IPv6 unicast with [MP-BGP](https://www.rfc-editor.org/rfc/rfc4760.html) and four-octet ASNs with [RFC 6793](https://www.rfc-editor.org/rfc/rfc6793.html). Use `AS_TRANS`, `AS4_PATH` and `AS4_AGGREGATOR` where required for older speakers. A peer's configured ASN must match OPEN. A `PeerLink` can carry either iBGP or eBGP.
+- Each Nitrogen peer assigns its end of the virtual link the IPv6 address `fe80::aefe:HHHH:LLLL`, where `HHHH` and `LLLL` are the high and low 16 bits of its BGP identifier in hexadecimal. Scope link-local next hops to the receiving interface or authenticated link. [RFC 8950](https://www.rfc-editor.org/rfc/rfc8950.html) permits an IPv6 next hop for IPv4 NLRI after Extended Next Hop negotiation. Sending a lone link-local next hop also requires [Link-Local Next Hop Capability](https://www.iana.org/assignments/capability-codes/capability-codes.xhtml) negotiation. Otherwise use a configured reachable numbered next hop for that family or suppress its advertisements. Never export an interface-scoped address to an unrelated peer.
+- Apply explicit import and export allowlists per neighbor. Empty lists deny all. A CIDR string matches that exact prefix. An object with `prefix` and `maxLength` may authorize more-specific networks. A default route requires an explicit exact `0.0.0.0/0` or `::/0` entry. Reject reserved destinations, the local AS in the path, local interface addresses and conflicting local origins. Private enterprise prefixes are valid when explicitly authorized.
+- Resolve next hops before ranking candidates. Reject loops, unreachable gateways and paths whose only resolution traverses their own overlay. A directly attached peer resolves to its `PeerLink`. An external next hop needs an independently reachable host gateway and TUN delivery path. A pure transit router suppresses routes it cannot forward. For [route reflection](https://www.rfc-editor.org/rfc/rfc4456.html), enforce client rules, `ORIGINATOR_ID` and `CLUSTER_LIST` loop checks. Resolve the original next hop independently of the reflector.
+- Prefer higher local preference, then enabled AIGP cost, shorter AS path, lower origin, comparable MED from the same neighboring AS, eBGP, lower next-hop cost and deterministic router ID and neighbor address tie breaks. Reject unresolved paths even if their local preference is higher. Originate `networks` only while a local delivery path exists.
+- Configure [AIGP](https://www.rfc-editor.org/rfc/rfc7311.html#section-3.3) per session. Default it off for ordinary eBGP, including private ASNs under one operator. Ignore and suppress the attribute on disabled sessions. For enabled sessions use the accumulated metric plus the cost to the next hop, count each hop once and follow RFC 7311 when only some paths carry AIGP. Use an administrative link cost by default. Optional telemetry uses smoothed data-slot RTT with hysteresis. A control-only probe never determines the cost of a data path.
 
-#### `links.<name>` keys
+#### Packet forwarding
 
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `protocol` | string | required | Module alias registered with `make_link` (for example `"nitrogen"`). |
-| `mode` | string | required | `"listen"` or `"dial"`. |
-| `listen` / `address` | string | required | Bind IP for `"listen"` (IPv4 or IPv6 literal, `IPV6_V6ONLY` on v6); target host/IP for `"dial"`. |
-| `port` | uint16 | required | Must be `!= 0`. |
-| `via` | string | `""` | Only valid when `mode == "dial"`: `"landing"` or `"landing:<name>"` (endpoint or ordered `landingPolicy`). |
-| `streams` | uint16 | `4` | Number of parallel `Data` TCP streams (`1..16`), in addition to `1` `Control` stream (`mode == "dial"`). |
-| `fastFailoverMs` | uint32 | `1500` | Grace window (`0..15000 ms`) for `Control` stream reconnection before notifying BGP link-down. |
-| `settings` | object | `{}` | Passed opaque to `ProtocolModule::make_link`: for `nitrogen`, `framing` (`"ipsec-tcp"` \| `"wg-tcp"` \| `"plain"`), `cipher` (`"chacha20-poly1305"` \| `"aes-256-gcm"`), `psk`, `privateKey`, `peerPublicKey`, `rekeySeconds` (`3600`). |
+Publish immutable IPv4 and IPv6 longest-prefix-match tables with an atomic snapshot and a reader generation cache. Keep retired link references valid until readers leave their generation. A lookup yields local host delivery, a resolved host gateway, an active peer or an explicit drop. For example, in a diamond `A–B–C` and `A–D–C`, disabling B's data slots invalidates its next hop and promotes the already learned path through D. A linear `A–B–C` network can only withdraw the failed path.
 
-#### `bgp` keys
+[`trim_and_extract_ips`](../../sdk/kerlico/ip_stack/ip_stack.cpp#L484) checks the IP length and returns a borrowed view. Verify the exact frame boundary, IPv4 checksum and ingress source policy separately. Accept a source only when it belongs to a prefix authorized by the neighbor's import policy and currently accepted from that neighbor. Include accepted alternate paths to allow asymmetric routing. Strict reverse-path checking is optional for symmetric topologies. Preserve source addresses. Never hand an unowned span to an asynchronous writer.
 
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `asn` | uint32 | required | Local 2-byte or 4-byte Autonomous System Number (`1..4294967294`). |
-| `routerId` | string | required | IPv4 dotted-quad BGP Identifier (`!= 0.0.0.0`). |
-| `tun` | object | `{ "enabled": false }` | `{ "enabled": bool, "name": string, "addresses": [cidr...], "mtu": 1360 }`. |
-| `networks` | string[] | `[]` | Local IPv4/IPv6 CIDRs originated into `Loc-RIB` (`ORIGIN = IGP`). |
-| `telemetryRouting` | bool | `true` | Enables `RFC 7311` `AIGP` metric advertisement and selection over `PeerLink`s. |
-| `listen` | string | `""` | Optional host `IP:port` (for example `"127.0.0.1:179"`) for external standard BGP peers. |
-| `neighbors` | array | `[]` | Internal link peers `{ "link": "<name>", "remoteAsn": uint32, "allowInPrefixes": [cidr...], "allowOutPrefixes": [cidr...], "localPref": 100, "routeReflectorClient": false, "keepaliveSec": 3, "holdTimeSec": 9 }`. |
-| `externalNeighbors` | array | `[]` | External `TCP 179` BGP peers `{ "address": string, "port": 179, "remoteAsn": uint32, "passive": false, "allowInPrefixes": [cidr...], "allowOutPrefixes": [cidr...], "keepaliveSec": 60, "holdTimeSec": 180 }`. |
+For a transit packet decrement IPv4 TTL or IPv6 Hop Limit once, update the IPv4 checksum per [RFC 1624](https://www.rfc-editor.org/rfc/rfc1624.html) and forward directly to the selected peer. Deliver host-bound packets without a second router decrement. When the hop count expires, return ICMP Time Exceeded. For a smaller egress MTU, send ICMPv6 Packet Too Big or IPv4 Fragmentation Needed when DF is set. Fragment eligible IPv4 traffic when DF is clear. Respect ICMP suppression and rate limits. Source errors from a configured, reachable address of the correct family. `routerId` alone grants no source address.
 
-**Startup security invariants**:
-- `framing: "plain"` without a non-empty `via: "landing..."` fails `ServerConfig::parse` immediately.
-- Every BGP neighbor **must** declare `allowInPrefixes` explicitly (an empty list accepts zero routes; `"0.0.0.0/0"` or `"::/0"` is accepted only if literally present in `allowInPrefixes`), preventing accidental default-route or private-subnet hijacking.
-- `psk`, `privateKey`, and landing credentials never appear in logs, gRPC API output, or startup/runtime error strings.
-- `Stats` records per-link atomic byte counters (`link>>><name>>>>traffic>>>uplink` and `downlink`) using the existing lock-free counter handle pattern.
+#### Host routes and shutdown
+
+- With `tun.enabled = false`, transit uses no host routing socket or network administration privileges. `MemoryTunDevice` implements the same packet contract in memory. Require a local TUN for host delivery. A transit-only node cannot originate directly connected networks without a delivery path.
+- On Linux use a nonblocking `IFF_TUN | IFF_NO_PI` device and `NETLINK_ROUTE`. On macOS use `utun` with a four-byte network-order address family prefix and `PF_ROUTE`. Configure the negotiated effective MTU and addresses before exposing host routes. Keep interface framing outside the IP packet.
+- Install only selected overlay prefixes that resolve to peers. Preserve independent underlay paths for direct dial targets, landing endpoints, bootstrap DNS and external BGP peers, including after DNS refresh. Reserve these paths before installing any covering route. If the OS cannot keep an endpoint reachable outside the tunnel, decline the conflicting route. Never point a host-gateway route back into the TUN.
+- Track routes by owner, table, prefix, interface, gateway and priority where supported. `RTPROT_BGP` is shared by other routers. Never sweep or overwrite routes on that tag alone. Check kernel acknowledgements, expose installation failures and reconcile only owned entries. On shutdown withdraw exports, fence callbacks, remove owned routes, stop streams and release the TUN. Preserve unrelated host routes on failure and restart.
+
+### Server configuration
+
+`Server B` (Shanghai transit hub) accepts a domestic single-connection `ipsec-tcp` link from `Server A` on TCP `4500` (using default `streams: 0`, `30 s` IKEv2 DPD and `60 s / 180 s` BGP timers, with zero domain names or cleartext certificates) and dials a cross-border `noise` link to `Server C` through an existing landing `site-c`. The `noise` public keys match the worked example; replace all key material and link IDs before deployment.
+
+**Server B (domestic transit / hub)**
+
+```json
+{
+  "links": {
+    "from-beijing": {
+      "protocol": "nitrogen",
+      "mode": "listen",
+      "listen": "0.0.0.0",
+      "port": 4500,
+      "settings": {
+        "framing": "ipsec-tcp",
+        "linkId": "11223344556677889900aabbccddeeff",
+        "cipher": "aes-256-gcm",
+        "pskFile": "/etc/kerlico/keys/bj-sh.psk",
+        "localId": "10.2.0.1",
+        "peerId": "10.1.0.1"
+      }
+    },
+    "to-tokyo": {
+      "protocol": "nitrogen",
+      "mode": "dial",
+      "address": "127.0.0.1",
+      "port": 14500,
+      "via": "landing:site-c",
+      "streams": 4,
+      "settings": {
+        "framing": "noise",
+        "linkId": "00112233445566778899aabbccddeeff",
+        "privateKeyFile": "/etc/kerlico/keys/b.key",
+        "peerPublicKey": "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=",
+        "cipher": "chacha20-poly1305"
+      }
+    }
+  },
+  "bgp": {
+    "asn": 65002,
+    "routerId": "10.2.0.1",
+    "tun": { "enabled": true, "addresses": ["10.2.0.1/32"], "mtu": 1360 },
+    "networks": ["10.2.0.0/16"],
+    "neighbors": [
+      {
+        "link": "from-beijing",
+        "remoteAsn": 65001,
+        "allowInPrefixes": ["10.1.0.0/16"],
+        "allowOutPrefixes": ["10.2.0.0/16", "10.3.0.0/16"]
+      },
+      {
+        "link": "to-tokyo",
+        "remoteAsn": 65003,
+        "allowInPrefixes": ["10.3.0.0/16"],
+        "allowOutPrefixes": ["10.1.0.0/16", "10.2.0.0/16"]
+      }
+    ]
+  }
+}
+```
+
+**ShangMi `gm-ipsec-tcp` direct-key link (`TCP 4500`, single connection, encrypted dual-SM2 `IKE_AUTH`)**
+
+```json
+{
+  "protocol": "nitrogen",
+  "mode": "dial",
+  "address": "203.0.113.20",
+  "port": 4500,
+  "settings": {
+    "framing": "gm-ipsec-tcp",
+    "linkId": "fedcba98765432100123456789abcdef",
+    "cipher": "sm4-gcm",
+    "localId": "10.1.0.1",
+    "peerId": "10.2.0.1",
+    "signKeyFile": "/etc/kerlico/keys/a-sm2-sign.key",
+    "encKeyFile": "/etc/kerlico/keys/a-sm2-enc.key",
+    "peerSignPublicKey": "<base64-sm2-sign-pub>",
+    "peerEncPublicKey": "<base64-sm2-enc-pub>"
+  }
+}
+```
+
+Replacing `peerSignPublicKey` and `peerEncPublicKey` with `signCertFile`, `encCertFile` and `caFile` switches `gm-ipsec-tcp` to enterprise CA-issued `GM/T 0015` PEM certificates while keeping all certificates encrypted inside `IKE_AUTH`. For a link-only server set `inbounds` to an empty array as required by the [current parser](../../sdk/kerlico/server/config.cpp#L152). No link is created when `links` is absent.
+
+#### `links.<name>`
+
+| Key | Meaning and default |
+|---|---|
+| `protocol`, `mode`, `port` | Required registered link alias, `dial` or `listen`, and port in `1..65535` (conventionally `4500` for `ipsec-tcp` and `gm-ipsec-tcp`). |
+| `address`, `listen`, `via` | A dialer requires `address` and may use `landing` or `landing:<name>`. A listener requires a literal `listen` address and rejects `via`. Bind each listening address and port to exactly one peer definition. |
+| `streams`, `mtu` | Dedicated data-slot count or listener cap, range `0..16`. `0` multiplexes control and IP traffic onto one single TCP connection; `1..16` opens one control stream plus `streams` data streams. Default `0` for `ipsec-tcp` and `gm-ipsec-tcp`, `4` for `noise`. Maximum inner IP packet size defaults to `1,360` bytes, range `1,280..9,000`. Never exceed an attached TUN's MTU. |
+| `probeIntervalMs`, `probeTimeoutMs`, `fastFailoverMs` | Defaults `1,000`, `3,000` and `1,500` ms on `noise`; `30,000`, `90,000` and `5,000` ms on `ipsec-tcp` and `gm-ipsec-tcp` (all liveness timers jittered by `±25%`, using empty IKEv2 `INFORMATIONAL` DPD on IPsec profiles and suppressed whenever authenticated RX arrived during the interval while `telemetryRouting` is `false`). Require a positive interval and a longer timeout. Control recovery grace may be zero and starts after failure detection. |
+| `settings` | Opaque protocol-owned object. Each module validates its own settings during the configuration check. |
+
+#### Nitrogen `settings`
+
+| Key | Meaning and default |
+|---|---|
+| `framing`, `linkId` | `noise` by default, or explicitly `ipsec-tcp` or `gm-ipsec-tcp`. Reject `plain` and unknown profiles. A required `linkId` contains exactly 32 hexadecimal digits. |
+| `privateKeyFile`, `peerPublicKey` | Required for `noise` (32-byte X25519 key pair and peer pin). Optional for `ipsec-tcp` when authenticating IKEv2 with pinned Ed25519 ([RFC 8420](https://www.rfc-editor.org/rfc/rfc8420.html)). |
+| `pskFile` | Optional 32-byte random secret for `noise` (`IKpsk2`), and an explicit authentication option for `ipsec-tcp` and `gm-ipsec-tcp`. |
+| `signCertFile`, `signKeyFile`, `encCertFile`, `encKeyFile`, `caFile` | PEM certificate credentials, transmitted only inside encrypted `IKE_AUTH`. `ipsec-tcp` X.509 authentication uses `signCertFile`, `signKeyFile` and `caFile`. `gm-ipsec-tcp` external-PKI mode requires all five files (`GM/T 0015` SM2 signing and encryption certificates with separated `KeyUsage`). |
+| `peerSignPublicKey`, `peerEncPublicKey` | Base64 SM2 public-key pins (`33`-byte compressed or `65`-byte uncompressed on `sm2p256v1`) for `gm-ipsec-tcp`. With `signKeyFile` and `encKeyFile` (and without PEM certificate files), select direct-key mode with deterministic in-memory `GM/T 0015` dual-certificate synthesis; with `caFile`, add leaf-key pinning on top of CA validation. |
+| `cipher`, `rekeySeconds` | `rekeySeconds` defaults to `3,600` across all profiles (in-band `CREATE_CHILD_SA` on IPsec profiles; stream replacement on `noise`). Default `cipher` is `chacha20-poly1305` on `noise` (`aes-256-gcm` explicit), `aes-256-gcm` on `ipsec-tcp` (`chacha20-poly1305` explicit), and `sm4-gcm` on `gm-ipsec-tcp` (`sm4-cbc` explicit). |
+| `ikeDhGroup`, `gmTransforms` | `ikeDhGroup` applies only to `ipsec-tcp` (`p256` Group 19 by default, or `x25519` Group 31). Optional `gmTransforms` overrides private-use `GM/T 0022` Transform IDs (`encr`, `prf`, `integ`, `dh`) on `gm-ipsec-tcp`. |
+| `localId`, `peerId` | Required reciprocal IKE identities for `ipsec-tcp` and `gm-ipsec-tcp`, carried exclusively inside encrypted `IKE_AUTH`. |
+
+Raw secret and private-key files (`privateKeyFile`, `pskFile`, and direct-mode `signKeyFile` / `encKeyFile`) contain one canonical padded RFC 4648 Base64 value decoding to exactly 32 bytes with an optional final newline; certificate-mode files use standard PEM encoding. Only the service account or administrator may read secret key files. Read them from opened, permission-checked regular files. Reject all-zero secrets, self pins, identical signing and encryption SM2 keys, duplicate link IDs, unknown profile options, inline private material and conflicting credential sets. Missing files fail closed. Diagnostics identify the link and failed field without exposing values, secret paths, packet contents or key material.
+
+#### `bgp`
+
+| Key | Meaning and default |
+|---|---|
+| `asn`, `routerId` | A valid local ASN and unique nonzero IPv4-formatted BGP identifier. |
+| `tun`, `networks` | TUN defaults to disabled. The object accepts `enabled`, optional `name`, `addresses` and `mtu`. Locally originated CIDRs default to none. |
+| `neighbors` | One entry per `link`, with `remoteAsn`, `allowInPrefixes` and `allowOutPrefixes` required. Default `keepaliveSec` is `3` (`holdTimeSec: 9`) on multi-stream `noise`, and standard RFC 4271 `60` (`holdTimeSec: 180`) on `ipsec-tcp`, `gm-ipsec-tcp` or any link with `streams == 0`. |
+| `listen`, `externalNeighbors` | External TCP peering is disabled by default. Configure an explicit bind address for passive sessions. External peers use `address`, `port` (179), `passive` (false) and the same ASN and policy fields. Default timers are 60 and 180 seconds. |
+| Neighbor policy | `maxPrefixes` defaults to 2,000 per family. `localPref` defaults to 100. `routeReflectorClient`, `aigp`, `telemetryRouting` and `strictRpf` default to false. `linkCostUs` defaults to 1,000. Require `aigp` for telemetry. Optional `nextHopV4` and `nextHopV6` supply numbered local next hops. |
+
+### SDK and repository responsibilities
+
+| Owner | Contract |
+|---|---|
+| [`sdk/kerlico/module`](../../sdk/kerlico/module/module.hpp) | Append optional `validate_link` and `make_link` callbacks to `ProtocolModule`. `LinkSpec` carries the common fields, opaque settings and a cancellable `LinkDialFn`. Existing inbound and landing factories retain their behavior. |
+| [`sdk/kerlico/server`](../../sdk/kerlico/server/server.cpp#L217) | `Server::check_config` validates aliases, references, prefix policies and the module's pure link validator before any factory runs. Startup installs landings before opening links. The server owns links and joins their workers after stopping routing callbacks. |
+| [`sdk/kerlico/outbound`](../../sdk/kerlico/outbound/outbound.hpp#L125) | Own direct dials and `dial_landing_stream`. Only an administrator's explicit link `via` may send a configured private destination through a landing. Preserve node-level private-IP handling, `landingAccess`, recursion protection, ordered failover and redaction. |
+| `sdk/kerlico/bgp` | Own `BgpEngine`, `FibSnapshot`, `FibRouter`, `TunDevice` and `KernelRouteSync`. Consume `PeerLink` through its duplex `BgpByteChannel`, packet sink, bounded send operation, metrics and link-state events. Keep protocol identifiers out of the SDK. |
+| `kerlico/nitrogen` | Own the three wire profiles (`noise`, `ipsec-tcp`, `gm-ipsec-tcp`), shared user-space IKEv2 (`RFC 7296`, `RFC 7383`, `RFC 9329`, `GM/T 0022-2023`) and direct tunnel-mode ESP engine, `GM/T 0015` dual-certificate validation and synthesis, session continuity, slot scheduling, RFC 7296 §2.4 DPD liveness and key retirement. Vendor a minimal pure-C99 ShangMi crypto/X.509 subset of Apache-2.0 GmSSL 3 (`sm2`, `sm3`, `sm4`, `gcm`, `x509`) privately under `third_party/gmssl` (`docs/standards.md` §1.3), compiled with `-fvisibility=hidden` and isolated headers so zero symbols collide with `sdk/third_party/boringssl`. Expose the module through `src/module.cpp` and `kerlico_add_protocol`. The main repository pins `protocols/nitrogen` and exposes `KERLICO_WITH_NITROGEN`. |
+
+Resolve a landing policy in its configured order and pin the selected endpoint for all slots of one session. A replacement stream uses that same endpoint. If it becomes unavailable, abandon the session before choosing another endpoint. A new endpoint always performs a fresh peer handshake. Neither BGP nor IP data is replayed to another endpoint.
+
+Direct sockets can transfer exclusive descriptor ownership to a `kqueue` or `epoll` reactor. A landing exposes the [`InboundStream` contract](../../sdk/kerlico/outbound/outbound.hpp#L51) and may block or accept short writes. Use bounded workers, per-stream queues and cancellable reads for those streams. Keep encryption state on the stream owner. Report logical packet counts, queue drops, rebinds and health transitions separately from outer transport bytes. Never expose credentials through counters or the management API.
 
 ## Steps
 
-- [ ] **Phase 0: Shared `kerlico-blake2s` and SDK `PeerLink` / `dial_landing_stream` contract** — `kerlico/kerlico`, `kerlico/wireguard` — promote RFC 7693 `BLAKE2s` into `sdk/third_party/blake2s` (`kerlico-blake2s`), switch `kerlico/wireguard` to link `kerlico-blake2s`, extend `sdk/kerlico/module/module.hpp` with optional `make_link` and `PeerLink` / `BgpByteChannel` types, add `Outbound::dial_landing_stream` + `RawTcpStream`, and verify all 8 existing protocols build and pass standalone `ctest`.
-- [ ] **Phase 1: Create `kerlico/nitrogen` and implement `ipsec-tcp`, `wg-tcp`, `plain`, and `1+N` reactor pool** — `kerlico/nitrogen` — bootstrap repository per [`docs/standards.md` §1.3](../standards.md#13-protocol-repositories-only) (`AGENTS.md`, `CLAUDE.md`, `README.md`, `LICENSE`, `cmake/KerlicoSdk.cmake`, `docs/design.md`), implement `RFC 8229` `IKETCP` + minimal IKEv2/ESP (`ChaCha20-Poly1305` and `AES-256-GCM`), length-framed WireGuard `Noise_IKpsk2`, `BLAKE3`-authenticated `plain` framing, `1 Control + N Data` flow-hashed striping, `1 Hz` RTT/loss telemetry, and hitless stream healing; pass all 6 standalone gates (`Release`, `leaks`, `ASan+UBSan`, `TSan`, Linux `x86_64` and `aarch64` cross-builds).
-- [ ] **Phase 2: Implement `sdk/kerlico/bgp` `FlatRadixTrie` FIB, user-space transit, and `TunDevice` / `KernelRouteSync`** — `kerlico/kerlico` — implement lock-free `FibSnapshot` (`FlatRadixTrie<32>` and `FlatRadixTrie<128>`), user-space transit forwarding with `RFC 1624` TTL decrement and inline `ICMPv4/v6 Time Exceeded`, `MemoryTunDevice`, Linux `/dev/net/tun` + `NETLINK_ROUTE` (`RTPROT_BGP`), and macOS `utun` (`2-iovec` AF header) + `PF_ROUTE`; verify with unit tests under `ASan+UBSan` and `TSan`.
-- [ ] **Phase 3: Implement `sdk/kerlico/bgp` MP-BGP speaker (`RFC 4271 / 4760 / 6793 / 8950 / 7311 / 4456`)** — `kerlico/kerlico` — implement wire codec, FSM, `RFC 8950` IPv6 link-local unnumbered Next-Hop, `RFC 7311` `AIGP` telemetry cost dampening, `RFC 4456` Route Reflection, `allowInPrefixes`/`allowOutPrefixes` ACLs, `Loc-RIB -> FibSnapshot -> KernelRouteSync` pipeline, and external `TCP 179` listener/dialer; verify wire interoperability against `BIRD2` / `FRR` BGP test vectors and state-machine chaos tests.
-- [ ] **Phase 4: Server assembly, cross-border `vless + reality` 3-node mesh E2E, `2x ABBA` benchmark, and documentation** — `kerlico/kerlico` — wire `links` and `bgp` into `ServerConfig` and `Server`, add `protocols/nitrogen` submodule and `KERLICO_WITH_NITROGEN` in root `CMakeLists.txt`, run 3-node unprivileged E2E tests (`Node A [Beijing] <--ipsec-tcp--> Node B [Shanghai] --via vless+reality(wg-tcp/plain)--> Node C [Tokyo]` including bidirectional L3 routing, `TTL=1` `traceroute`, primary->backup failover, and bulk-load BGP keepalive stability), record `2x ABBA` `1 vs 4` data-stream benchmarks, and update [`docs/architecture.md`](../architecture.md), [`docs/optimization.md`](../optimization.md), and `docs/adr/0002-layered-bgp-and-link-modules.md`.
+- [x] Extend `sdk/kerlico/module` (`PeerLink`, `BgpByteChannel`, `LinkSpec`, `validate_link`, `make_link`) and `sdk/kerlico/outbound` (`dial_landing_stream`) — `kerlico/kerlico` — SDK unit tests and standalone builds of all existing protocols pass unchanged
+- [x] Implement `kerlico/nitrogen` with native `noise` (verified against the worked wire vector), `ipsec-tcp` (`RFC 9329` IKEv2 + direct tunnel-mode ESP) and `gm-ipsec-tcp` (`GM/T 0022-2023` with external PEM and direct-key dual-SM2 modes, encrypted `IKE_AUTH` `SKF` fragmentation, in-band `CREATE_CHILD_SA` rekeying and RFC 7296 §2.4 `INFORMATIONAL` DPD) — `kerlico/nitrogen` — standalone `ctest`, `ASan+UBSan`, `TSan`, `/usr/bin/leaks`, and `GM/T 0022` / `RFC 9329` wire tests pass
+- [x] Implement `sdk/kerlico/bgp` (`BgpEngine`, `FibSnapshot`, `FibRouter`, `TunDevice`, `KernelRouteSync`) — `kerlico/kerlico` — MP-BGP capability/FSM/policy unit tests, user-space transit TTL/ICMP tests and route-ownership reconciliation tests pass
+- [x] Wire `links` and `bgp` into `sdk/kerlico/server`, pin `protocols/nitrogen` (`KERLICO_WITH_NITROGEN`), run hybrid 3-node E2E (`gm-ipsec-tcp` / `ipsec-tcp` single-connection `TCP 4500` domestic hop + `noise` via `vless` landing hop) and update `docs/architecture.md` and `docs/adr/0002-layered-bgp-and-link-modules.md` — `kerlico/kerlico` — assembled `Release` `48/48`, `ASan+UBSan` `48/48`, `TSan` `48/48`, `/usr/bin/leaks` `0` leaks, and standalone builds across all 9 protocols pass
 
 ## Verification
-
-1. **SDK and standalone backwards compatibility (after Phase 0 and Phase 4)**:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -312,29 +457,8 @@ for p in socks shadowsocks anytls mieru hysteria2 vless wireguard openvpn nitrog
 done
 ```
 
-2. **Sanitizer, leak, and Linux cross-compilation gates**:
-
-```bash
-cmake -S . -B build-asan -DCMAKE_BUILD_TYPE="" \
-  -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer"
-cmake --build build-asan -j8
-ctest --test-dir build-asan --output-on-failure --no-tests=error
-
-cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE="" \
-  -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=thread -fno-omit-frame-pointer"
-cmake --build build-tsan -j8
-ctest --test-dir build-tsan --output-on-failure --no-tests=error
-```
-
-- macOS `/usr/bin/leaks --atExit`: `0 leaks` across `kerlico_test_bgp`, `kerlico_test_fib`, `kerlico_test_nitrogen`, and 3-node mesh integration tests, with exact pre/post-`stop()` file descriptor parity.
-- Zig Linux `x86_64-linux-gnu.2.28` and `aarch64-linux-gnu.2.28` clean cross-builds of both `kerlico/nitrogen` and assembled `kerlico/kerlico` (exercising Linux `/dev/net/tun` and `NETLINK_ROUTE` compilation paths).
-
-3. **Functional & performance acceptance criteria**:
-- **3-node hybrid domestic + cross-border mesh E2E**: `Node A` (`ASN 65001`, `10.1.0.0/16`) connects to `Node B` (`ASN 65002`, `10.2.0.0/16`) via direct `nitrogen` `ipsec-tcp`; `Node B` dials `Node C` (`ASN 65003`, `10.3.0.0/16`) outbound-only `via: "landing:tokyo-vless-reality"` (`Node B` exposes zero public cross-border listeners). Verify BGP `Established` on both hops, bidirectional IPv4/IPv6 packet delivery `10.3.0.10 -> 10.1.0.10` (proving overseas-initiated reverse reachability with preserved source IP), user-space transit at `Node B` with `TTL` decrement and `ICMP Time Exceeded`, and `< 1.5 s` reroute to a backup hub on primary link kill.
-- **BGP stability and head-of-line isolation under saturation (`2x ABBA`, `3.0 s` windows, isolated child process)**:
-  - Saturating `Data` streams (`1..4`) at `>= 1,000 Mbit/s` keeps `Control` stream (`Stream 0`) `ProbePing` RTT p99 `< 2.0 ms` on loopback and drops `0` BGP `KEEPALIVE`s.
-  - Under injected `2%` outer packet delay/stall on one data connection, `4`-stream flow-hashed striping sustains multi-flow aggregate throughput without stalling flows hashed to the unaffected `3` connections, while keeping idle `FibSnapshot` + `BgpEngine` memory overhead `< 512 KiB`.
+Run `ASan+UBSan`, `TSan`, macOS `/usr/bin/leaks --atExit` (zero leaks and pre/post-`stop()` descriptor parity), and Zig Linux `x86_64-linux-gnu.2.28` / `aarch64-linux-gnu.2.28` builds across both `kerlico/nitrogen` and assembled `kerlico/kerlico` (confirming zero BoringSSL/GmSSL symbol collisions in the static `kerlico-server` link).
 
 ## Outcome
 
-Pending review and implementation.
+Implemented `PeerLink` and `BgpByteChannel` in `sdk/kerlico/module`, `RawTcpStream` / `dial_direct_tcp_stream` / `dial_landing_stream` in `sdk/kerlico/outbound`, the protocol-agnostic MP-BGP speaker, lock-free `FibSnapshot` / `FibRouter`, `TunDevice` and `KernelRouteSync` in `sdk/kerlico/bgp`, server `links` and `bgp` wiring in `sdk/kerlico/server`, and the `kerlico/nitrogen` repository (`e8dd7ca`, pinned at `protocols/nitrogen`) supporting `noise`, `ipsec-tcp` (`RFC 9329`) and `gm-ipsec-tcp` (`GM/T 0022-2023`). Verified with `48/48` assembled `ctest` across `Release`, `ASan+UBSan`, and `TSan`, `/usr/bin/leaks` (`0` leaks), and standalone builds + `-t -c` checks across all nine protocol repositories.
