@@ -28,15 +28,36 @@ target_include_directories(kerlico-core PUBLIC ${SDK})
 add_library(kerlico-json INTERFACE)
 target_include_directories(kerlico-json INTERFACE ${SDK}/third_party)
 
-add_library(kerlico-dns STATIC ${K}/dns/dns.cpp)
+add_library(kerlico-dns STATIC
+  ${K}/dns/dns.cpp
+  ${K}/dns/io.cpp
+  ${K}/dns/listener.cpp
+  ${K}/dns/wire.cpp)
 target_link_libraries(kerlico-dns PUBLIC kerlico-core kerlico-json)
 
 add_library(kerlico-outbound STATIC
   ${K}/outbound/outbound.cpp
-  ${K}/outbound/p2p_assist.cpp)
+  ${K}/outbound/destination.cpp
+  ${K}/outbound/routing.cpp
+  ${K}/outbound/sniff.cpp
+  ${K}/outbound/stats.cpp
+  ${K}/outbound/p2p_assist.cpp
+  ${K}/outbound/p2p_wire.cpp
+  ${K}/outbound/p2p_server.cpp
+  ${K}/outbound/p2p_coordinator.cpp)
 target_link_libraries(kerlico-outbound PUBLIC kerlico-core kerlico-dns PRIVATE kerlico-crypto)
 
-add_library(kerlico-ipstack STATIC ${K}/ip_stack/ip_stack.cpp)
+add_library(kerlico-ipstack STATIC
+  ${K}/ip_stack/ip_stack.cpp
+  ${K}/ip_stack/address.cpp
+  ${K}/ip_stack/packet.cpp
+  ${K}/ip_stack/packet.hpp
+  ${K}/ip_stack/stack_core.hpp
+  ${K}/ip_stack/tcp.cpp
+  ${K}/ip_stack/tcp.hpp
+  ${K}/ip_stack/tcp_receive.cpp
+  ${K}/ip_stack/udp.cpp
+  ${K}/ip_stack/udp.hpp)
 target_include_directories(kerlico-ipstack PUBLIC ${K}/ip_stack)
 target_link_libraries(kerlico-ipstack PUBLIC kerlico-outbound PRIVATE kerlico-crypto)
 
@@ -63,13 +84,26 @@ add_library(kerlico-bgp STATIC
   ${K}/bgp/fib.cpp
   ${K}/bgp/tun.cpp
   ${K}/bgp/route_sync.cpp
+  ${K}/bgp/router_config.cpp
+  ${K}/bgp/wire.cpp
+  ${K}/bgp/policy.cpp
+  ${K}/bgp/rib.cpp
+  ${K}/bgp/overlay.cpp
   ${K}/bgp/bgp.cpp)
 target_link_libraries(kerlico-bgp PUBLIC kerlico-module kerlico-ipstack PRIVATE kerlico-crypto)
 
 add_library(kerlico-server STATIC
   ${K}/server/config.cpp
+  ${K}/server/config/address.cpp
+  ${K}/server/config/proxy.cpp
+  ${K}/server/config/links.cpp
+  ${K}/server/config/bgp.cpp
+  ${K}/server/config/forwards.cpp
   ${K}/server/port_forward.cpp
   ${K}/server/api.cpp
+  ${K}/server/api/connection.cpp
+  ${K}/server/api/http2.cpp
+  ${K}/server/api/rpc.cpp
   ${K}/server/server.cpp
   ${K}/server/server_default.cpp)
 target_link_libraries(kerlico-server PUBLIC kerlico-module kerlico-bgp PRIVATE kerlico-lshpack)

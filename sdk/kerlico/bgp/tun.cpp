@@ -31,8 +31,6 @@
 
 namespace kerlico::bgp {
 
-// --------------------------------------------------------- MemoryTunDevice ---
-
 MemoryTunDevice::MemoryTunDevice(std::string name, uint16_t mtu)
     : name_(name.empty() ? "memtun0" : std::move(name)),
       mtu_(mtu == 0 ? 1360 : mtu) {}
@@ -157,8 +155,6 @@ void MemoryTunDevice::stop() {
     }
     to_host_cv_.notify_all();
 }
-
-// ------------------------------------------------- Platform Kernel TUN ---
 
 namespace {
 

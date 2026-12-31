@@ -1,18 +1,6 @@
 #pragma once
 
-/// Standalone DNS module (libkerlico-dns).
-///
-/// Features (docs/architecture.md §4.4):
-///   - `hosts` exact matching first (case-insensitive, trailing-dot normalized)
-///   - `queryStrategy`: UseIP (A+AAAA), UseIPv4 (A), UseIPv6 (AAAA)
-///   - RFC 1035 wire-format UDP/TCP queries with EDNS0, CNAME chain following,
-///     compression-pointer safety checks, and automatic TCP retry on TC=1
-///   - Custom upstream exchange hook so `Outbound` can route DNS queries over
-///     Native exits or ordered `Landing` failover policies
-///   - Bounded TTL cache
-///   - FakeDNS bidirectional pool (198.18.0.0/15 and fc00::/18)
-///   - Optional UDP + TCP DNS listener
-///   - Built-in default instance invoked by every node's outbound by default.
+// DNS resolver, FakeDNS and optional UDP/TCP listeners. See docs/architecture.md.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/core/listener.hpp"
@@ -171,7 +159,7 @@ public:
                               std::optional<QueryStrategy> strategy_override = std::nullopt) const;
 
     // Resolves a single DNS listener question (honoring `hosts` before FakeDNS
-    // and reporting SERVFAIL/NXDOMAIN accurately).
+    // and reporting SERVFAIL/NXDOMAIN). Cache hits return remaining whole seconds.
     ListenerAnswer resolve_for_listener(const std::string& qname, uint16_t qtype) const;
 
     // Flat address list (IPv4 first, then IPv6).
@@ -220,6 +208,8 @@ public:
     explicit DnsListener(std::shared_ptr<DnsResolver> resolver);
     ~DnsListener();
 
+    // A zero port binds UDP first and reuses its assigned port for TCP.
+    // Serialize start and stop. Stop joins both loops and any active clients.
     bool start(const std::string& address, uint16_t port);
     void stop();
     uint16_t bound_udp_port() const { return udp_port_; }
@@ -231,7 +221,7 @@ private:
     void handle_tcp_client(int client_fd);
     void release_client(int fd);
     std::optional<std::vector<uint8_t>> answer_packet(const uint8_t* query, size_t length,
-                                                      size_t max_payload);
+                                                      Transport transport);
 
     std::shared_ptr<DnsResolver> resolver_;
     int udp_fd_{-1};

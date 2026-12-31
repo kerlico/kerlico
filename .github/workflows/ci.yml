@@ -22,7 +22,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: python3 scripts/check_docs.py
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKERLICO_BUILD_MODULE_SERVERS=ON
       - run: cmake --build build --parallel 4
       - run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 180
       - name: Check all pinned modules are registered

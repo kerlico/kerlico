@@ -333,8 +333,6 @@ bool should_suppress_icmp_error(std::span<const uint8_t> pkt,
 
 }  // namespace
 
-// --------------------------------------------------------------- PrefixTrie ---
-
 void PrefixTrie::insert(const ip_stack::IpCidr& raw_cidr, int32_t entry_index) {
     if (!raw_cidr.network.valid()) return;
     const ip_stack::IpCidr cidr = canonicalize_cidr(raw_cidr);
@@ -375,8 +373,6 @@ int32_t PrefixTrie::longest_prefix_match(const ip_stack::IpAddr& addr) const noe
     return best;
 }
 
-// --------------------------------------------------- NeighborIngressPolicy ---
-
 bool NeighborIngressPolicy::allows_prefix_and_accepted(
     const ip_stack::IpAddr& src_ip) const noexcept {
     if (!src_ip.valid() || is_unspecified_addr(src_ip) || is_zero_net_v4(src_ip) ||
@@ -396,8 +392,6 @@ bool NeighborIngressPolicy::allows_prefix_and_accepted(
     if (!authorized_by_policy) return false;
     return src_ip.is_v4() ? accepted_v4.contains(src_ip) : accepted_v6.contains(src_ip);
 }
-
-// ------------------------------------------------------------- FibSnapshot ---
 
 void FibSnapshot::add_route(FibRouteEntry entry) {
     if (!entry.prefix.network.valid()) return;
@@ -481,8 +475,6 @@ bool FibSnapshot::validate_ingress_source(const std::string& ingress_neighbor,
     }
     return true;
 }
-
-// ------------------------------------------------ Flow Hash & RFC 1624 TTL ---
 
 uint16_t ipv4_header_checksum(const uint8_t* hdr, size_t ihl_bytes) noexcept {
     return finalize_checksum(ones_complement_sum_be(hdr, ihl_bytes));
@@ -570,8 +562,6 @@ uint32_t compute_flow_hash(std::span<const uint8_t> pkt) noexcept {
 
     return 1u;
 }
-
-// --------------------------------------------------------------- FibRouter ---
 
 FibRouter::FibRouter(double icmp_rate_per_sec, double icmp_burst)
     : instance_id_(g_next_fib_router_id.fetch_add(1, std::memory_order_relaxed)),

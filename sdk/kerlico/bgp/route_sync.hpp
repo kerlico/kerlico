@@ -70,7 +70,7 @@ public:
     /// Installs `route` without overwriting pre-existing routes.
     virtual bool add_route(const OwnedRouteKey& route, RouteKind kind, std::string& error) = 0;
 
-    /// Deletes an exact previously installed `route`.
+    /// Remove this exact route. An already absent route counts as success.
     virtual bool delete_route(const OwnedRouteKey& route, std::string& error) = 0;
 };
 
@@ -104,6 +104,7 @@ public:
     void set_custom_underlay_for(const ip_stack::IpAddr& endpoint, UnderlayPath path);
     void set_fail_underlay_for(const ip_stack::IpAddr& endpoint, bool fail = true);
     void set_fail_add_for_prefix(const ip_stack::IpCidr& prefix, bool fail = true);
+    void set_fail_delete_for_prefix(const ip_stack::IpCidr& prefix, bool fail = true);
 
     /// Seeds a pre-existing unrelated route (default `RTPROT_BGP = 186`) that `KernelRouteSync`
     /// must never overwrite, sweep, or delete.
@@ -129,6 +130,7 @@ private:
     std::map<ip_stack::IpAddr, UnderlayPath> custom_underlay_;
     std::set<ip_stack::IpAddr> fail_underlay_;
     std::set<ip_stack::IpCidr, IpCidrLess> fail_add_prefixes_;
+    std::set<ip_stack::IpCidr, IpCidrLess> fail_delete_prefixes_;
     std::vector<InstalledEntry> table_;
     std::vector<RecordedOp> ops_;
 };
@@ -144,15 +146,10 @@ struct DesiredOverlayRoute {
     std::string egress_interface;
 };
 
-/// Synchronizes selected overlay peer prefixes into the host routing table while:
-/// 1. Installing ONLY prefixes where `resolves_to_peer == true`.
-/// 2. Reserving independent underlay `/32` and `/128` host routes for protected endpoints
-///    BEFORE installing any covering overlay prefix (`0.0.0.0/0`, `0.0.0.0/1`, `::/0`, or
-///    overlapping site CIDRs), and declining any overlay prefix that would capture a protected
-///    endpoint whose underlay path cannot be kept outside `tun_interface`.
-/// 3. Never pointing a host-gateway or underlay route into `tun_interface`.
-/// 4. Tracking owned routes strictly by `(table, prefix, interface, gateway, priority)` and
-///    removing all owned entries cleanly on `stop()`.
+/// Publish peer-resolved prefixes only after reserving more-specific underlay
+/// routes for all covered endpoints. Host gateways and underlay routes stay
+/// outside the TUN. Ownership includes table, prefix, interface, gateway and
+/// priority, so cleanup never sweeps other applications' BGP routes.
 class KernelRouteSync {
 public:
     KernelRouteSync(std::shared_ptr<RouteBackend> backend,
@@ -176,14 +173,25 @@ public:
     /// Convenience overload accepting already-filtered peer-resolved overlay prefixes.
     bool reconcile_peer_prefixes(const std::vector<ip_stack::IpCidr>& peer_prefixes);
 
-    /// Removes all owned overlay routes first, then all owned underlay reservations.
+    /// Stop accepting updates and withdraw owned routes before underlay reservations.
+    /// While the TUN is live, call stop() again to retry outstanding removals.
     void stop();
+
+    /// Make up to two attempts per outstanding route before releasing the TUN.
+    /// Preserve unresolved keys and last_failures() for inspection. No later
+    /// stop or destructor may act on a reused interface name.
+    void stop_before_tun_close();
 
     std::set<OwnedRouteKey> owned_overlay_routes() const;
     std::set<OwnedRouteKey> owned_underlay_routes() const;
     std::vector<RouteSyncFailure> last_failures() const;
 
 private:
+    enum class State { Running, Stopped, Finalized };
+    void stop_impl(State target);
+    bool remove_owned_locked(const OwnedRouteKey& route);
+    bool withdraw_overlay_locked(const std::set<OwnedRouteKey>& keep);
+    void release_underlay_locked(const std::set<ip_stack::IpAddr>& keep);
     bool reconcile_locked(const std::vector<DesiredOverlayRoute>& desired_routes);
     bool ensure_underlay_reserved_locked(const ip_stack::IpAddr& ep, std::string& reason);
 
@@ -194,7 +202,7 @@ private:
     const uint32_t underlay_priority_;
 
     mutable std::mutex mutex_;
-    bool stopped_{false};
+    State state_{State::Running};
     std::vector<ip_stack::IpAddr> protected_endpoints_;
     std::vector<DesiredOverlayRoute> last_desired_;
     std::map<ip_stack::IpAddr, UnderlayPath> cached_underlay_paths_;

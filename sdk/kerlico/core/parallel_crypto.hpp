@@ -1,19 +1,9 @@
 #pragma once
 
-/// Opportunistic zero-idle-CPU multi-core batch AEAD helper pool ("auto-fork").
-///
-/// Design invariants:
-///   1. Zero idle overhead: helper threads are spawned lazily (1 MiB stack via
-///      CompactThread) only when a bulk crypto batch (>= min_items) arrives AND
-///      spare CPU cores exist. After ~100 us without bursts, helpers sleep on
-///      a condition variable at 0.00% CPU.
-///   2. 1 ns saturation bypass: when all helpers are busy (multi-connection
-///      core saturation) or effective_cpu_count() <= 1, `try_parallel_for`
-///      checks one relaxed atomic (`idle_count_ == 0`) and runs inline on the
-///      caller core with zero locks, zero queueing, and zero oversubscription.
-///   3. Cgroup / CPU-quota safe: uses `sched_getaffinity` on Linux so pinned
-///      containers never spawn more helpers than allowed vCPUs, and bounded
-///      spin falls back to condition-variable wait if the OS preempts a worker.
+/// The caller shares a batch with up to two helpers and waits for completion.
+/// The pool creates CompactThread workers lazily and keeps at most eight.
+/// On Linux effective_cpu_count() caches the first caller's CPU affinity
+/// when available. CPU-time quotas may still throttle those threads.
 
 #include "socket_tune.hpp"
 
@@ -72,9 +62,9 @@ public:
 
     size_t max_helpers() const noexcept { return num_slots_; }
 
-    /// Splits `[0, total_items)` across the caller thread and up to 2 already-idle
-    /// helper threads when `total_items >= min_items`. Runs 100% inline when no
-    /// helper is immediately free.
+    /// Invoke fn on disjoint half-open ranges covering [0, total_items). A small
+    /// batch or a busy pool runs inline. Helpers borrow fn until this call returns,
+    /// so it must tolerate concurrent calls and must not throw.
     template <typename Fn>
     void try_parallel_for(size_t total_items, size_t min_items, Fn&& fn) noexcept {
         if (total_items == 0) return;
@@ -85,7 +75,6 @@ public:
             return;
         }
 
-        // Claim up to 1 helper for 6..11 items, or up to 2 helpers for >= 12 items.
         const size_t want_helpers = (total_items >= 12 && num_slots_ >= 2) ? 2 : 1;
         size_t claimed[2]{};
         size_t n_claimed = 0;
@@ -110,8 +99,6 @@ public:
         const size_t parts = n_claimed + 1;
         const size_t base_chunk = total_items / parts;
         const size_t rem = total_items % parts;
-        // Caller takes partition 0 (gets +1 if rem > 0 so helpers never get more
-        // items than caller).
         const size_t caller_end = base_chunk + (rem > 0 ? 1 : 0);
         size_t cursor = caller_end;
 
@@ -124,8 +111,7 @@ public:
             WorkerSlot& slot = slots_[idx];
             const size_t chunk = base_chunk + ((h + 1) < rem ? 1 : 0);
             if (!ensure_started(idx, slot) || chunk == 0) {
-                // Fallback if thread creation failed or shutting down: release slot
-                // and fold remaining range into caller after dispatching prior slots.
+                // Only dispatched ranges advance cursor. The caller takes the remaining tail.
                 slot.free.store(true, std::memory_order_release);
                 idle_count_.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -147,14 +133,12 @@ public:
             claimed[dispatched++] = idx;
         }
 
-        // Execute caller's primary slice (and any undispatched tail if thread spawn failed).
         fn(0, caller_end);
         if (cursor < total_items) {
             fn(cursor, total_items);
         }
 
-        // Join dispatched helpers: brief pause-spin, then condition-variable fallback
-        // so cgroup CPU throttling never wastes quota busy-spinning.
+        // Bound the spin so a preempted helper cannot keep the caller busy indefinitely.
         for (size_t h = 0; h < dispatched; ++h) {
             WorkerSlot& slot = slots_[claimed[h]];
             bool finished = slot.done.load(std::memory_order_acquire);
@@ -184,6 +168,9 @@ public:
     }
 
 private:
+    // Each side publishes its own flag before checking the other one. The
+    // sequentially consistent fences pair has_work with sleeping and done with
+    // caller_waiting so neither side can sleep through its notification.
     struct alignas(64) WorkerSlot {
         std::atomic<bool> free{true};
         std::atomic<bool> has_work{false};
@@ -245,7 +232,7 @@ private:
         WorkerSlot& slot = slots_[idx];
         for (;;) {
             bool got = false;
-            // ~100 us hot spin keeps back-to-back burst latency at ~25 ns without syscalls.
+            // Check for another batch briefly before sleeping.
             for (uint32_t spin = 0; spin < 4096; ++spin) {
                 if (slot.has_work.exchange(false, std::memory_order_acquire)) {
                     got = true;

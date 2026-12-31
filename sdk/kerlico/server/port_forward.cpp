@@ -119,9 +119,8 @@ void ensure_nofile_headroom(size_t socket_count) noexcept {
 }
 
 TrafficCounters make_adopted_client_counters(const TrafficCounters& normal) {
-    // `TcpConn` was written from the tunnel's perspective (`adopted_fd_ -> tunnel` = add_down,
-    // `tunnel -> adopted_fd_` = add_up). When `adopted_fd_` is the accepted inbound client socket
-    // on a port forwarder, `client -> tunnel` is uplink and `tunnel -> client` is downlink.
+    // TcpConn counts reads from an adopted target as downlink. A forwarder
+    // adopts the client socket instead, so those reads count as uplink.
     TrafficCounters swapped;
     for (size_t i = 0; i < 3; ++i) {
         swapped.uplink[i] = normal.downlink[i];
@@ -469,7 +468,7 @@ bool PortForwardManager::start(const std::vector<ForwardConfig>& rules, std::str
             rs->literal_v6.push_back(cfg.target);
             rs->target_is_literal = true;
         } else if (dns_) {
-            // Seed static `dns.hosts` matches immediately in memory without network I/O.
+            // Static DNS entries can serve the first request without a network lookup.
             const std::string norm = dns_wire::normalize_host(cfg.target);
             const auto& hosts = dns_->config().hosts;
             if (hosts.find(norm) != hosts.end()) {
@@ -563,8 +562,8 @@ void PortForwardManager::stop() {
         loop_thread_.join();
     }
 
-    // Clear all datagram sinks and synchronize any in-flight `::sendto` calls on `listen_fd`
-    // BEFORE closing the bound UDP sockets.
+    // Datagram sinks borrow the bound sockets. Wait for active sendto calls
+    // before closing any descriptor that a reply callback could still use.
     for (auto& [key, entry] : udp_sessions_) {
         (void)key;
         if (entry.session) {
@@ -613,7 +612,7 @@ bool PortForwardManager::try_get_cached_rule_target(RuleState& rule,
         return true;
     }
     if (!rule.cached_v4.empty() || !rule.cached_v6.empty()) {
-        // Serve stale-while-revalidate while an async refresh runs off-reactor.
+        // Serve the last positive result while a worker refreshes it off the event loop.
         v4 = rule.cached_v4;
         v6 = rule.cached_v6;
         if (!rule.dns_resolving) should_refresh = true;
@@ -813,8 +812,8 @@ void PortForwardManager::handle_tcp_accept(uint32_t binding_index) {
 }
 
 void PortForwardManager::evict_one_udp_session_lru(int64_t now_ns) {
-    // O(1) doubly-linked LRU eviction: promote at most 8 front entries whose `last_active_ns`
-    // was refreshed asynchronously by return downlink traffic, then evict `udp_lru_.front()`.
+    // Replies can refresh last_active_ns without moving the LRU entry.
+    // Cap promotions at eight so a full table still makes space in bounded time.
     for (int step = 0; step < 8 && !udp_lru_.empty(); ++step) {
         const UdpSessionKey front_key = udp_lru_.front();
         auto it = udp_sessions_.find(front_key);
@@ -912,8 +911,7 @@ void PortForwardManager::process_udp_datagram(uint32_t binding_index,
                 return;
             }
         }
-        // Cached UdpFlow expired or was closed/aborted by UserSpaceStack (`write()` returned 0
-        // or threw): retire it and transparently open a fresh UdpFlow below.
+        // A zero-byte result or write exception also retires the cached flow.
         if (entry.session) retire_udp_session(*entry.session);
         udp_lru_.erase(entry.lru_it);
         udp_sessions_.erase(it);
@@ -1034,8 +1032,8 @@ void PortForwardManager::drain_ready_udp_packets() {
 }
 
 void PortForwardManager::sweep_expired_udp_sessions(int64_t now_ns) {
-    // Walk from `udp_lru_.front()` (oldest) while entries are expired; promote at most 16
-    // downlink-refreshed entries so housekeeping remains O(1) + O(expired).
+    // Limit promotions of asynchronously refreshed entries to 16 per sweep.
+    // The remaining work scales with the number of expired sessions.
     size_t promotions = 0;
     while (!udp_lru_.empty()) {
         const UdpSessionKey front_key = udp_lru_.front();

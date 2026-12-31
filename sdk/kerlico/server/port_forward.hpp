@@ -31,6 +31,8 @@ public:
     static constexpr size_t kMaxUdpSessions = 4096;
     static constexpr int64_t kUdpIdleTimeoutNs = 300LL * 1'000'000'000LL;
 
+    // The router and stats are borrowed. Stop forwarding before stopping the
+    // router so outstanding flows can release their callbacks and descriptors.
     PortForwardManager(bgp::OverlayRouter& router,
                        std::shared_ptr<DnsResolver> dns,
                        Stats& stats);

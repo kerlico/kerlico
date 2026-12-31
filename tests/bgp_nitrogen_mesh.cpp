@@ -1,7 +1,8 @@
-// End-to-end 3-node hybrid mesh over assembled `kerlico::Server`:
-//   - Node A (Beijing, ASN 65001) <-- nitrogen low-entropy PSK (streams: 0) --> Node B (Shanghai transit, ASN 65002, tun: false)
-//   - Node B -- via vless (mlkem768x25519plus) landing + nitrogen X25519 (streams: 4) --> Node C (Tokyo, ASN 65003, 127.0.0.1 listener)
-//   - Node A <-- nitrogen low-entropy PSK (backup localPref 80) --> Node C
+// Three local servers form a primary A–B–C route and a direct A–C backup.
+// A (AS 65001) reaches the TUN-free transit B (AS 65002) on a low-entropy
+// Nitrogen PSK link with streams set to zero. B reaches C (AS 65003) through
+// a VLESS landing and a four-stream Nitrogen X25519 link. The backup has
+// lower local preference and must carry traffic after B stops.
 
 #include "kerlico/bgp/bgp.hpp"
 #include "kerlico/ip_stack/ip_stack.hpp"
@@ -118,8 +119,7 @@ bool wait_until(const std::function<bool()>& pred, int timeout_ms = 12000) {
 }  // namespace
 
 void run_mesh_cycle() {
-    // Generate static X25519 key pairs for Node B <-> Node C (`nitrogen`) and X25519 key pair
-    // for Node C's `vless` (`mlkem768x25519plus`) landing.
+    // The B–C peer link and its VLESS carrier require independent key pairs.
     std::array<uint8_t, 32> b_x25519_priv{}, b_x25519_pub{};
     std::array<uint8_t, 32> c_x25519_priv{}, c_x25519_pub{};
     X25519_keypair(b_x25519_pub.data(), b_x25519_priv.data());
@@ -129,7 +129,7 @@ void run_mesh_cycle() {
     RAND_bytes(ab_psk.data(), ab_psk.size());
     RAND_bytes(backup_psk.data(), backup_psk.size());
 
-    // VLESS `mlkem768x25519plus` X25519 raw URL-safe Base64 keypair (without padding)
+    // The landing expects unpadded URL-safe Base64.
     std::array<uint8_t, 32> vless_x25519_priv{}, vless_x25519_pub{};
     X25519_keypair(vless_x25519_pub.data(), vless_x25519_priv.data());
     auto b64url_nopad = [](std::span<const uint8_t> raw) {
@@ -168,8 +168,7 @@ void run_mesh_cycle() {
     const uint16_t port_c_n2_loopback = free_tcp_port();
     const uint16_t port_ac_backup = free_tcp_port();
 
-    // Node C (Tokyo, ASN 65003): VLESS inbound + loopback Nitrogen listener
-    // + backup direct Nitrogen PSK listener.
+    // C accepts the primary link on loopback behind VLESS and also listens for the PSK backup.
     json cfg_c = {
         {"inbounds", json::array({
             {
@@ -239,9 +238,7 @@ void run_mesh_cycle() {
         }}
     };
 
-    // Node B (Shanghai transit router, ASN 65002): pure user-space transit (`tun.enabled: false`),
-    // zero proxy inbounds (`inbounds: []`), low-entropy PSK domestic listener + X25519 dialer
-    // via `vless` post-quantum landing to Tokyo's `127.0.0.1` listener!
+    // B transits packets in user space with no TUN and no proxy inbounds.
     json cfg_b = {
         {"inbounds", json::array()},
         {"landings", {
@@ -308,8 +305,7 @@ void run_mesh_cycle() {
         }}
     };
 
-    // Node A (Beijing, ASN 65001): primary low-entropy PSK dialer to Shanghai (`localPref: 150`)
-    // + backup direct dialer to Tokyo (`localPref: 80`).
+    // A prefers B (localPref 150) over the direct path to C (localPref 80).
     json cfg_a = {
         {"inbounds", json::array()},
         {"links", {
@@ -410,7 +406,7 @@ void run_mesh_cycle() {
         const auto pfx_a_v4 = *bgp::parse_strict_cidr("10.1.0.0/16");
         const auto pfx_a_v6 = *bgp::parse_strict_cidr("fd01::/64");
 
-        // Wait for MP-BGP convergence across all 3 routers (`A`, `B`, `C`) on the 2-hop primary path.
+        // Wait for the two-hop route before checking transit behavior.
         auto has_rib_egress = [](const std::vector<bgp::LocRibEntrySnapshot>& rib,
                                  const ip_stack::IpCidr& pfx,
                                  const std::string& link) {
@@ -437,7 +433,7 @@ void run_mesh_cycle() {
                    has_rib_egress(rib_c, pfx_a_v6, "from-shanghai");
         }));
 
-        // 1. Forward IPv4 `10.1.0.25 -> 10.3.0.99` through transit Node B (`TTL 64 -> 63`).
+        // B must preserve the IPv4 source and decrement TTL exactly once.
         const auto ip_a_v4 = *ip_stack::IpAddr::parse("10.1.0.25");
         const auto ip_c_v4 = *ip_stack::IpAddr::parse("10.3.0.99");
         const std::string msg1 = "beijing-to-tokyo-via-shanghai-low-entropy-nitrogen-and-vless";
@@ -450,14 +446,13 @@ void run_mesh_cycle() {
         auto delivered_c = tun_c->wait_pop_to_host(std::chrono::milliseconds(5000));
         assert(delivered_c.has_value());
         assert(delivered_c->size() == pkt_ab_c.size());
-        // Source IP preserved, TTL decremented once by user-space transit Node B!
         assert((*delivered_c)[8] == static_cast<uint8_t>(orig_ttl - 1));
         ip_stack::IpAddr rx_src{}, rx_dst{};
         std::span<const uint8_t> sp_c(*delivered_c);
         assert(ip_stack::trim_and_extract_ips(sp_c, rx_src, rx_dst));
         assert(rx_src == ip_a_v4 && rx_dst == ip_c_v4);
 
-        // 2. Overseas-initiated reverse IPv6 `fd03::99 -> fd01::25` across outbound-only VLESS landing!
+        // Reverse IPv6 traffic can use the link even though B initiated the VLESS connection.
         const auto ip_a_v6 = *ip_stack::IpAddr::parse("fd01::25");
         const auto ip_c_v6 = *ip_stack::IpAddr::parse("fd03::99");
         const std::string msg2 = "tokyo-initiated-ipv6-reverse-reachability";
@@ -475,7 +470,7 @@ void run_mesh_cycle() {
         assert(ip_stack::trim_and_extract_ips(sp_a, rx_src, rx_dst));
         assert(rx_src == ip_c_v6 && rx_dst == ip_a_v6);
 
-        // 3. Kill transit hub Node B and verify automatic failover onto the direct `nitrogen` backup link!
+        // Stopping B leaves only the direct Nitrogen backup.
         server_b.stop();
         assert(wait_until([&] {
             auto rib_a = server_a.overlay_router()->engine()->loc_rib_snapshot();
@@ -494,7 +489,7 @@ void run_mesh_cycle() {
 
         auto delivered_direct = tun_c->wait_pop_to_host(std::chrono::milliseconds(5000));
         assert(delivered_direct.has_value());
-        // Direct A -> C hop has zero intermediate transit router, so TTL is unchanged!
+        // No transit router remains to decrement TTL.
         assert((*delivered_direct)[8] == direct_orig_ttl);
 
         server_a.stop();
@@ -799,15 +794,9 @@ std::string tcp_large_roundtrip(uint16_t port, const std::string& payload, size_
 
 }  // namespace
 
-// Verifies 3-hop built-in BGP port forwarding (`forwards` bypassing Entry A's OS TUN)
-// across `Entry A (AS 65101) -> Transit R (AS 65102, tun: false) -> Device B (AS 65103,
-// standard BGP TUN 10.30.0.1/32, zero special config on B)`:
-// - Single port (`TCP` + `UDP`)
-// - Discrete multi-port list (`fixed` targetPort, `TCP` + `UDP`)
-// - Contiguous 16-port `"start-end"` range (`offset` targetPort, `TCP` + `UDP`)
-// - High-BDP `2 MiB` single-stream TCP payload exercising `8 MiB` `WS = 7` window scaling
-// - Coexistence with Entry A's own BGP `TUN` (`consume_if_tracked` keeps forwarded flows
-//   off `tun_a` while delivering non-forwarded packets addressed to `10.10.0.1` to `tun_a`)
+// Exercise TCP and UDP port forwarding over two links, A–R–B. Forwarded
+// flows bypass A's TUN while unrelated traffic addressed to A still reaches it.
+// B uses its ordinary BGP TUN without any port-forwarding configuration.
 void run_bgp_port_forward_e2e() {
     std::array<uint8_t, 32> a_priv{}, a_pub{}, r1_priv{}, r1_pub{};
     std::array<uint8_t, 32> r2_priv{}, r2_pub{}, b_priv{}, b_pub{};
@@ -822,7 +811,7 @@ void run_bgp_port_forward_e2e() {
     const std::string f_r2 = write_secret_file("/tmp/kerlico_pf_r2_" + pid + ".key", b64_encode(r2_priv));
     const std::string f_b = write_secret_file("/tmp/kerlico_pf_b_" + pid + ".key", b64_encode(b_priv));
 
-    // Start 16 real TCP+UDP echo services representing applications listening on Device B.
+    // Bind real TCP and UDP services at matching offsets in one 16-port block.
     LocalEchoBlock echo_on_b;
     echo_on_b.start(16);
 
@@ -833,8 +822,7 @@ void run_bgp_port_forward_e2e() {
     const uint16_t fwd_multi_base = reserve_contiguous_port_range(3, 39200);
     const uint16_t fwd_range_base = reserve_contiguous_port_range(16, 39400);
 
-    // Target Device B (`AS 65103`, standard `bgp.tun.enabled: true` on `10.30.0.1/32`
-    // and `fd30::1/128`, with zero port-forward or egress configuration on B).
+    // B advertises its ordinary TUN addresses for both families.
     json cfg_b = {
         {"inbounds", json::array()},
         {"links", {
@@ -872,7 +860,7 @@ void run_bgp_port_forward_e2e() {
         }},
     };
 
-    // Pure Transit Router R (`AS 65102`, `tun.enabled: false`).
+    // R has no TUN, so transit must work entirely in user space.
     json cfg_r = {
         {"inbounds", json::array()},
         {"links", {
@@ -927,11 +915,8 @@ void run_bgp_port_forward_e2e() {
     const std::string range_spec = std::to_string(fwd_range_base) + "-" +
                                    std::to_string(fwd_range_base + 15);
 
-    // Entry Router A (`AS 65101`, `tun.enabled: true` on `10.10.0.1/32` + built-in `forwards`
-    // bypassing A's TUN directly into `FibRouter`):
-    //   1. `fwd-one`: single port -> `10.30.0.1:echo_on_b.base_port`
-    //   2. `fwd-some`: 3 discrete ports -> `10.30.0.1:echo_on_b.base_port + 1` (`fixed`)
-    //   3. `fwd-range`: 16-port contiguous range -> `b-device.bgp.internal` (`offset`)
+    // A hosts a single port, a list of ports sharing one target and a range
+    // whose target port preserves the offset from the first listening port.
     json cfg_a = {
         {"dns", {
             {"hosts", {
@@ -1006,9 +991,8 @@ void run_bgp_port_forward_e2e() {
         }},
     };
 
-    // Unprivileged in-memory TUN interfaces representing Entry A's and Device B's OS TUNs,
-    // plus a test-side TCP/UDP stack behind `tun_b` representing Device B's OS kernel TCP/UDP
-    // delivering traffic arriving on `10.30.0.1` to `echo_on_b` (`127.0.0.1:<port>`).
+    // In-memory TUNs keep the test unprivileged. The stack behind tun_b maps
+    // packets for 10.30.0.1 to the corresponding loopback echo service.
     auto tun_a = std::make_shared<bgp::MemoryTunDevice>("tun-a", 1360);
     auto tun_b = std::make_shared<bgp::MemoryTunDevice>("tun-b", 1360);
 
@@ -1101,7 +1085,7 @@ void run_bgp_port_forward_e2e() {
         const auto pfx_b = *bgp::parse_strict_cidr("10.30.0.1/32");
         const auto pfx_a = *bgp::parse_strict_cidr("10.10.0.1/32");
 
-        // Wait for 3-hop MP-BGP convergence (`A <-> R <-> B`).
+        // Wait for the route through R before checking forwarded sessions.
         assert(wait_until([&] {
             bool a_has_b = false;
             for (const auto& e : server_a.overlay_router()->engine()->loc_rib_snapshot()) {
@@ -1114,13 +1098,13 @@ void run_bgp_port_forward_e2e() {
             return a_has_b && b_has_a;
         }));
 
-        // 1. Single-port forwarding (`fwd-one`, TCP + UDP) across A -> R -> B!
+        // Both transports reach the single configured target port.
         assert(tcp_roundtrip(fwd_single_port, "hello-single-tcp") ==
                "P" + std::to_string(echo_on_b.base_port) + ":hello-single-tcp");
         assert(udp_roundtrip(fwd_single_port, "hello-single-udp") ==
                "U" + std::to_string(echo_on_b.base_port) + ":hello-single-udp");
 
-        // 2. Multi-port discrete list forwarding (`fwd-some`, 3 ports -> fixed targetPort, TCP + UDP)!
+        // All three listening ports map to the same fixed target.
         for (uint16_t k = 0; k < 3; ++k) {
             const uint16_t lp = static_cast<uint16_t>(fwd_multi_base + k);
             const uint16_t expected_b = static_cast<uint16_t>(echo_on_b.base_port + 1);
@@ -1130,7 +1114,7 @@ void run_bgp_port_forward_e2e() {
                    "U" + std::to_string(expected_b) + ":multi-u-" + std::to_string(k));
         }
 
-        // 3. Contiguous 16-port range forwarding (`fwd-range`, offset mapping, TCP + UDP)!
+        // Check the returned port as well as the echoed payload at each tested offset.
         for (uint16_t idx : {uint16_t(0), uint16_t(5), uint16_t(10), uint16_t(15)}) {
             const uint16_t lp = static_cast<uint16_t>(fwd_range_base + idx);
             const uint16_t expected_b = static_cast<uint16_t>(echo_on_b.base_port + idx);
@@ -1140,8 +1124,7 @@ void run_bgp_port_forward_e2e() {
                    "U" + std::to_string(expected_b) + ":range-udp-" + std::to_string(idx));
         }
 
-        // 4. High-BDP `2 MiB` single-stream TCP payload across `A -> R -> B`, proving
-        //    `8 MiB` `WS = 7` window scaling + threadless `IpStackRelayReactor` adoption!
+        // Check the echo service port prefix and every byte of the 2 MiB TCP payload.
         std::string large_payload(2 * 1024 * 1024, '\0');
         for (size_t i = 0; i < large_payload.size(); ++i) {
             large_payload[i] = static_cast<char>('a' + (i % 26));
@@ -1153,9 +1136,8 @@ void run_bgp_port_forward_e2e() {
         assert(large_reply.compare(0, expected_prefix.size(), expected_prefix) == 0);
         assert(large_reply.compare(expected_prefix.size(), large_payload.size(), large_payload) == 0);
 
-        // 5. Verify Entry A's `tun_a` never received any leaked return packet from tracked
-        //    `forwards` 5-tuples, yet normal non-forwarded BGP traffic to `10.10.0.1` still
-        //    delivers cleanly to `tun_a`!
+        // Tracked replies bypass tun_a. A separate untracked packet for 10.10.0.1
+        // must still reach the host.
         assert(!tun_a->wait_pop_to_host(std::chrono::milliseconds(15)).has_value());
         const std::string raw_tun_msg = "normal-bgp-tun-packet-from-b-to-a";
         auto raw_pkt = ip_stack::build_udp_ip_packet(
@@ -1166,8 +1148,7 @@ void run_bgp_port_forward_e2e() {
         auto got_on_tun_a = tun_a->wait_pop_to_host(std::chrono::milliseconds(3000));
         assert(got_on_tun_a.has_value() && got_on_tun_a->size() == raw_pkt.size());
 
-        // 6. Verify Transit Router R forwarded all L3 packets in user space and Entry A
-        //    recorded `inbound>>><tag>` and `outbound>>>forward` byte counters accurately.
+        // Check transit activity and lower bounds for inbound and forwarding counters.
         assert(server_r.overlay_router()->fib_router().stats().forwarded_to_peer >= 1000);
         assert(server_a.stats().get("inbound>>>fwd-one>>>traffic>>>uplink") >=
                large_payload.size());
@@ -1202,8 +1183,8 @@ int main() {
     run_mesh_cycle();
     run_mesh_cycle();
     run_bgp_port_forward_e2e();
-    // Every TCP listener, link stream, landing socket, and BGP socket must close on `stop()`;
-    // only bounded one-time lazy `VlessRelayReactor` kqueue+pipe shards (<= 16 * 3 fds) remain.
+    // IP sockets must return to baseline. The descriptor limit separately
+    // allows for lazy relay pollers and their wake pipes.
     assert(wait_until([&] {
         return count_open_ip_sockets() <= baseline_ip_socks &&
                count_open_fds() <= baseline_fds + 20 * 3 + 4;

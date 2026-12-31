@@ -1,9 +1,8 @@
 #pragma once
 
-/// The protocol module contract. Every protocol repository exposes exactly one
-/// `const ProtocolModule& kerlico::modules::<name>()`. The server never includes
-/// protocol headers: it looks modules up by config alias in a ModuleRegistry
-/// and calls these factories. See docs/architecture.md §5.
+/// Each protocol exports const ProtocolModule& kerlico::modules::<name>().
+/// The server resolves configuration aliases through ModuleRegistry and
+/// invokes the selected factory. See docs/architecture.md §5.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/dns/dns.hpp"
@@ -24,17 +23,16 @@ namespace kerlico {
 
 using json = nlohmann::json;
 
-/// One account entry from a node's `users` / `clients` / `peers` array (or the
-/// top-level `users` array). `fields` keeps the raw object for protocol-specific keys.
+/// Node-level users take precedence over settings.users, settings.clients and
+/// settings.peers. The fields object retains protocol-specific account data.
 struct ModuleAccount {
     std::string email;
     std::string password;  // `password` or `pass`, when present
     json fields;
 };
 
-/// What a module needs to start one inbound node. All strings are already
-/// validated by ServerConfig; `settings` is the parsed node `settings` object
-/// (an empty object when absent).
+/// The server validates shared node fields. The inbound factory must validate
+/// protocol-specific settings and accounts. Missing settings become an empty object.
 struct InboundSpec {
     std::string tag;
     std::string protocol;  // the alias the node was configured with
@@ -45,7 +43,7 @@ struct InboundSpec {
     bool accounts_external{false};  // true when accounts came from a top-level `users` array
 };
 
-/// Dynamic user management for a running node (gRPC Users/Add, Users/Remove).
+/// User callbacks can borrow the running node. Stop dispatching them before node destruction.
 struct UserOps {
     std::function<bool(const std::string& email, const Settings& settings)> add;
     std::function<bool(const std::string& email)> remove;
@@ -59,7 +57,7 @@ public:
     virtual UserOps user_ops() { return {}; }
 };
 
-/// What a module needs to build one landing dialer.
+/// Landing settings may contain credentials. Keep them out of errors, logs and API responses.
 struct LandingSpec {
     std::string name;
     std::string protocol;  // the alias the endpoint was configured with
@@ -154,7 +152,8 @@ public:
     virtual void set_event_callback(std::function<void()> on_event) = 0;
 };
 
-/// An authenticated point-to-point router link carrying IPv4/IPv6 packets and a BGP channel.
+/// An authenticated router link carries IP packets and a BGP channel. A packet
+/// span is borrowed only for the duration of send_ip_packet or a sink callback.
 class PeerLink {
 public:
     using PacketSinkFn = std::function<void(std::span<const uint8_t> ip_packet)>;
@@ -249,7 +248,8 @@ private:
     UserOps ops_;
 };
 
-/// Config aliases → modules. Built once at startup from the generated module list.
+/// The registry borrows each ProtocolModule. Registered modules must outlive
+/// the registry and any server using it. Finish registration before concurrent lookups.
 class ModuleRegistry {
 public:
     void add(const ProtocolModule& module);
@@ -266,7 +266,7 @@ const ModuleRegistry& builtin_modules();
 
 namespace modjson {
 
-/// Small helpers every module uses to read loosely typed JSON settings.
+/// Protocol factories use these helpers to read loosely typed JSON settings.
 std::string str(const json& obj, const char* key, const char* alt = nullptr);
 bool has_str(const json& obj, const char* key);
 bool boolean(const json& obj, const char* key, bool fallback = false);
@@ -275,7 +275,8 @@ std::vector<std::string> split_list(const std::string& text);
 std::vector<std::string> str_list(const json& obj, const char* key, const char* alt = nullptr);
 bool split_host_port(const std::string& target, std::string& host, uint16_t& port);
 std::string strip_cidr_prefix(const std::string& ip_or_cidr);
-/// Returns `text` if it is inline PEM, else the contents of the file it names.
+/// Empty input and inline PEM pass through. A path must name a readable, nonempty
+/// regular file of at most 16 MiB. File validation and read failures throw std::runtime_error.
 std::string pem_or_file(const std::string& text);
 /// Reads `key` (or `alt_key`) from a Users/Add settings map.
 std::string setting(const Settings& s, const char* key, const char* alt_key = nullptr);

@@ -1,17 +1,6 @@
 #pragma once
 
-/// Reusable high-performance, zero-tree, low-residency C++20 data-plane
-/// containers shared across Kerlico protocol engines:
-///   - AlignedRawBuf: 64B-aligned byte buffer without std::vector's memset(0)
-///     zero-initialization tax.
-///   - SmallVec<T, InlineN>: Stack-inline uninitialized storage with rare heap
-///     spill (constructing empty executes a single `size_ = 0` store).
-///   - FlatHashMap<K, V, Hash, Eq>: Power-of-2 open-addressing flat hash map
-///     with automatic tombstone compaction (zero per-node malloc/free).
-///   - ContiguousByteRing: Power-of-2 byte ring exposing 2-span iovec views
-///     for zero-copy scatter/gather I/O and hysteresis shrink.
-///   - CompactWorkerPool: Bounded LIFO reusable 1 MiB-stack worker pool with
-///     deterministic shutdown join.
+/// Storage and worker utilities for protocol and SDK data paths.
 
 #include "socket_tune.hpp"
 
@@ -34,7 +23,9 @@
 
 namespace kerlico {
 
-// ----------- 1. 64B-Aligned Uninitialized Slab ------------------------------
+// AlignedRawBuf owns uninitialized 64-byte-aligned storage. Growth preserves
+// only the requested prefix (none by default). Shrinking to a smaller
+// allocation discards all contents. Reallocation invalidates data() pointers.
 
 class AlignedRawBuf {
 public:
@@ -117,7 +108,8 @@ private:
     size_t cap_{0};
 };
 
-// ----------- 2. Uninitialized Stack-Inline SmallVec -------------------------
+// SmallVec constructs only live elements in its inline storage. Growth beyond
+// InlineN relocates them to the heap and invalidates outstanding references.
 
 template <typename T, size_t InlineN>
 class SmallVec {
@@ -174,8 +166,8 @@ public:
             const size_t next_cap = compute_next_cap(cap_ + 1);
             auto* next_buf = static_cast<T*>(
                 ::operator new[](next_cap * sizeof(T), std::align_val_t{alignof(T)}));
-            // Construct the new element BEFORE moving/freeing old storage so
-            // self-aliasing calls like `v.push_back(v[0])` never read freed memory.
+            // Construct the new element first because args may refer to storage
+            // that relocation invalidates, as in v.push_back(v[0]).
             try {
                 new (static_cast<void*>(next_buf + size_)) T(std::forward<Args>(args)...);
             } catch (...) {
@@ -272,7 +264,9 @@ private:
     size_t cap_{InlineN};
 };
 
-// ----------- 3. Open-Addressing FlatHashMap ---------------------------------
+// FlatHashMap stores entries in a power-of-two array. A rehash invalidates
+// pointers returned by find() and try_emplace(). Even erasing a different
+// key can trigger rehashing when the map compacts tombstones.
 
 template <typename K, typename V, typename Hash = std::hash<K>,
           typename Eq = std::equal_to<K>>
@@ -581,7 +575,8 @@ private:
     [[no_unique_address]] Eq eq_{};
 };
 
-// ----------- 4. Power-of-2 Zero-Init ContiguousByteRing ---------------------
+// ContiguousByteRing uses a power-of-two capacity for wraparound. Its iovec
+// views borrow up to two ranges. Finish using them before mutating the ring.
 
 class ContiguousByteRing {
 public:
@@ -638,8 +633,8 @@ public:
             head_ = 0;
             size_ = 0;
             if (cap_ > 262144) {
-                // Oversized backpressure spike (> 256 KiB): reclaim immediately
-                // on empty drain so transient bursts never pin multi-MB slabs.
+                // Release large bursts on the first empty drain. Smaller rings
+                // shrink less often to avoid reallocating between nearby bursts.
                 shrink_to(32768);
                 idle_drains_ = 0;
             } else if (cap_ > 65536 && ++idle_drains_ >= 8) {
@@ -738,7 +733,10 @@ private:
     uint32_t idle_drains_{0};
 };
 
-// ----------- 5. Bounded LIFO Reusable 1 MiB-Stack Worker Pool ---------------
+// CompactWorkerPool bounds worker count and takes queued tasks in LIFO order.
+// Callers must bound the backlog separately. Shutdown discards queued work
+// and waits for running workers and concurrent thread creation. Captures
+// must release their resources even if the task body never runs.
 
 class CompactWorkerPool {
 public:
@@ -767,8 +765,8 @@ public:
                 ++spawning_;
                 spawn = true;
             } else {
-                // Use notify_all() (`pthread_cond_broadcast`) while holding mu_ to
-                // avoid glibc BZ #25847 lost wakeups and prevent cv_ UAF on shutdown.
+                // Broadcast under mu_ to avoid lost wakes on affected glibc
+                // versions (BZ #25847) and notification after teardown.
                 cv_.notify_all();
             }
         }
@@ -800,8 +798,8 @@ public:
                     threads_.push_back(std::move(t));
                     --spawning_;
                 } else {
-                    // shutdown() is waiting on `spawning_ == 0`; wake the new worker
-                    // and join it before releasing our `spawning_` hold.
+                    // Shutdown waits for spawning_ to reach zero. Keep this worker
+                    // counted until the submitting thread finishes joining it.
                     join_inline = true;
                     cv_.notify_all();
                 }
@@ -851,7 +849,6 @@ private:
                 cv_.wait(lock, [&]() { return stopping_ || !queue_.empty(); });
                 --idle_workers_;
                 if (stopping_ && queue_.empty()) return;
-                // LIFO pop keeps hot stack/L1 cache on the most recently woken worker.
                 task = std::move(queue_.back());
                 queue_.pop_back();
             }

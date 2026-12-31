@@ -1,7 +1,9 @@
 #include "kerlico/outbound/outbound.hpp"
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 using namespace kerlico;
 
@@ -51,7 +53,29 @@ private:
     std::string written_;
 };
 
+static void test_shared_counters() {
+    Stats stats;
+    const std::string user(400, 'x');
+    const std::string key = "user>>>" + user + ">>>traffic>>>uplink";
+    std::array<std::thread, 4> workers;
+    for (auto& worker : workers) {
+        worker = std::thread([&] {
+            for (int i = 0; i < 200; ++i) {
+                // More distinct bindings than the thread-local cache can hold.
+                auto handles = stats.bind(user, "node-" + std::to_string(i % 12), "landing");
+                handles.uplink[0]->fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    assert(stats.get(key) == 800);
+    const auto filtered = stats.snapshot("user>>>");
+    assert(filtered.size() == 2 && filtered.at(key) == 800);
+    assert(stats.snapshot().size() == 28);
+}
+
 int main() {
+    test_shared_counters();
     Stats stats;
     stats.add("user>>>alice>>>traffic>>>uplink", 12);
     stats.add("user>>>alice>>>traffic>>>uplink", 7);
@@ -82,16 +106,20 @@ int main() {
     auto missing = outbound.resolve_landing(std::string("nope"));
     assert(!missing.has_value());
 
-    // Snapshot never leaks internal metadata keys, and scoped Stats reuse works cleanly.
+    // A snapshot contains only user, node and exit counters.
     auto snap = stats.snapshot();
     assert(snap.size() == 6);
     assert(snap["user>>>alice>>>traffic>>>uplink"] == 24);
     assert(snap["outbound>>>native-v4>>>traffic>>>uplink"] == 5);
     assert(snap["inbound>>>node-a>>>traffic>>>uplink"] == 0);
 
+    TrafficCounters retained;
     for (int round = 0; round < 3; ++round) {
         Stats scoped;
         auto c1 = scoped.bind("u1", "n1", "native-v4");
+        assert(c1.uplink[0] != retained.uplink[0]);
+        if (round > 0) assert(retained.uplink[0]->load() == 25);
+        retained = c1;
         c1.uplink[0]->fetch_add(10);
         auto c2 = scoped.bind("u1", "n1", "native-v4");  // hits TLS MRU bind cache
         c2.uplink[0]->fetch_add(15);
@@ -169,6 +197,13 @@ int main() {
         check_route("v6cidr.test", "ep-cidr6");
         check_route("lanbox.test", "ep-priv");
         check_route("nomatch.test", "ep-default");
+        auto saved = routed.get_node_route("n-fast");
+        assert(saved && saved->rules.size() == nr.rules.size());
+        nr.rules.front().landing_name = "ep-domain";
+        routed.set_node_route("n-fast", nr);
+        check_route("exact.example.com", "ep-domain");
+        assert(saved->rules.front().landing_name == "ep-full");
+        routed.set_node_route("n-fast", std::move(*saved));
         // HTTP Host sniffing when destination is an IP literal:
         check_route("203.0.113.1", "ep-full",
                     "GET / HTTP/1.1\r\nHost: exact.example.com:8080\r\n\r\n");

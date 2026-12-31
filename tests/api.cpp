@@ -343,18 +343,17 @@ int main() {
     std::string error;
     const bool server_started = server.run(cfg, error);
     assert(server_started);
-    // Override mem-ep with an in-memory echo landing to test node rule splitting + per-endpoint stats.
+    // An in-memory landing isolates endpoint accounting from the native echo server.
     server.outbound().add_landing_endpoint(
         {"mem-ep", [](const Destination&) -> std::shared_ptr<InboundStream> {
              return std::make_shared<MemoryEchoStream>();
          }});
 
-    // 1. Before Users/Add, bob cannot authenticate.
+    // Authentication must fail until the API installs the account.
     const bool pre_add_ok = socks_auth_connect(
         socks_port, "direct.kerlico.test", echo_port, "bob", "pw123", "hello");
     assert(!pre_add_ok);
 
-    // 2. Dynamically add bob via gRPC /kerlico.Users/Add.
     std::vector<uint8_t> add_req;
     auto f1 = proto_str(1, "auth-node");
     auto f2 = proto_str(2, "bob@example");
@@ -374,7 +373,7 @@ int main() {
     auto [add_status, _] = grpc_call(api_port, "/kerlico.Users/Add", add_req);
     assert(add_status == "0");
 
-    // 3. Bob connects to direct.kerlico.test (native-v4 via standalone DNS) AND landed.kerlico.test (landing:mem-ep).
+    // The two hostnames select native IPv4 through standalone DNS and landing mem-ep.
     const bool ok_direct = socks_auth_connect(
         socks_port, "direct.kerlico.test", echo_port, "bob", "pw123", "native-payload");
     assert(ok_direct);
@@ -382,7 +381,7 @@ int main() {
         socks_port, "landed.kerlico.test", 443, "bob", "pw123", "landed-payload-123");
     assert(ok_landed);
 
-    // 4. Query traffic counters via gRPC /kerlico.Stats/Get and verify exact protobuf body.
+    // Compare the Stats/Get protobuf bytes, including the counter field number.
     std::string stat_key = "outbound>>>landing>>>endpoint>>>mem-ep>>>traffic>>>uplink";
     auto [st_status, st_body] =
         grpc_call(api_port, "/kerlico.Stats/Get", proto_str(1, stat_key));
@@ -410,7 +409,7 @@ int main() {
     assert(server.stats().get("outbound>>>native-v4>>>traffic>>>uplink") ==
            std::strlen("native-payload"));
 
-    // 5. Remove bob via gRPC /kerlico.Users/Remove; new connections fail, stats remain intact.
+    // Removal blocks new connections. Removing the same account again returns NOT_FOUND.
     std::vector<uint8_t> rem_req;
     rem_req.insert(rem_req.end(), f1.begin(), f1.end());
     rem_req.insert(rem_req.end(), f2.begin(), f2.end());
@@ -422,7 +421,7 @@ int main() {
     auto [rem_again, ___] = grpc_call(api_port, "/kerlico.Users/Remove", rem_req);
     assert(rem_again == "5");
 
-    // 6. Unknown method returns UNIMPLEMENTED (12).
+    // Configuration mutation is outside the API and returns UNIMPLEMENTED.
     auto [unk_status, ____] = grpc_call(api_port, "/kerlico.Config/Mutate", {});
     assert(unk_status == "12");
 

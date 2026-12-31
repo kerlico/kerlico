@@ -23,8 +23,6 @@
 
 namespace kerlico::bgp {
 
-// -------------------------------------------------------- MockRouteBackend ---
-
 MockRouteBackend::MockRouteBackend() = default;
 
 void MockRouteBackend::set_default_underlay_v4(std::string interface_name,
@@ -61,6 +59,16 @@ void MockRouteBackend::set_fail_add_for_prefix(const ip_stack::IpCidr& prefix, b
         fail_add_prefixes_.insert(canon);
     } else {
         fail_add_prefixes_.erase(canon);
+    }
+}
+
+void MockRouteBackend::set_fail_delete_for_prefix(const ip_stack::IpCidr& prefix, bool fail) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto canon = canonicalize_cidr(prefix);
+    if (fail) {
+        fail_delete_prefixes_.insert(canon);
+    } else {
+        fail_delete_prefixes_.erase(canon);
     }
 }
 
@@ -132,6 +140,10 @@ bool MockRouteBackend::delete_route(const OwnedRouteKey& route, std::string& err
     std::lock_guard<std::mutex> lock(mutex_);
     OwnedRouteKey norm = route;
     norm.prefix = canonicalize_cidr(norm.prefix);
+    if (fail_delete_prefixes_.contains(norm.prefix)) {
+        error = "mock route deletion failed";
+        return false;
+    }
 
     for (auto it = table_.begin(); it != table_.end(); ++it) {
         if (it->key == norm) {
@@ -142,8 +154,9 @@ bool MockRouteBackend::delete_route(const OwnedRouteKey& route, std::string& err
             return true;
         }
     }
-    error = "ESRCH: owned route not found in mock table";
-    return false;
+    // Native backends accept an already absent route as a successful removal.
+    error.clear();
+    return true;
 }
 
 bool MockRouteBackend::has_route(const OwnedRouteKey& key) const {
@@ -179,8 +192,6 @@ void MockRouteBackend::clear_recorded_ops() {
     std::lock_guard<std::mutex> lock(mutex_);
     ops_.clear();
 }
-
-// ------------------------------------------------- OS Kernel RouteBackend ---
 
 namespace {
 
@@ -826,8 +837,6 @@ std::shared_ptr<RouteBackend> create_os_route_backend(std::string& error) {
 #endif
 }
 
-// --------------------------------------------------------- KernelRouteSync ---
-
 KernelRouteSync::KernelRouteSync(std::shared_ptr<RouteBackend> backend,
                                  std::string tun_interface,
                                  uint32_t table,
@@ -841,7 +850,7 @@ KernelRouteSync::KernelRouteSync(std::shared_ptr<RouteBackend> backend,
 
 bool KernelRouteSync::set_protected_endpoints(const std::vector<ip_stack::IpAddr>& endpoints) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stopped_) return false;
+    if (state_ != State::Running) return false;
     std::vector<ip_stack::IpAddr> clean;
     std::set<ip_stack::IpAddr> seen;
     for (const auto& ep : endpoints) {
@@ -859,7 +868,7 @@ bool KernelRouteSync::set_protected_endpoints(const std::vector<ip_stack::IpAddr
 
 bool KernelRouteSync::reconcile(const std::vector<DesiredOverlayRoute>& desired_routes) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stopped_) return false;
+    if (state_ != State::Running) return false;
     last_desired_ = desired_routes;
     return reconcile_locked(desired_routes);
 }
@@ -945,8 +954,7 @@ bool KernelRouteSync::reconcile_locked(const std::vector<DesiredOverlayRoute>& d
         return desired_routes.empty();
     }
 
-    // 1. Reserve independent `/32` and `/128` underlay host routes for all protected endpoints
-    //    BEFORE installing any covering overlay routes.
+    // Reserve the more-specific host routes before installing covering prefixes.
     std::map<ip_stack::IpAddr, std::string> reservation_errors;
     for (const auto& ep : protected_endpoints_) {
         std::string err;
@@ -955,11 +963,8 @@ bool KernelRouteSync::reconcile_locked(const std::vector<DesiredOverlayRoute>& d
         }
     }
 
-    // 2. Build the validated set of eligible overlay routes:
-    //    - Must resolve to a peer (`resolves_to_peer == true`).
-    //    - Never point a host-gateway route into the TUN.
-    //    - Every protected endpoint covered by `prefix` must have a strictly more-specific
-    //      confirmed non-TUN underlay reservation; otherwise decline `prefix`!
+    // Every protected endpoint in a prefix needs a confirmed, more-specific
+    // route outside the TUN. A failed reservation excludes that prefix.
     std::set<OwnedRouteKey> approved_overlay;
     for (const auto& cand : desired_routes) {
         if (!cand.prefix.network.valid()) continue;
@@ -1033,19 +1038,8 @@ bool KernelRouteSync::reconcile_locked(const std::vector<DesiredOverlayRoute>& d
         approved_overlay.insert(std::move(key));
     }
 
-    // 3. Remove owned overlay routes that are no longer in `approved_overlay`
-    //    (including previously installed routes now declined after DNS endpoint refresh).
-    for (auto it = owned_overlay_.begin(); it != owned_overlay_.end();) {
-        if (approved_overlay.find(*it) == approved_overlay.end()) {
-            std::string del_err;
-            (void)backend_->delete_route(*it, del_err);
-            it = owned_overlay_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    const bool withdrawals_complete = withdraw_overlay_locked(approved_overlay);
 
-    // 4. Install newly approved overlay routes without overwriting pre-existing routes.
     for (const auto& key : approved_overlay) {
         if (owned_overlay_.find(key) != owned_overlay_.end()) continue;
         std::string add_err;
@@ -1056,43 +1050,77 @@ bool KernelRouteSync::reconcile_locked(const std::vector<DesiredOverlayRoute>& d
         }
     }
 
-    // 5. Retire owned underlay reservations for endpoints no longer in `protected_endpoints_`.
-    const std::set<ip_stack::IpAddr> active_eps(protected_endpoints_.begin(),
-                                                protected_endpoints_.end());
-    for (auto it = owned_underlay_by_ep_.begin(); it != owned_underlay_by_ep_.end();) {
-        if (active_eps.find(it->first) == active_eps.end()) {
-            std::string del_err;
-            (void)backend_->delete_route(it->second, del_err);
-            cached_underlay_paths_.erase(it->first);
-            it = owned_underlay_by_ep_.erase(it);
-        } else {
-            ++it;
-        }
+    // A covering route that failed to withdraw may still need its underlay path.
+    if (withdrawals_complete) {
+        release_underlay_locked({protected_endpoints_.begin(), protected_endpoints_.end()});
     }
-
     return failures_.empty();
 }
 
-void KernelRouteSync::stop() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (stopped_) return;
-    stopped_ = true;
-
-    if (backend_) {
-        // Remove covering overlay routes FIRST so protected endpoints never dip into the TUN.
-        for (const auto& key : owned_overlay_) {
-            std::string err;
-            (void)backend_->delete_route(key, err);
-        }
-        for (const auto& [ep, key] : owned_underlay_by_ep_) {
-            (void)ep;
-            std::string err;
-            (void)backend_->delete_route(key, err);
-        }
+bool KernelRouteSync::remove_owned_locked(const OwnedRouteKey& route) {
+    // Ordinary reconciliation retries on the next update. At TUN teardown
+    // each key gets one immediate retry while the interface still exists.
+    std::string error;
+    if (backend_->delete_route(route, error)) return true;
+    if (state_ == State::Finalized) {
+        error.clear();
+        if (backend_->delete_route(route, error)) return true;
     }
-    owned_overlay_.clear();
-    owned_underlay_by_ep_.clear();
-    cached_underlay_paths_.clear();
+    failures_.push_back({route.prefix, std::move(error)});
+    return false;
+}
+
+bool KernelRouteSync::withdraw_overlay_locked(const std::set<OwnedRouteKey>& keep) {
+    bool complete = true;
+    for (auto it = owned_overlay_.begin(); it != owned_overlay_.end();) {
+        if (keep.contains(*it)) {
+            ++it;
+            continue;
+        }
+        if (!remove_owned_locked(*it)) {
+            complete = false;
+            ++it;
+            continue;
+        }
+        it = owned_overlay_.erase(it);
+    }
+    return complete;
+}
+
+void KernelRouteSync::release_underlay_locked(const std::set<ip_stack::IpAddr>& keep) {
+    for (auto it = owned_underlay_by_ep_.begin(); it != owned_underlay_by_ep_.end();) {
+        if (keep.contains(it->first)) {
+            ++it;
+            continue;
+        }
+        if (!remove_owned_locked(it->second)) {
+            ++it;
+            continue;
+        }
+        cached_underlay_paths_.erase(it->first);
+        it = owned_underlay_by_ep_.erase(it);
+    }
+}
+
+void KernelRouteSync::stop() {
+    stop_impl(State::Stopped);
+}
+
+void KernelRouteSync::stop_before_tun_close() {
+    stop_impl(State::Finalized);
+}
+
+void KernelRouteSync::stop_impl(State target) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ == State::Finalized) return;
+    state_ = target;
+    failures_.clear();
+
+    // Keep the underlay bypasses if even one covering route could still exist.
+    if (backend_ && withdraw_overlay_locked({})) {
+        release_underlay_locked({});
+    }
+    if (owned_underlay_by_ep_.empty()) cached_underlay_paths_.clear();
 }
 
 std::set<OwnedRouteKey> KernelRouteSync::owned_overlay_routes() const {

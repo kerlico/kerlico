@@ -13,3 +13,6 @@ Work that spans more than one change or more than one repository gets a plan her
 | [2026-12-31 built-in TUN-bypassing BGP port forwarding](2026-12-31-bgp-port-forwarding.md) | done |
 | [2026-12-31 hitless 5ms peer-link reliability and multi-carrier erasure coding](2026-12-31-hitless-5ms-link-reliability.md) | done |
 | [2026-12-31 unified low-entropy polymorphic TCP carrier for Nitrogen](2026-12-31-low-entropy-nitrogen-protocol.md) | done |
+| [2027-01-01 agent instructions across Kerlico repositories](2027-01-01-agent-instructions.md) | done |
+| [2027-01-01 bilingual documentation and module boundaries](2027-01-01-bilingual-docs-and-modules.md) | done |
+| [2027-01-01 server and protocol release verification](2027-01-01-release-validation.md) | in progress |

@@ -1,5 +1,4 @@
-// Server assembly: a full config with two SOCKS nodes starts, relays traffic
-// through both, and per-node traffic counting works.
+// Exercise server assembly, independent node counters and protocol alias validation.
 
 #include "kerlico/server/server.hpp"
 
@@ -161,7 +160,7 @@ int main() {
     uint16_t plain_port = free_port();
     uint16_t auth_port = free_port();
 
-    // Two nodes on one server: noauth and password, calling standalone DNS by default.
+    // Both authentication modes share the standalone resolver.
     std::string config_text = R"({
       "dns": {
         "hosts": {
@@ -194,7 +193,6 @@ int main() {
     assert(server_started);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    // Both nodes relay independently, and domain requests invoke standalone DNS by default.
     const bool ok_plain = socks_connect_relay(plain_port, echo_port, "via plain");
     assert(ok_plain);
     const bool ok_dns = socks_connect_domain_relay(
@@ -232,8 +230,7 @@ int main() {
     assert(!broken_started);
     assert(error == "protocol not compiled: uncompiled-test");
 
-    // Classic Shadowsocks (`ss` / `shadowsocks`) inbound + landing assembly,
-    // and strict rejection of classic ciphers on `ss2022` nodes.
+    // Classic AEAD works for ss and shadowsocks in both roles. The ss2022 alias rejects it.
     {
         uint16_t ss_port = free_port();
         uint16_t socks_entry = free_port();
@@ -282,7 +279,6 @@ int main() {
                    "outbound>>>landing>>>endpoint>>>classic-ss>>>traffic>>>uplink") ==
                expected_ss_bytes);
 
-        // `ss2022` protocol must still reject classic AEAD ciphers.
         Server bad_ss2022;
         const bool bad_ss_started = bad_ss2022.run(R"({
           "inbounds": [{

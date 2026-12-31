@@ -1,11 +1,8 @@
 #pragma once
 
-/// gRPC management API over cleartext HTTP/2 + HPACK (docs/architecture.md §4.5).
-/// Exposes strictly three methods:
-///   - /kerlico.Users/Add
-///   - /kerlico.Users/Remove
-///   - /kerlico.Stats/Get
-/// Cannot modify landings, rules, DNS, or nodes, and never exposes credentials.
+/// Cleartext HTTP/2 management service with HPACK. Only /kerlico.Users/Add,
+/// /kerlico.Users/Remove and /kerlico.Stats/Get are available. Responses omit
+/// credentials. The API cannot reconfigure nodes, rules, DNS or landings.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/core/listener.hpp"
@@ -39,6 +36,8 @@ public:
     ~GrpcApiServer();
 
     bool start(const std::string& address, uint16_t port);
+    // Stop accepting before interrupting clients. Running callbacks finish
+    // before stop() returns, but a pending response may be lost.
     void stop();
     uint16_t bound_port() const { return bound_port_; }
 
