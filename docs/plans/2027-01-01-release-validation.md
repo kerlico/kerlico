@@ -1,6 +1,6 @@
 # Server and protocol release verification
 
-- Status: in progress
+- Status: done
 - Owner: Kerlico maintainers
 - Repositories: kerlico/kerlico, kerlico/anytls, kerlico/hysteria2, kerlico/mieru, kerlico/nitrogen, kerlico/openvpn, kerlico/shadowsocks, kerlico/socks, kerlico/vless, kerlico/wireguard
 
@@ -31,7 +31,7 @@ A release uses only merged commit IDs. Keep the protocol pins in a separate comm
 - [x] Review the management API, configuration, routing and protocol lifetimes. Exercise full and single-module targets against one SDK.
 - [x] Publish the first set of tags and verify the downloads.
 - [x] Review the first release, improve remaining ownership and failure paths, and repeat the tests.
-- [ ] Publish and verify the second set of tags.
+- [x] Publish and verify the second set of tags.
 
 ## Verification
 
@@ -48,6 +48,31 @@ On Linux, check out the published main tag and its submodules. Run `bash scripts
 
 ## Outcome
 
-[Kerlico v2.13.0](https://github.com/kerlico/kerlico/releases/tag/v2.13.0) and the nine protocol releases passed [native Linux checks](https://github.com/kerlico/kerlico/actions/runs/53038046652) on x86-64 and ARM64. The workflow checked 20 binaries and ran 36 example configurations. The macOS arm64 Release build passed 67 tests with the additional single-module targets and 39 across independent builds. The C++ builds with AddressSanitizer and UndefinedBehaviorSanitizer, and separately ThreadSanitizer, each passed 49 tests.
+The server release notes identify the SDK tree, every pinned protocol commit and the checksums for both Linux executables. Each protocol release also identifies its SDK revision.
 
-See [published releases](https://github.com/kerlico/kerlico/releases) for the final revisions, test results and asset checksums.
+| Repository | First release | Second release |
+| --- | --- | --- |
+| `kerlico/kerlico` | [v2.13.0](https://github.com/kerlico/kerlico/releases/tag/v2.13.0) | [v2.13.1](https://github.com/kerlico/kerlico/releases/tag/v2.13.1) |
+| `kerlico/socks` | [v1.1.1](https://github.com/kerlico/socks/releases/tag/v1.1.1) | [v1.1.2](https://github.com/kerlico/socks/releases/tag/v1.1.2) |
+| `kerlico/shadowsocks` | [v1.1.2](https://github.com/kerlico/shadowsocks/releases/tag/v1.1.2) | [v1.1.3](https://github.com/kerlico/shadowsocks/releases/tag/v1.1.3) |
+| `kerlico/anytls` | [v1.1.1](https://github.com/kerlico/anytls/releases/tag/v1.1.1) | [v1.1.2](https://github.com/kerlico/anytls/releases/tag/v1.1.2) |
+| `kerlico/mieru` | [v2.1.1](https://github.com/kerlico/mieru/releases/tag/v2.1.1) | [v2.1.2](https://github.com/kerlico/mieru/releases/tag/v2.1.2) |
+| `kerlico/hysteria2` | [v1.1.1](https://github.com/kerlico/hysteria2/releases/tag/v1.1.1) | [v1.1.2](https://github.com/kerlico/hysteria2/releases/tag/v1.1.2) |
+| `kerlico/vless` | [v2.1.1](https://github.com/kerlico/vless/releases/tag/v2.1.1) | [v2.1.2](https://github.com/kerlico/vless/releases/tag/v2.1.2) |
+| `kerlico/wireguard` | [v1.1.1](https://github.com/kerlico/wireguard/releases/tag/v1.1.1) | [v1.1.2](https://github.com/kerlico/wireguard/releases/tag/v1.1.2) |
+| `kerlico/openvpn` | [v1.1.1](https://github.com/kerlico/openvpn/releases/tag/v1.1.1) | [v1.1.2](https://github.com/kerlico/openvpn/releases/tag/v1.1.2) |
+| `kerlico/nitrogen` | [v2.0.1](https://github.com/kerlico/nitrogen/releases/tag/v2.0.1) | [v2.0.2](https://github.com/kerlico/nitrogen/releases/tag/v2.0.2) |
+
+Native [v2.13.0](https://github.com/kerlico/kerlico/actions/runs/53038046652) and [v2.13.1](https://github.com/kerlico/kerlico/actions/runs/53042683417) checks downloaded and ran all ten servers on Linux x86-64 and ARM64. Each run verified 20 checksums and version strings and performed 36 configuration checks.
+
+| macOS arm64 verification | v2.13.0 | v2.13.1 |
+| --- | ---: | ---: |
+| Release with the pinned modules | 49/49 | 49/49 |
+| Release with nine additional single-module binaries | 67/67 | 67/67 |
+| Independent standalone builds | 39/39 | 39/39 |
+| C++ AddressSanitizer and UndefinedBehaviorSanitizer | 49/49 | 49/49 |
+| C++ ThreadSanitizer | 49/49 | 49/49 |
+
+The first release separated SDK responsibilities and module lifetimes. Its regressions cover policy selection, route deletion, DNS cache lifetimes and management callbacks. The second release covers forwarding after resolver failures, late resets after connection retirement, descriptor ownership, dual-stack lease capacity and worker startup rollback. The [architecture](../architecture.md) and [protocol designs](../README.md#protocol-designs) describe the resulting behavior.
+
+The v2.13.1 review also compiled 114 project headers in isolation and ran all 67 test invocations under macOS `leaks --atExit`. The tool reported zero leaks, subject to its process inspection restrictions.
