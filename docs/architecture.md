@@ -13,7 +13,7 @@ The Kerlico server is a multi-protocol proxy server:
 - One process runs multiple inbound nodes at once (same or different protocols, different ports and credentials); each node can have its own routing rules and default exit.
 - A unified outbound module does all the dialing.
 - Multiple landings (multiple upstream exit nodes) with automatic failover (no load balancing).
-- Optional authenticated router-to-router peer links (`links`), Multiprotocol BGP Layer-3 overlay routing (`bgp`) over a single host `TUN`, unprivileged user-space transit, or built-in user-space egress termination (`bgp.egress`), proxy-to-overlay bridging (`"outbound": "overlay"`), and multiplexed single / multi / range host port forwarding (`forwards`) across the BGP cluster without nested proxies.
+- Optional authenticated router-to-router peer links (`links`), Multiprotocol BGP Layer-3 autonomous-system routing (`bgp`) across Tier 1 / Tier 2 / downstream hierarchies (pure user-space transit or a secondary host `TUN` interface without hijacking the host default route), and built-in TUN-bypassing host port forwarding (`forwards`) across the BGP network.
 - A gRPC management API (add/remove users, traffic statistics).
 
 ### 1.1 Supported protocol combinations (server inbound / landing)
@@ -342,6 +342,33 @@ Joining the accept thread prevents new workers from starting. The API serializes
 ### 4.6 MP-BGP overlay routing and RFC 9234 peering roles (`sdk/kerlico/bgp`)
 
 `OverlayRouter` coordinates `BgpEngine`, lock-free `FibSnapshot` / `FibRouter`, `TunDevice` (`MemoryTunDevice` when `bgp.tun.enabled` is `false`, `/dev/net/tun` on Linux, `utun` on macOS), and `KernelRouteSync` (`NETLINK_ROUTE` / `PF_ROUTE`), completely separate from proxy node `OutboundChoice` rules.
+
+#### Parallel routed Internet model, `TUN` roles, and ASN planning
+
+The `bgp` subsystem builds a hierarchical Layer-3 autonomous-system network modeled on the public Internet (`Tier 1` settlement-free peers, `Tier 2` transit providers, and downstream `Customer` ASes), not a flat Layer-2 virtual switch or a full-tunnel client VPN. Each autonomous system originates its own IPv4 and/or IPv6 prefixes (`bgp.networks`, typically allocated from `RFC 1918` `10.0.0.0/8`, `172.16.0.0/12`, or `RFC 4193` `fc00::/7`). Inside this BGP network, each node's assigned overlay IP functions like a public IP on a parallel Internet: any attached host can reach any other host directly by `<overlay-ip>:<port>` across multi-hop inter-AS paths selected by BGP (`LOCAL_PREF`, `AS_PATH`, `RFC 7311` `AIGP`, `MED`, and `bgp.maxPaths` HRW `ECMP`).
+
+```mermaid
+flowchart LR
+    EXT["External Client<br/>Public Internet"] -->|"host port<br/>(forwards)"| EA["Edge AS 65201<br/>10.1.0.1<br/>tun: true or false"]
+    EA -->|"customer to provider"| T1A["Domestic Tier 1<br/>AS 65001<br/>tun.enabled: false"]
+    T1A <-->|"RFC 9234 peer"| T1B["Overseas Tier 1<br/>AS 65002<br/>tun.enabled: false"]
+    T1B -->|"provider to customer"| EB["Edge + Workload AS 65202<br/>10.99.0.1 (kerlico0)<br/>mieru / ss / apps"]
+```
+
+Transit routers forward packets across `PeerLink` hops exclusively in user space, while edge autonomous systems attach `kerlico0` (`bgp.tun.enabled: true`) as a secondary interface alongside the host's primary NIC (`eth0`) so local applications and `kerlico-server` inbound nodes can bind or dial `<overlay-ip>:<port>` directly without touching the host's public default route.
+
+- **Secondary interface (`kerlico0`) vs host underlay (`eth0`)**: enabling `bgp.tun.enabled` never hijacks `0.0.0.0/0` or `::/0`. The host's physical interface continues carrying SSH, normal public Internet traffic, and `PeerLink` underlay connections. `KernelRouteSync` installs kernel routes toward `kerlico0` only for prefixes authorized by `allowInPrefixes` and learned over BGP, while pinning underlay peer, `p2pAssist`, and `mappedEndpoints` host routes to the physical gateway.
+- **Node roles and `bgp.tun.enabled` selection**:
+
+| Node role | `bgp.tun.enabled` | Data-plane path and host requirements |
+|---|---|---|
+| Pure backbone / transit router (`Tier 1` / `Tier 2` transit AS) | `false` | Forwards transit packets solely in user space (`PeerLink` <-> `FibRouter` <-> `PeerLink`). Opens no `/dev/net/tun` descriptor, writes no kernel routes, and bypasses host firewall chains. |
+| Port-forward entry router (`forwards` only) | `false` (or `true`) | `PortForwardManager` + `OverlayForwardClientTun` (`UserSpaceStack`) inject and consume tracked TCP/UDP flows directly in `FibRouter` without an OS `TUN` on the entry host (sourcing packets from `bgp.tun.addresses` or `bgp.routerId` inside `bgp.networks`). |
+| Overlay host or combined AS + workload server | `true` | Allocates `kerlico0` (`utun` on macOS) with the AS's overlay IP(s). Transit traffic for downstream ASes still stays in user space (`FibRouter` -> `PeerLink`) without crossing `kerlico0`; packets addressed to this host's own overlay IP enter `kerlico0` so local services (including `mieru`, `ss2022`, `vless` inbound `nodes` in the same `kerlico-server` process, SSH, or databases) communicate directly via `<overlay-ip>:<port>`. |
+
+- **Autonomous System Number (`bgp.asn`) allocation**: `kerlico-bgp` implements 4-octet ASNs (`RFC 6793`, `1..4294967295`). Deployments allocate ASNs internally from IETF private ranges — `64512..65534` (2-octet) or `4200000000..4294967294` (4-octet) — without external registry registration.
+  - **One private ASN per router or administrative domain (eBGP-first, recommended)**: assigning distinct private ASNs across tiers (for example `65001..65009` or `420001xxxx` for `Tier 1` peers, `65100..65199` or `420002xxxx` for `Tier 2` transit providers, and `65200+` or `420003xxxx` for downstream/workload ASes) activates `AS_PATH` loop detection, hop-count tie-breaking, and `RFC 9234` valley-free role enforcement (`provider`, `customer`, `peer`) out of the box without iBGP split-horizon reflection.
+  - **Shared ASN within one domain (iBGP)**: multiple routers belonging to the same operator tier may also share one `bgp.asn`, exchanging routes over iBGP directly or through a route reflector (`routeReflectorClient: true`).
 
 ```mermaid
 flowchart LR
