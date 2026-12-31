@@ -198,6 +198,7 @@ struct NodeRoute {
 class Outbound {
 public:
     Outbound();
+    ~Outbound();
 
     // --- standalone DNS module integration (invoked by default for nodes) ---
     void set_dns(std::shared_ptr<DnsResolver> resolver);
@@ -205,8 +206,9 @@ public:
 
     // --- post-rule private-IP guard (docs/architecture.md §2.3 & §4.2) ---
     // When enabled, private/loopback/link-local destinations routed to Landing
-    // or Warp are overridden to the matching Native exit. Defaults to false on
-    // bare Outbound instances so loopback landing unit tests remain unaffected.
+    // or Warp are rejected so remote proxy clients cannot pivot to local host
+    // listeners or leak private targets upstream. Defaults to false on bare
+    // Outbound instances so loopback landing unit tests remain unaffected.
     void set_bypass_private_ip(bool enabled);
     bool bypass_private_ip() const;
 
@@ -276,21 +278,32 @@ private:
                      std::optional<std::string>& landing_name) const;
     bool try_sniff_flow(Handoff& flow, bool& connect_already_reported,
                         std::optional<std::string>& rule_host) const;
+    struct DnsHookState;
+    std::optional<std::vector<LandingEndpoint>> resolve_landing_endpoints(
+        const std::optional<std::string>& name) const;
     bool dial_native(const Destination& destination, Handoff& flow, Exit exit,
                      TrafficCounters& counters, const DnsResolver& resolver,
                      std::optional<ResolvedAddresses>& resolved_cache,
-                     bool connect_already_reported) const;
-    bool dial_landing(const LandingSelection& selection, Handoff& flow, TrafficCounters& counters,
-                      Stats& stats, const Destination& destination,
+                     bool connect_already_reported,
+                     const std::function<void()>& on_dial_succeeded = {},
+                     bool* relay_failed_out = nullptr,
+                     std::chrono::steady_clock::time_point* last_activity_out = nullptr) const;
+    bool dial_landing(const std::vector<LandingEndpoint>& endpoints, Handoff& flow,
+                      TrafficCounters& counters, Stats& stats, const Destination& destination,
                       bool connect_already_reported,
-                      std::string* chosen_endpoint_out = nullptr) const;
+                      std::string* chosen_endpoint_out = nullptr,
+                      const std::function<void(const std::string&)>& on_dial_succeeded = {},
+                      bool* relay_failed_out = nullptr,
+                      std::chrono::steady_clock::time_point* last_activity_out = nullptr) const;
 
     struct UdpSessionEntry {
         Exit exit{Exit::NativeV4};
+        std::optional<std::string> requested_landing;
         std::optional<std::string> pinned_landing_endpoint;
         std::chrono::steady_clock::time_point last_used;
     };
 
+    std::shared_ptr<DnsHookState> dns_hook_state_;
     mutable std::mutex dns_mutex_;
     std::shared_ptr<DnsResolver> dns_;
 
@@ -298,7 +311,8 @@ private:
     std::unordered_map<std::string, NodeRoute> node_routes_;
 
     mutable std::mutex landing_mutex_;
-    std::map<std::string, LandingEndpoint> endpoints_;
+    std::map<std::string, std::unique_ptr<LandingEndpoint>> endpoints_;
+    std::vector<std::unique_ptr<LandingEndpoint>> retired_endpoints_;
     std::map<std::string, LandingPolicy> policies_;
     std::optional<std::string> default_policy_;
 

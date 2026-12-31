@@ -267,7 +267,7 @@ int main() {
         assert(failed.stream == nullptr && err == "direct link dial failed");
     }
 
-    // 5. dial_landing_stream skips private_ip_native_override while preserving node bypass!
+    // 5. dial_landing_stream skips private-IP SSRF guard while preserving node rejection!
     {
         Outbound outbound;
         outbound.set_bypass_private_ip(true);
@@ -281,7 +281,7 @@ int main() {
         outbound.add_landing_policy({"mesh-pool", {"site-a"}});
         outbound.set_default_landing_policy("mesh-pool");
 
-        // Regular node flow to 127.0.0.1:1 MUST still bypass the landing to Native!
+        // Regular node flow to 127.0.0.1:1 MUST be rejected without dialing the landing!
         {
             auto user = std::make_shared<UserProbeStream>();
             Handoff flow{"proxy-node", "u1", Destination{"127.0.0.1", 1, Transport::Tcp}, user};
@@ -793,6 +793,201 @@ int main() {
             assert(coord_cd.stats().attempts == 2);
             assert(coord_cd.stats().cooldown_skips == 1);
             assert(coord_cd.stats().fallback_dials == 3);
+        }
+
+        // (j) IPv6-only `P2pAssistServer` (`listen: "::1"`) + `P2pPunchCoordinator` with IPv6
+        //     `bind_address = "::1"` (no silent fallback to `0.0.0.0`), 256-slot unauthenticated
+        //     idle DoS eviction, replay rejection, and concurrent `init()` / destructor safety!
+        if (host_has_ipv6) {
+            P2pAssistConfig v6_assist;
+            v6_assist.enabled = true;
+            v6_assist.listen = "::1";
+            v6_assist.port = 0;
+            v6_assist.secret_file = good_path;
+            v6_assist.dual_stack = false;
+            P2pAssistServer v6_broker(v6_assist);
+            assert(v6_broker.start(err));
+            const uint16_t v6_bport = v6_broker.bound_port();
+            assert(v6_bport > 0);
+
+            // Verify IPv4 127.0.0.1 is NOT bound on `listen: "::1"`:
+            {
+                int probe4 = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(probe4 >= 0);
+                sockaddr_in sin4{};
+                sin4.sin_family = AF_INET;
+                sin4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sin4.sin_port = htons(v6_bport);
+                assert(::connect(probe4, reinterpret_cast<sockaddr*>(&sin4), sizeof(sin4)) != 0);
+                ::close(probe4);
+            }
+
+            LinkP2pConfig v6_cfg_a;
+            v6_cfg_a.enabled = true;
+            v6_cfg_a.assist_address = "::1";
+            v6_cfg_a.assist_port = v6_bport;
+            v6_cfg_a.secret_file = good_path;
+            v6_cfg_a.rendezvous_id_hex = "99887766554433221100ffeeddccbbaa";
+            v6_cfg_a.bind_address = "::1";
+            v6_cfg_a.punch_timeout_ms = 3000;
+
+            P2pPunchCoordinator v6_coord_a(v6_cfg_a, P2pPunchRole::Dial);
+            // Invalid `bind_address` or IPv6 `bind_address` with `enable_ipv6 = false`
+            // must fail `init()` cleanly rather than silently falling back to `0.0.0.0`:
+            {
+                LinkP2pConfig bad_bind = v6_cfg_a;
+                bad_bind.bind_address = "invalid-bind-host";
+                P2pPunchCoordinator c_bad1(bad_bind, P2pPunchRole::Dial);
+                std::string berr;
+                assert(!c_bad1.init(berr) && !berr.empty());
+
+                LinkP2pConfig v6_disabled = v6_cfg_a;
+                v6_disabled.enable_ipv6 = false;
+                P2pPunchCoordinator c_bad2(v6_disabled, P2pPunchRole::Dial);
+                assert(!c_bad2.init(berr) && !berr.empty());
+            }
+            // Concurrent lazy `init()` across threads must be race-free:
+            {
+                std::vector<std::thread> init_thrs;
+                for (int i = 0; i < 4; ++i) {
+                    init_thrs.emplace_back([&]() {
+                        std::string ierr;
+                        assert(v6_coord_a.init(ierr));
+                    });
+                }
+                for (auto& t : init_thrs) t.join();
+            }
+
+            // Open 260 idle unauthenticated TCP connections (> 256 cap) and verify legitimate
+            // `probe_external_endpoint` still succeeds immediately via FIFO idle eviction!
+            {
+                std::vector<int> idle_fds;
+                idle_fds.reserve(260);
+                sockaddr_in6 bsin6{};
+                bsin6.sin6_family = AF_INET6;
+                bsin6.sin6_addr = in6addr_loopback;
+                bsin6.sin6_port = htons(v6_bport);
+                for (int i = 0; i < 260; ++i) {
+                    int s = ::socket(AF_INET6, SOCK_STREAM, 0);
+                    if (s >= 0) {
+                        (void)::fcntl(s, F_SETFL, O_NONBLOCK);
+                        (void)::connect(s, reinterpret_cast<sockaddr*>(&bsin6), sizeof(bsin6));
+                        idle_fds.push_back(s);
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                auto obs6 = v6_coord_a.probe_external_endpoint(err);
+                for (int s : idle_fds) ::close(s);
+                assert(obs6.has_value() && obs6->address == "::1" && obs6->port > 0);
+            }
+
+            // Full hole-punch stream pairing with `bind_address = "::1"`:
+            P2pPunchCoordinator v6_coord_b(v6_cfg_a, P2pPunchRole::Listen);
+            std::shared_ptr<InboundStream> v6_acc;
+            std::thread v6_lthr([&]() {
+                std::string lerr;
+                v6_acc = v6_coord_b.accept_stream(lerr);
+            });
+            DialedLinkStream v6_dial = v6_coord_a.dial_stream(derr);
+            v6_lthr.join();
+            assert(v6_dial.stream != nullptr && v6_acc != nullptr);
+            auto* v6_raw = dynamic_cast<RawTcpStream*>(v6_dial.stream.get());
+            assert(v6_raw != nullptr);
+            sockaddr_storage v6_lss{};
+            socklen_t v6_llen = sizeof(v6_lss);
+            assert(::getsockname(v6_raw->raw_fd(), reinterpret_cast<sockaddr*>(&v6_lss),
+                                 &v6_llen) == 0);
+            assert(v6_lss.ss_family == AF_INET6);
+            v6_dial.stream.reset();
+            v6_acc.reset();
+
+            // Replay filter verification: capture one valid 752-byte KP2R ProbeOnly frame,
+            // forward it once (accepted), then replay the exact 752 bytes (rejected!).
+            {
+                LoopbackServer capture_proxy(AF_INET6);
+                assert(capture_proxy.listen_fd >= 0);
+                std::vector<uint8_t> captured_kp2r;
+                std::thread proxy_thr([&]() {
+                    int cfd = ::accept(capture_proxy.listen_fd, nullptr, nullptr);
+                    if (cfd < 0) return;
+                    captured_kp2r.resize(752);
+                    size_t got = 0;
+                    while (got < 752) {
+                        ssize_t n = ::recv(cfd, captured_kp2r.data() + got, 752 - got, 0);
+                        if (n <= 0) break;
+                        got += static_cast<size_t>(n);
+                    }
+                    int ufd = ::socket(AF_INET6, SOCK_STREAM, 0);
+                    sockaddr_in6 usin6{};
+                    usin6.sin6_family = AF_INET6;
+                    usin6.sin6_addr = in6addr_loopback;
+                    usin6.sin6_port = htons(v6_bport);
+                    if (got == 752 && ufd >= 0 &&
+                        ::connect(ufd, reinterpret_cast<sockaddr*>(&usin6), sizeof(usin6)) == 0) {
+                        (void)::send(ufd, captured_kp2r.data(), 752, 0);
+                        uint8_t resp_buf[800];
+                        size_t rgot = 0;
+                        while (rgot < sizeof(resp_buf)) {
+                            ssize_t rn = ::recv(ufd, resp_buf + rgot, sizeof(resp_buf) - rgot, 0);
+                            if (rn <= 0) break;
+                            rgot += static_cast<size_t>(rn);
+                        }
+                        if (rgot == sizeof(resp_buf)) {
+                            (void)::send(cfd, resp_buf, rgot, 0);
+                        }
+                    }
+                    if (ufd >= 0) ::close(ufd);
+                    ::close(cfd);
+                });
+
+                LinkP2pConfig cap_cfg = v6_cfg_a;
+                cap_cfg.assist_port = capture_proxy.port;
+                P2pPunchCoordinator cap_coord(cap_cfg, P2pPunchRole::Dial);
+                assert(cap_coord.probe_external_endpoint(err).has_value());
+                proxy_thr.join();
+                assert(captured_kp2r.size() == 752);
+
+                const uint64_t before_replays = v6_broker.stats().replay_rejects;
+                int rep_fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+                assert(rep_fd >= 0);
+                sockaddr_in6 bsin6{};
+                bsin6.sin6_family = AF_INET6;
+                bsin6.sin6_addr = in6addr_loopback;
+                bsin6.sin6_port = htons(v6_bport);
+                assert(::connect(rep_fd, reinterpret_cast<sockaddr*>(&bsin6), sizeof(bsin6)) == 0);
+                assert(::send(rep_fd, captured_kp2r.data(), 752, 0) == 752);
+                uint8_t eof_probe = 0;
+                assert(::recv(rep_fd, &eof_probe, 1, 0) == 0);
+                ::close(rep_fd);
+                assert(v6_broker.stats().replay_rejects == before_replays + 1);
+            }
+
+            // `~P2pPunchCoordinator()` waits safely for active `accept_stream()` callers
+            // before closing FDs and cleansing `secret_`:
+            {
+                LinkP2pConfig wait_cfg = v6_cfg_a;
+                wait_cfg.rendezvous_id_hex = "1234567890abcdef1234567890abcdef";
+                auto live_coord =
+                    std::make_unique<P2pPunchCoordinator>(wait_cfg, P2pPunchRole::Listen);
+                std::atomic<bool> waiter_started{false};
+                std::atomic<bool> waiter_exited{false};
+                std::thread waiter([raw_ptr = live_coord.get(), &waiter_started, &waiter_exited]() {
+                    waiter_started.store(true, std::memory_order_release);
+                    std::string werr;
+                    auto s = raw_ptr->accept_stream(werr);
+                    assert(s == nullptr);
+                    waiter_exited.store(true, std::memory_order_release);
+                });
+                while (!waiter_started.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                live_coord.reset();
+                assert(waiter_exited.load(std::memory_order_acquire));
+                waiter.join();
+            }
+
+            v6_broker.stop();
         }
 
         ::unlink(good_path.c_str());

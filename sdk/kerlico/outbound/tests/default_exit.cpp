@@ -139,6 +139,61 @@ int main() {
         assert(stream->reported && !stream->connected);
     }
 
+    // Cloud metadata IMDS (`169.254.169.254`, `::ffff:169.254.169.254`, `fd00:ec2::254`)
+    // must ALWAYS be blocked on Default, NativeV4/V6, and Landing, including via DNS rebinding.
+    {
+        std::string dns_err;
+        auto dns_cfg = DnsConfig::parse(R"({
+          "hosts": {
+            "imds-v4.rebind.test": "169.254.169.254",
+            "imds-v6.rebind.test": "fd00:ec2::254",
+            "imds-mapped.rebind.test": "::ffff:169.254.169.254",
+            "imds-mixed.rebind.test": ["127.0.0.1", "169.254.169.254"]
+          }
+        })", dns_err);
+        assert(dns_cfg.has_value());
+
+        int land_dials = 0;
+        Outbound guarded;
+        guarded.set_dns(std::make_shared<DnsResolver>(*dns_cfg));
+        guarded.add_landing_endpoint({"ep", [&](const Destination&) -> std::shared_ptr<InboundStream> {
+            ++land_dials;
+            return std::make_shared<ReportingStream>();
+        }});
+        guarded.add_landing_policy({"pool", {"ep"}});
+        guarded.set_default_landing_policy("pool");
+
+        const char* imds_targets[] = {
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fd00:ec2::254",
+            "[fd00:ec2::254]",
+            "imds-v4.rebind.test",
+            "imds-v6.rebind.test",
+            "imds-mapped.rebind.test",
+            "imds-mixed.rebind.test",
+        };
+        for (const char* host : imds_targets) {
+            for (OutboundChoice choice :
+                 {OutboundChoice::Default, OutboundChoice::NativeV4, OutboundChoice::NativeV6}) {
+                auto st = std::make_shared<ReportingStream>();
+                Handoff flow{"node", "alice", Destination{host, 80, Transport::Tcp}, st};
+                assert(!guarded.dispatch(std::move(flow), {}, choice, stats, std::nullopt));
+                assert(st->reported && !st->connected);
+            }
+        }
+
+        // Literal IMDS targets are also rejected on Landing even when bypass_private_ip is false.
+        for (const char* host : {"169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"}) {
+            auto st = std::make_shared<ReportingStream>();
+            Handoff flow{"node", "alice", Destination{host, 80, Transport::Tcp}, st};
+            assert(!guarded.dispatch(std::move(flow), {}, OutboundChoice::Landing, stats,
+                                     std::nullopt));
+            assert(st->reported && !st->connected);
+            assert(land_dials == 0);
+        }
+    }
+
     std::printf("default exit selection tests ok\n");
     return 0;
 }
