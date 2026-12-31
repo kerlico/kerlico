@@ -2649,14 +2649,26 @@ void test_rfc7911_add_path_and_multi_peer_ecmp() {
                    snaps[0].accepted_prefixes_v4 >= 2;
         }));
 
-        // (b) Verify Edge installs 2 equal-cost ECMP legs (`to-up1` and `to-up2`) for `10.77.0.0/16`:
+        // (b) Verify Edge installs 2 equal-cost ECMP legs (`to-up1` and `to-up2`) for `10.77.0.0/16`
+        //     and both Up1 and Up2 have published `10.88.0.0/24` into their live `FibSnapshot`
+        //     (including ingress source-prefix validation) before injecting data packets:
         assert(wait_until([&] {
+            bool edge_rib_ok = false;
             for (const auto& e : r_edge.engine()->loc_rib_snapshot()) {
-                if (e.prefix == must_cidr("10.77.0.0/16")) {
-                    return e.ecmp_links.size() == 2;
+                if (e.prefix == must_cidr("10.77.0.0/16") && e.ecmp_links.size() == 2) {
+                    edge_rib_ok = true;
+                    break;
                 }
             }
-            return false;
+            if (!edge_rib_ok) return false;
+            const auto f_edge = r_edge.current_fib();
+            const auto f_up1 = r_up1.current_fib();
+            const auto f_up2 = r_up2.current_fib();
+            if (!f_edge || !f_up1 || !f_up2) return false;
+            const auto* re = f_edge->lookup(must_ip("10.77.1.50"));
+            const auto* r1 = f_up1->lookup(must_ip("10.88.0.10"));
+            const auto* r2 = f_up2->lookup(must_ip("10.88.0.10"));
+            return re != nullptr && re->ecmp_legs.size() == 2 && r1 != nullptr && r2 != nullptr;
         }));
 
         // Send 64 distinct UDP 5-tuple flows from Edge TUN -> `10.77.1.50` and verify HRW ECMP
