@@ -3,7 +3,10 @@
 
 #include "lshpack.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <netinet/in.h>
@@ -18,6 +21,9 @@ namespace kerlico {
 
 namespace {
 
+using SteadyClock = std::chrono::steady_clock;
+using TimePoint = SteadyClock::time_point;
+
 constexpr char kH2Preface[24] = {'P', 'R', 'I', ' ', '*', ' ', 'H', 'T',
                                  'T', 'P', '/', '2', '.', '0', '\r', '\n',
                                  '\r', '\n', 'S', 'M', '\r', '\n', '\r', '\n'};
@@ -26,7 +32,19 @@ constexpr size_t kMaxFrameSize = 16384;
 constexpr size_t kMaxMessageSize = 1024 * 1024;
 constexpr size_t kMaxHeadersSize = 64 * 1024;
 constexpr size_t kMaxStreams = 64;
+constexpr size_t kMaxBlockedSendingStreams = 8;
+constexpr size_t kMaxNoProgressFrames = 128;
+constexpr size_t kMaxContinuationFrames = 16;
+constexpr size_t kMaxEmptyDataFramesPerStream = 8;
 constexpr int64_t kInitialWindow = 65535;
+constexpr int64_t kMaxFlowControlWindow = 0x7FFFFFFFLL;
+
+constexpr auto kHandshakeTimeout = std::chrono::seconds(10);
+constexpr auto kConnectionIdleTimeout = std::chrono::seconds(30);
+constexpr auto kFrameCompleteTimeout = std::chrono::seconds(5);
+constexpr auto kStreamRequestTimeout = std::chrono::seconds(15);
+constexpr auto kStreamZeroWindowTimeout = std::chrono::seconds(5);
+constexpr auto kWriteTimeout = std::chrono::seconds(10);
 
 void set_socket_opts(int fd) {
     kerlico::tune_tcp_socket(fd);
@@ -40,25 +58,84 @@ int send_flags() {
 #endif
 }
 
-bool read_exact(int fd, uint8_t* out, size_t len, int timeout_ms = 30000) {
+int remaining_timeout_ms(TimePoint deadline) noexcept {
+    const auto now = SteadyClock::now();
+    if (now >= deadline) return 0;
+    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    return static_cast<int>(std::clamp<int64_t>(rem, 1, 30000));
+}
+
+bool read_exact(int fd, int stop_fd, uint8_t* out, size_t len, TimePoint deadline,
+                std::optional<std::chrono::milliseconds> after_first_byte_cap = std::nullopt) {
     size_t got = 0;
+    bool clamped = false;
     while (got < len) {
-        pollfd pfd{fd, POLLIN, 0};
-        if (::poll(&pfd, 1, timeout_ms) <= 0) return false;
+        const int wait_ms = remaining_timeout_ms(deadline);
+        if (wait_ms <= 0) return false;
+        pollfd pfds[2] = {
+            {fd, POLLIN, 0},
+            {stop_fd, POLLIN, 0},
+        };
+        const nfds_t nfds = (stop_fd >= 0) ? 2 : 1;
+        const int prc = ::poll(pfds, nfds, wait_ms);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (prc == 0) return false;
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            return false;
+        }
+        if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+            if ((pfds[0].revents & POLLNVAL) != 0) return false;
+            continue;
+        }
         ssize_t n = ::recv(fd, out + got, len - got, 0);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         got += static_cast<size_t>(n);
+        if (!clamped && after_first_byte_cap.has_value()) {
+            clamped = true;
+            const TimePoint frame_cap = SteadyClock::now() + *after_first_byte_cap;
+            if (frame_cap < deadline) deadline = frame_cap;
+        }
     }
     return true;
 }
 
-bool write_all(int fd, const uint8_t* data, size_t len, int timeout_ms = 30000) {
+bool write_all(int fd, int stop_fd, const uint8_t* data, size_t len, TimePoint deadline) {
     size_t sent = 0;
     while (sent < len) {
-        pollfd pfd{fd, POLLOUT, 0};
-        if (::poll(&pfd, 1, timeout_ms) <= 0) return false;
+        const int wait_ms = remaining_timeout_ms(deadline);
+        if (wait_ms <= 0) return false;
+        pollfd pfds[2] = {
+            {fd, POLLOUT, 0},
+            {stop_fd, POLLIN, 0},
+        };
+        const nfds_t nfds = (stop_fd >= 0) ? 2 : 1;
+        const int prc = ::poll(pfds, nfds, wait_ms);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (prc == 0) return false;
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            return false;
+        }
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
+            (pfds[0].revents & POLLOUT) == 0) {
+            return false;
+        }
+        if ((pfds[0].revents & POLLOUT) == 0) continue;
         ssize_t n = ::send(fd, data + sent, len - sent, send_flags());
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         sent += static_cast<size_t>(n);
     }
     return true;
@@ -83,6 +160,59 @@ std::vector<uint8_t> build_h2_frame(uint8_t type, uint8_t flags, uint32_t stream
     return out;
 }
 
+void send_goaway_and_shutdown_wr(int fd, int stop_fd, uint32_t last_stream_id,
+                                 uint32_t error_code, bool send_goaway) noexcept {
+    if (fd < 0) return;
+    if (send_goaway) {
+        const uint32_t sid = last_stream_id & 0x7FFFFFFFu;
+        const uint8_t payload[8] = {
+            static_cast<uint8_t>((sid >> 24) & 0xFF),
+            static_cast<uint8_t>((sid >> 16) & 0xFF),
+            static_cast<uint8_t>((sid >> 8) & 0xFF),
+            static_cast<uint8_t>(sid & 0xFF),
+            static_cast<uint8_t>((error_code >> 24) & 0xFF),
+            static_cast<uint8_t>((error_code >> 16) & 0xFF),
+            static_cast<uint8_t>((error_code >> 8) & 0xFF),
+            static_cast<uint8_t>(error_code & 0xFF),
+        };
+        const auto goaway = build_h2_frame(7, 0, 0, payload, sizeof(payload));
+        (void)write_all(fd, stop_fd, goaway.data(), goaway.size(),
+                        SteadyClock::now() + std::chrono::milliseconds(250));
+    }
+    (void)::shutdown(fd, SHUT_WR);
+    // Drain any queued/in-flight peer bytes briefly so closing does not abort
+    // our queued GOAWAY + FIN with an immediate RST before the peer reads it.
+    uint8_t discard[4096];
+    const TimePoint drain_deadline = SteadyClock::now() + std::chrono::milliseconds(20);
+    for (int i = 0; i < 64; ++i) {
+#ifdef MSG_DONTWAIT
+        const ssize_t n = ::recv(fd, discard, sizeof(discard), MSG_DONTWAIT);
+        if (n > 0) continue;
+        if (n == 0) break;
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+#endif
+        const int wait_ms = remaining_timeout_ms(drain_deadline);
+        if (wait_ms <= 0) break;
+        pollfd pfds[2] = {
+            {fd, POLLIN, 0},
+            {stop_fd, POLLIN, 0},
+        };
+        const nfds_t nfds = (stop_fd >= 0) ? 2 : 1;
+        const int prc = ::poll(pfds, nfds, wait_ms);
+        if (prc <= 0) break;
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) break;
+        if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0) break;
+        const ssize_t rn = ::recv(fd, discard, sizeof(discard),
+#ifdef MSG_DONTWAIT
+                                  MSG_DONTWAIT
+#else
+                                  0
+#endif
+        );
+        if (rn <= 0) break;
+    }
+}
+
 struct H2Frame {
     uint8_t type{};
     uint8_t flags{};
@@ -90,9 +220,11 @@ struct H2Frame {
     std::vector<uint8_t> payload;
 };
 
-std::optional<H2Frame> read_h2_frame(int fd) {
+std::optional<H2Frame> read_h2_frame(int fd, int stop_fd, TimePoint header_deadline) {
     uint8_t hdr[9];
-    if (!read_exact(fd, hdr, 9)) return std::nullopt;
+    const auto frame_cap =
+        std::chrono::duration_cast<std::chrono::milliseconds>(kFrameCompleteTimeout);
+    if (!read_exact(fd, stop_fd, hdr, 9, header_deadline, frame_cap)) return std::nullopt;
     uint32_t len = (uint32_t(hdr[0]) << 16) | (uint32_t(hdr[1]) << 8) | uint32_t(hdr[2]);
     if (len > kMaxFrameSize) return std::nullopt;
     H2Frame f;
@@ -102,8 +234,10 @@ std::optional<H2Frame> read_h2_frame(int fd) {
                    (uint32_t(hdr[7]) << 8) | uint32_t(hdr[8])) &
                   0x7FFFFFFFu;
     if (len > 0) {
+        const TimePoint body_deadline =
+            std::min(header_deadline, SteadyClock::now() + kFrameCompleteTimeout);
         f.payload.resize(len);
-        if (!read_exact(fd, f.payload.data(), len)) return std::nullopt;
+        if (!read_exact(fd, stop_fd, f.payload.data(), len, body_deadline)) return std::nullopt;
     }
     return f;
 }
@@ -123,8 +257,8 @@ void hpack_encode_pair(lshpack_enc& enc, std::vector<uint8_t>& out, std::string_
     }
 }
 
-bool send_grpc_headers(int fd, lshpack_enc& enc, uint32_t stream_id, bool initial,
-                       const char* grpc_status) {
+bool send_grpc_headers(int fd, int stop_fd, lshpack_enc& enc, uint32_t stream_id, bool initial,
+                       const char* grpc_status, TimePoint deadline) {
     std::vector<uint8_t> block;
     block.reserve(128);
     if (initial) {
@@ -136,7 +270,7 @@ bool send_grpc_headers(int fd, lshpack_enc& enc, uint32_t stream_id, bool initia
     }
     uint8_t flags = (grpc_status != nullptr) ? 0x05 : 0x04;  // END_HEADERS (+ END_STREAM)
     auto frame = build_h2_frame(1, flags, stream_id, block.data(), block.size());
-    return write_all(fd, frame.data(), frame.size());
+    return write_all(fd, stop_fd, frame.data(), frame.size(), deadline);
 }
 
 // --- Minimal protobuf wire helpers ---
@@ -181,7 +315,7 @@ std::optional<std::pair<const uint8_t*, size_t>> unwrap_grpc_message(
     if (raw.size() < 5 || raw[0] != 0) return std::nullopt;
     uint32_t mlen = (uint32_t(raw[1]) << 24) | (uint32_t(raw[2]) << 16) |
                     (uint32_t(raw[3]) << 8) | uint32_t(raw[4]);
-    if (5 + size_t(mlen) != raw.size()) return std::nullopt;
+    if (size_t(mlen) != raw.size() - 5) return std::nullopt;
     return std::make_pair(raw.data() + 5, size_t(mlen));
 }
 
@@ -208,11 +342,12 @@ bool parse_kv_entry(const uint8_t* data, size_t len, Settings& out) {
         uint64_t field = tag->first >> 3;
         if (wire != 2) return false;
         auto slen = read_varint(data, len, pos);
-        if (!slen.has_value() || pos + slen->first > len) return false;
+        if (!slen.has_value()) return false;
         pos = slen->second;
-        if (pos + slen->first > len) return false;
-        std::string text(reinterpret_cast<const char*>(data + pos), slen->first);
-        pos += slen->first;
+        if (slen->first > len - pos) return false;
+        const size_t flen = static_cast<size_t>(slen->first);
+        std::string text(reinterpret_cast<const char*>(data + pos), flen);
+        pos += flen;
         if (field == 1) {
             k = std::move(text);
         } else if (field == 2) {
@@ -246,17 +381,18 @@ std::optional<ParsedGrpcFields> parse_unary_proto(const uint8_t* buf, size_t len
         auto slen = read_varint(buf, len, pos);
         if (!slen.has_value()) return std::nullopt;
         pos = slen->second;
-        if (pos + slen->first > len) return std::nullopt;
+        if (slen->first > len - pos) return std::nullopt;
+        const size_t flen = static_cast<size_t>(slen->first);
         if (field == 1 && max_text_field >= 1) {
-            res.f1.assign(reinterpret_cast<const char*>(buf + pos), slen->first);
+            res.f1.assign(reinterpret_cast<const char*>(buf + pos), flen);
         } else if (field == 2 && max_text_field >= 2) {
-            res.f2.assign(reinterpret_cast<const char*>(buf + pos), slen->first);
+            res.f2.assign(reinterpret_cast<const char*>(buf + pos), flen);
         } else if (field == 3 && allow_settings) {
-            if (!parse_kv_entry(buf + pos, slen->first, res.settings)) return std::nullopt;
+            if (!parse_kv_entry(buf + pos, flen, res.settings)) return std::nullopt;
         } else {
             return std::nullopt;
         }
-        pos += slen->first;
+        pos += flen;
     }
     return res;
 }
@@ -266,11 +402,15 @@ enum class GrpcMethod { Unknown, StatsGet, UsersAdd, UsersRemove };
 struct H2StreamState {
     GrpcMethod method{GrpcMethod::Unknown};
     size_t header_bytes{0};
+    size_t decoded_header_bytes{0};
+    size_t empty_data_frames{0};
     int64_t send_window{kInitialWindow};
     std::vector<uint8_t> recv_data;
     bool sending{false};
     std::vector<uint8_t> send_data;
     size_t sent_offset{0};
+    TimePoint deadline{};
+    TimePoint hard_deadline{};
 };
 
 }  // namespace
@@ -326,7 +466,7 @@ bool GrpcApiServer::start(const std::string& address, uint16_t port) {
     }
     stopping_.store(false);
     try {
-        accept_thread_ = std::thread(&GrpcApiServer::accept_loop, this);
+        accept_thread_ = CompactThread([this]() { this->accept_loop(); });
     } catch (...) {
         stop();
         return false;
@@ -346,7 +486,7 @@ void GrpcApiServer::stop() {
         }
     }
     for (auto& client : clients_) {
-        client.worker.join();
+        if (client.worker.joinable()) client.worker.join();
         if (client.fd >= 0) ::close(client.fd);
     }
     clients_.clear();
@@ -356,6 +496,7 @@ void GrpcApiServer::stop() {
 }
 
 void GrpcApiServer::accept_loop() {
+    const int stop_fd = stop_pipe_.fd();
     for (;;) {
         int fd = accept_client(listen_fd_, stop_pipe_);
         if (fd < 0) break;
@@ -364,15 +505,24 @@ void GrpcApiServer::accept_loop() {
         // Only completed workers have released their fd and the lock.
         clients_.remove_if([](Client& client) {
             if (client.fd >= 0) return false;
-            client.worker.join();
+            if (client.worker.joinable()) client.worker.join();
             return true;
         });
+        if (stopping_.load()) {
+            ::close(fd);
+            continue;
+        }
+        if (clients_.size() >= kMaxConcurrentClients) {
+            send_goaway_and_shutdown_wr(fd, stop_fd, 0, 0x0bu, /*send_goaway=*/false);
+            ::close(fd);
+            continue;
+        }
         try {
             auto& client = clients_.emplace_back();
             client.fd = fd;
-            client.worker = std::thread([this, &client, fd] {
-                serve_connection(fd);
-                std::lock_guard lock(clients_mutex_);
+            client.worker = CompactThread([this, &client, fd, stop_fd] {
+                serve_connection(fd, stop_fd);
+                std::lock_guard inner_lock(clients_mutex_);
                 if (!stopping_.load()) {
                     ::close(fd);
                     client.fd = -1;
@@ -385,9 +535,11 @@ void GrpcApiServer::accept_loop() {
     }
 }
 
-void GrpcApiServer::serve_connection(int fd) {
+void GrpcApiServer::serve_connection(int fd, int stop_fd) {
+    const TimePoint handshake_deadline = SteadyClock::now() + kHandshakeTimeout;
     uint8_t preface[24];
-    if (!read_exact(fd, preface, 24) || std::memcmp(preface, kH2Preface, 24) != 0) {
+    if (!read_exact(fd, stop_fd, preface, 24, handshake_deadline) ||
+        std::memcmp(preface, kH2Preface, 24) != 0) {
         return;
     }
 
@@ -395,7 +547,7 @@ void GrpcApiServer::serve_connection(int fd) {
     const uint8_t srv_settings[6] = {0x00, 0x03, 0x00, 0x00, 0x00,
                                      static_cast<uint8_t>(kMaxStreams)};
     auto settings_frame = build_h2_frame(4, 0, 0, srv_settings, sizeof(srv_settings));
-    if (!write_all(fd, settings_frame.data(), settings_frame.size())) {
+    if (!write_all(fd, stop_fd, settings_frame.data(), settings_frame.size(), handshake_deadline)) {
         return;
     }
 
@@ -413,29 +565,53 @@ void GrpcApiServer::serve_connection(int fd) {
     int64_t conn_window = kInitialWindow;
     int64_t initial_stream_window = kInitialWindow;
     uint32_t last_stream_id = 0;
+    size_t no_progress_frames = 0;
+    TimePoint conn_idle_deadline = SteadyClock::now() + kConnectionIdleTimeout;
 
-    auto flush_sending = [&]() -> bool {
+    auto flush_sending = [&](bool& made_progress) -> bool {
+        made_progress = false;
         std::vector<uint32_t> done_ids;
+        size_t blocked_sending = 0;
+        const TimePoint now = SteadyClock::now();
         for (auto& [sid, st] : streams) {
             if (!st.sending) continue;
+            const size_t before_off = st.sent_offset;
             while (st.sent_offset < st.send_data.size() && conn_window > 0 &&
                    st.send_window > 0) {
                 size_t credit = static_cast<size_t>(std::min(conn_window, st.send_window));
                 size_t chunk =
                     std::min({kMaxFrameSize, credit, st.send_data.size() - st.sent_offset});
                 auto df = build_h2_frame(0, 0, sid, st.send_data.data() + st.sent_offset, chunk);
-                if (!write_all(fd, df.data(), df.size())) return false;
+                if (!write_all(fd, stop_fd, df.data(), df.size(),
+                               SteadyClock::now() + kWriteTimeout)) {
+                    return false;
+                }
                 st.sent_offset += chunk;
                 conn_window -= static_cast<int64_t>(chunk);
                 st.send_window -= static_cast<int64_t>(chunk);
             }
+            if (st.sent_offset > before_off) {
+                made_progress = true;
+                st.deadline = std::min(st.hard_deadline,
+                                       SteadyClock::now() + kStreamZeroWindowTimeout);
+            }
             if (st.sent_offset == st.send_data.size()) {
-                if (!send_grpc_headers(fd, enc, sid, /*initial=*/false, "0")) return false;
+                if (!send_grpc_headers(fd, stop_fd, enc, sid, /*initial=*/false, "0",
+                                       SteadyClock::now() + kWriteTimeout)) {
+                    return false;
+                }
+                made_progress = true;
                 done_ids.push_back(sid);
+            } else {
+                ++blocked_sending;
+                if (now >= st.deadline) return false;
             }
         }
         for (uint32_t sid : done_ids) streams.erase(sid);
-        return true;
+        if (made_progress) {
+            conn_idle_deadline = SteadyClock::now() + kConnectionIdleTimeout;
+        }
+        return blocked_sending <= kMaxBlockedSendingStreams;
     };
 
     auto finish_request = [&](uint32_t sid) -> bool {
@@ -483,65 +659,123 @@ void GrpcApiServer::serve_connection(int fd) {
         }
 
         if (std::strcmp(status, "0") != 0) {
-            if (!send_grpc_headers(fd, enc, sid, /*initial=*/true, status)) return false;
+            if (!send_grpc_headers(fd, stop_fd, enc, sid, /*initial=*/true, status,
+                                   SteadyClock::now() + kWriteTimeout)) {
+                return false;
+            }
             streams.erase(it);
+            conn_idle_deadline = SteadyClock::now() + kConnectionIdleTimeout;
             return true;
         }
-        if (!send_grpc_headers(fd, enc, sid, /*initial=*/true, nullptr)) return false;
+        if (!send_grpc_headers(fd, stop_fd, enc, sid, /*initial=*/true, nullptr,
+                               SteadyClock::now() + kWriteTimeout)) {
+            return false;
+        }
         st.sending = true;
         st.send_data = wrap_grpc_message(reply_proto);
         st.sent_offset = 0;
         st.recv_data.clear();
-        return flush_sending();
+        st.deadline = std::min(st.hard_deadline,
+                               SteadyClock::now() + kStreamZeroWindowTimeout);
+        bool flushed_any = false;
+        return flush_sending(flushed_any);
     };
 
+    bool send_goaway = false;
+    uint32_t goaway_error = 0x01u;  // PROTOCOL_ERROR
+
     while (!stopping_.load()) {
-        auto frame_opt = read_h2_frame(fd);
+        const TimePoint now = SteadyClock::now();
+        TimePoint next_deadline = conn_idle_deadline;
+        bool expired = (now >= next_deadline);
+        for (const auto& [_, st] : streams) {
+            if (now >= st.deadline) {
+                expired = true;
+                break;
+            }
+            if (st.deadline < next_deadline) next_deadline = st.deadline;
+        }
+        if (expired) {
+            send_goaway = !streams.empty();
+            goaway_error = 0x0bu;  // ENHANCE_YOUR_CALM
+            break;
+        }
+
+        auto frame_opt = read_h2_frame(fd, stop_fd, next_deadline);
         if (!frame_opt.has_value()) break;
         H2Frame frame = std::move(*frame_opt);
         bool end_stream = (frame.flags & 0x01) != 0;
+        bool frame_made_progress = false;
+        send_goaway = true;
+        goaway_error = 0x01u;
 
         if (frame.type == 4) {  // SETTINGS
             if (frame.stream_id != 0 || (frame.payload.size() % 6) != 0) break;
             if ((frame.flags & 0x01) != 0) {
                 if (!frame.payload.empty()) break;
-                continue;
-            }
-            bool bad_settings = false;
-            for (size_t off = 0; off < frame.payload.size(); off += 6) {
-                uint16_t key =
-                    static_cast<uint16_t>((uint16_t(frame.payload[off]) << 8) | frame.payload[off + 1]);
-                uint32_t val = (uint32_t(frame.payload[off + 2]) << 24) |
-                               (uint32_t(frame.payload[off + 3]) << 16) |
-                               (uint32_t(frame.payload[off + 4]) << 8) |
-                               uint32_t(frame.payload[off + 5]);
-                if (key == 4) {  // INITIAL_WINDOW_SIZE
-                    if (val > 0x7FFFFFFFu) {
-                        bad_settings = true;
-                        break;
-                    }
-                    int64_t delta = int64_t(val) - initial_stream_window;
-                    for (auto& [_, st] : streams) st.send_window += delta;
-                    initial_stream_window = int64_t(val);
-                } else if (key == 5) {  // MAX_FRAME_SIZE
-                    if (val < 16384 || val > 16777215) {
-                        bad_settings = true;
-                        break;
+            } else {
+                bool bad_settings = false;
+                for (size_t off = 0; off < frame.payload.size(); off += 6) {
+                    uint16_t key = static_cast<uint16_t>(
+                        (uint16_t(frame.payload[off]) << 8) | frame.payload[off + 1]);
+                    uint32_t val = (uint32_t(frame.payload[off + 2]) << 24) |
+                                   (uint32_t(frame.payload[off + 3]) << 16) |
+                                   (uint32_t(frame.payload[off + 4]) << 8) |
+                                   uint32_t(frame.payload[off + 5]);
+                    if (key == 4) {  // INITIAL_WINDOW_SIZE
+                        if (val > 0x7FFFFFFFu) {
+                            bad_settings = true;
+                            goaway_error = 0x03u;  // FLOW_CONTROL_ERROR
+                            break;
+                        }
+                        int64_t delta = int64_t(val) - initial_stream_window;
+                        for (auto& [_, st] : streams) {
+                            if (delta > 0 && st.send_window > kMaxFlowControlWindow - delta) {
+                                bad_settings = true;
+                                goaway_error = 0x03u;
+                                break;
+                            }
+                            st.send_window += delta;
+                        }
+                        if (bad_settings) break;
+                        initial_stream_window = int64_t(val);
+                    } else if (key == 5) {  // MAX_FRAME_SIZE
+                        if (val < 16384 || val > 16777215) {
+                            bad_settings = true;
+                            break;
+                        }
                     }
                 }
+                if (bad_settings) break;
+                auto ack = build_h2_frame(4, 0x01, 0, nullptr, 0);
+                if (!write_all(fd, stop_fd, ack.data(), ack.size(),
+                               SteadyClock::now() + kWriteTimeout)) {
+                    send_goaway = false;
+                    break;
+                }
+                if (!flush_sending(frame_made_progress)) {
+                    goaway_error = 0x0bu;
+                    break;
+                }
             }
-            if (bad_settings) break;
-            auto ack = build_h2_frame(4, 0x01, 0, nullptr, 0);
-            if (!write_all(fd, ack.data(), ack.size())) break;
-            if (!flush_sending()) break;
         } else if (frame.type == 6) {  // PING
-            if (frame.stream_id != 0 || frame.payload.size() != 8) break;
+            if (frame.stream_id != 0 || frame.payload.size() != 8) {
+                goaway_error = (frame.stream_id == 0) ? 0x06u : 0x01u;
+                break;
+            }
             if ((frame.flags & 0x01) == 0) {
                 auto pong = build_h2_frame(6, 0x01, 0, frame.payload.data(), 8);
-                if (!write_all(fd, pong.data(), pong.size())) break;
+                if (!write_all(fd, stop_fd, pong.data(), pong.size(),
+                               SteadyClock::now() + kWriteTimeout)) {
+                    send_goaway = false;
+                    break;
+                }
             }
         } else if (frame.type == 8) {  // WINDOW_UPDATE
-            if (frame.payload.size() != 4) break;
+            if (frame.payload.size() != 4) {
+                goaway_error = 0x06u;
+                break;
+            }
             uint32_t inc = ((uint32_t(frame.payload[0]) << 24) |
                             (uint32_t(frame.payload[1]) << 16) |
                             (uint32_t(frame.payload[2]) << 8) |
@@ -549,15 +783,27 @@ void GrpcApiServer::serve_connection(int fd) {
                            0x7FFFFFFFu;
             if (inc == 0) break;
             if (frame.stream_id == 0) {
+                if (conn_window > kMaxFlowControlWindow - int64_t(inc)) {
+                    goaway_error = 0x03u;
+                    break;
+                }
                 conn_window += int64_t(inc);
             } else if (auto it = streams.find(frame.stream_id); it != streams.end()) {
+                if (it->second.send_window > kMaxFlowControlWindow - int64_t(inc)) {
+                    goaway_error = 0x03u;
+                    break;
+                }
                 it->second.send_window += int64_t(inc);
             }
-            if (!flush_sending()) break;
+            if (!flush_sending(frame_made_progress)) {
+                goaway_error = 0x0bu;
+                break;
+            }
         } else if (frame.type == 3) {  // RST_STREAM
             if (frame.stream_id == 0 || frame.payload.size() != 4) break;
             streams.erase(frame.stream_id);
         } else if (frame.type == 7) {  // GOAWAY
+            send_goaway = false;
             break;
         } else if (frame.type == 1) {  // HEADERS
             if (frame.stream_id == 0) break;
@@ -567,6 +813,9 @@ void GrpcApiServer::serve_connection(int fd) {
                 last_stream_id = frame.stream_id;
                 H2StreamState st;
                 st.send_window = initial_stream_window;
+                const TimePoint stream_now = SteadyClock::now();
+                st.deadline = stream_now + kStreamRequestTimeout;
+                st.hard_deadline = st.deadline;
                 streams.emplace(frame.stream_id, std::move(st));
             } else if (!end_stream) {
                 break;
@@ -592,23 +841,29 @@ void GrpcApiServer::serve_connection(int fd) {
                                        frame.payload.begin() + static_cast<std::ptrdiff_t>(end));
             uint8_t cur_flags = frame.flags;
             bool cont_ok = true;
+            size_t cont_frames = 0;
             while ((cur_flags & 0x04) == 0) {  // END_HEADERS
-                auto next = read_h2_frame(fd);
+                if (++cont_frames > kMaxContinuationFrames) {
+                    cont_ok = false;
+                    break;
+                }
+                auto next = read_h2_frame(fd, stop_fd, it->second.deadline);
                 if (!next.has_value() || next->type != 9 || next->stream_id != frame.stream_id ||
-                    block.size() + next->payload.size() > kMaxHeadersSize) {
+                    next->payload.empty() ||
+                    next->payload.size() > kMaxHeadersSize - block.size()) {
                     cont_ok = false;
                     break;
                 }
                 block.insert(block.end(), next->payload.begin(), next->payload.end());
                 cur_flags = next->flags;
             }
-            if (!cont_ok || it->second.header_bytes + block.size() > kMaxHeadersSize) break;
+            if (!cont_ok || block.size() > kMaxHeadersSize - it->second.header_bytes) break;
             it->second.header_bytes += block.size();
 
             if (!block.empty()) {
                 const unsigned char* src = block.data();
                 const unsigned char* src_end = src + block.size();
-                std::vector<char> dec_buf(16384);
+                std::vector<char> dec_buf(kMaxHeadersSize);
                 bool hpack_ok = true;
                 while (src < src_end) {
                     lsxpack_header_t xhdr;
@@ -617,6 +872,13 @@ void GrpcApiServer::serve_connection(int fd) {
                         hpack_ok = false;
                         break;
                     }
+                    const size_t decoded_entry = static_cast<size_t>(xhdr.name_len) +
+                                                 static_cast<size_t>(xhdr.val_len) + 32u;
+                    if (decoded_entry > kMaxHeadersSize - it->second.decoded_header_bytes) {
+                        hpack_ok = false;
+                        break;
+                    }
+                    it->second.decoded_header_bytes += decoded_entry;
                     std::string_view name(lsxpack_header_get_name(&xhdr), xhdr.name_len);
                     std::string_view val(lsxpack_header_get_value(&xhdr), xhdr.val_len);
                     if (initial && name == ":path") {
@@ -632,8 +894,16 @@ void GrpcApiServer::serve_connection(int fd) {
                     }
                 }
                 if (!hpack_ok) break;
+            } else if (initial) {
+                break;
             }
-            if (end_stream && !finish_request(frame.stream_id)) break;
+            if (end_stream) {
+                if (!finish_request(frame.stream_id)) {
+                    goaway_error = 0x0bu;
+                    break;
+                }
+                frame_made_progress = true;
+            }
         } else if (frame.type == 0) {  // DATA
             auto it = streams.find(frame.stream_id);
             if (it == streams.end() || it->second.sending) break;
@@ -647,11 +917,23 @@ void GrpcApiServer::serve_connection(int fd) {
                 end -= pad;
             }
             size_t data_len = end - start;
-            if (it->second.recv_data.size() + data_len > kMaxMessageSize) break;
-            it->second.recv_data.insert(
-                it->second.recv_data.end(),
-                frame.payload.begin() + static_cast<std::ptrdiff_t>(start),
-                frame.payload.begin() + static_cast<std::ptrdiff_t>(end));
+            if (data_len == 0 && !end_stream) {
+                if (++it->second.empty_data_frames > kMaxEmptyDataFramesPerStream) {
+                    goaway_error = 0x0bu;
+                    break;
+                }
+            }
+            if (data_len > kMaxMessageSize - it->second.recv_data.size()) {
+                goaway_error = 0x0bu;
+                break;
+            }
+            if (data_len > 0) {
+                it->second.recv_data.insert(
+                    it->second.recv_data.end(),
+                    frame.payload.begin() + static_cast<std::ptrdiff_t>(start),
+                    frame.payload.begin() + static_cast<std::ptrdiff_t>(end));
+                frame_made_progress = true;
+            }
             if (!frame.payload.empty()) {
                 uint32_t credit = static_cast<uint32_t>(frame.payload.size());
                 uint8_t cbytes[4] = {static_cast<uint8_t>((credit >> 24) & 0xFF),
@@ -659,14 +941,45 @@ void GrpcApiServer::serve_connection(int fd) {
                                      static_cast<uint8_t>((credit >> 8) & 0xFF),
                                      static_cast<uint8_t>(credit & 0xFF)};
                 auto wu0 = build_h2_frame(8, 0, 0, cbytes, 4);
-                if (!write_all(fd, wu0.data(), wu0.size())) break;
+                if (!write_all(fd, stop_fd, wu0.data(), wu0.size(),
+                               SteadyClock::now() + kWriteTimeout)) {
+                    send_goaway = false;
+                    break;
+                }
                 if (!end_stream) {
                     auto wus = build_h2_frame(8, 0, frame.stream_id, cbytes, 4);
-                    if (!write_all(fd, wus.data(), wus.size())) break;
+                    if (!write_all(fd, stop_fd, wus.data(), wus.size(),
+                                   SteadyClock::now() + kWriteTimeout)) {
+                        send_goaway = false;
+                        break;
+                    }
                 }
             }
-            if (end_stream && !finish_request(frame.stream_id)) break;
+            if (end_stream) {
+                if (!finish_request(frame.stream_id)) {
+                    goaway_error = 0x0bu;
+                    break;
+                }
+                frame_made_progress = true;
+            }
+        } else if (frame.type == 2) {  // PRIORITY
+            if (frame.stream_id == 0 || frame.payload.size() != 5) break;
+        } else if (frame.type == 5 || frame.type == 9) {  // PUSH_PROMISE or stray CONTINUATION
+            break;
         }
+
+        send_goaway = false;
+        if (frame_made_progress) {
+            no_progress_frames = 0;
+        } else if (++no_progress_frames > kMaxNoProgressFrames) {
+            send_goaway = true;
+            goaway_error = 0x0bu;
+            break;
+        }
+    }
+
+    if (!stopping_.load()) {
+        send_goaway_and_shutdown_wr(fd, stop_fd, last_stream_id, goaway_error, send_goaway);
     }
 
     lshpack_enc_cleanup(&enc);

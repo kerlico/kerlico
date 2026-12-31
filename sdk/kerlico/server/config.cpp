@@ -32,6 +32,159 @@ bool read_u64_strict(const json& val, uint64_t& out) {
     return false;
 }
 
+struct ParsedIpLiteral {
+    int family{0};  // 4 or 6 (IPv4-mapped ::ffff:a.b.c.d is normalized to family 4)
+    bool was_v4_mapped{false};
+    in_addr v4{};
+    in6_addr v6{};
+    std::string canonical;
+
+    bool is_unspecified() const noexcept {
+        if (family == 4) return ntohl(v4.s_addr) == 0;
+        if (family == 6) {
+            for (int i = 0; i < 16; ++i) {
+                if (v6.s6_addr[i] != 0) return false;
+            }
+            return true;
+        }
+        return true;
+    }
+
+    bool is_this_network_v4_nonzero() const noexcept {
+        if (family != 4) return false;
+        const uint32_t h = ntohl(v4.s_addr);
+        return (h >> 24) == 0 && h != 0;
+    }
+
+    bool is_loopback() const noexcept {
+        if (family == 4) return (ntohl(v4.s_addr) >> 24) == 127;
+        if (family == 6) {
+            for (int i = 0; i < 15; ++i) {
+                if (v6.s6_addr[i] != 0) return false;
+            }
+            return v6.s6_addr[15] == 1;
+        }
+        return false;
+    }
+
+    bool is_link_local() const noexcept {
+        if (family == 4) return (ntohl(v4.s_addr) >> 16) == 0xA9FEu;
+        if (family == 6) {
+            return v6.s6_addr[0] == 0xFEu && (v6.s6_addr[1] & 0xC0u) == 0x80u;
+        }
+        return false;
+    }
+
+    bool is_multicast_or_reserved() const noexcept {
+        if (family == 4) {
+            return (ntohl(v4.s_addr) >> 24) >= 224;
+        }
+        if (family == 6) {
+            if (v6.s6_addr[0] == 0xFFu) return true;
+            // Reject deprecated RFC 4291 §2.5.5.1 IPv4-compatible `::a.b.c.d` bogons
+            // (12 leading zero bytes where the low 32 bits are neither `::` nor `::1`).
+            bool zeros_12 = true;
+            for (int i = 0; i < 12; ++i) {
+                if (v6.s6_addr[i] != 0) {
+                    zeros_12 = false;
+                    break;
+                }
+            }
+            if (zeros_12) {
+                const bool low3_zero =
+                    v6.s6_addr[12] == 0 && v6.s6_addr[13] == 0 && v6.s6_addr[14] == 0;
+                if (!(low3_zero && (v6.s6_addr[15] == 0 || v6.s6_addr[15] == 1))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool is_valid_listener_ip() const noexcept {
+        return (family == 4 || family == 6) &&
+               !is_this_network_v4_nonzero() &&
+               !is_link_local() &&
+               !is_multicast_or_reserved();
+    }
+
+    bool is_valid_peer_ip(bool allow_loopback) const noexcept {
+        return (family == 4 || family == 6) &&
+               !is_unspecified() &&
+               !is_this_network_v4_nonzero() &&
+               !is_link_local() &&
+               !is_multicast_or_reserved() &&
+               (allow_loopback || !is_loopback());
+    }
+};
+
+std::optional<ParsedIpLiteral> parse_normalized_ip_literal(std::string_view raw,
+                                                           bool allow_brackets = false) {
+    if (raw.empty()) return std::nullopt;
+    bool had_brackets = false;
+    if (raw.front() == '[' || raw.back() == ']') {
+        if (!allow_brackets || raw.size() < 4 || raw.front() != '[' || raw.back() != ']') {
+            return std::nullopt;
+        }
+        raw = raw.substr(1, raw.size() - 2);
+        had_brackets = true;
+    }
+    if (raw.empty() || raw.size() > 45) return std::nullopt;
+    const std::string text(raw);
+
+    if (!had_brackets) {
+        in_addr a4{};
+        if (::inet_pton(AF_INET, text.c_str(), &a4) == 1) {
+            char buf[INET_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET, &a4, buf, sizeof(buf)) == nullptr) return std::nullopt;
+            ParsedIpLiteral out;
+            out.family = 4;
+            out.v4 = a4;
+            out.canonical = buf;
+            return out;
+        }
+    }
+
+    in6_addr a6{};
+    if (::inet_pton(AF_INET6, text.c_str(), &a6) == 1) {
+        static constexpr uint8_t kV4MappedPrefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (std::memcmp(a6.s6_addr, kV4MappedPrefix, 12) == 0) {
+            in_addr a4{};
+            std::memcpy(&a4, a6.s6_addr + 12, 4);
+            char buf[INET_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET, &a4, buf, sizeof(buf)) == nullptr) return std::nullopt;
+            ParsedIpLiteral out;
+            out.family = 4;
+            out.was_v4_mapped = true;
+            out.v4 = a4;
+            out.canonical = buf;
+            return out;
+        }
+        char buf[INET6_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET6, &a6, buf, sizeof(buf)) == nullptr) return std::nullopt;
+        ParsedIpLiteral out;
+        out.family = 6;
+        out.v6 = a6;
+        out.canonical = buf;
+        return out;
+    }
+    return std::nullopt;
+}
+
+bool validate_host_or_peer_ip(std::string& host_or_ip, bool allow_loopback) {
+    if (host_or_ip.empty()) return false;
+    const bool has_bracket =
+        host_or_ip.find('[') != std::string::npos || host_or_ip.find(']') != std::string::npos;
+    if (auto ip = parse_normalized_ip_literal(host_or_ip, /*allow_brackets=*/true)) {
+        if (has_bracket && ip->was_v4_mapped) return false;
+        if (!ip->is_valid_peer_ip(allow_loopback)) return false;
+        if (ip->was_v4_mapped) host_or_ip = ip->canonical;
+        return true;
+    }
+    return !has_bracket;
+}
+
 struct CanonicalIpBind {
     int family{0};
     std::string canonical;
@@ -40,32 +193,13 @@ struct CanonicalIpBind {
 };
 
 std::optional<CanonicalIpBind> make_canonical_bind(const std::string& ip, uint16_t port) {
-    int fam = dns_wire::ip_literal_family(ip);
-    if (fam == 4) {
-        in_addr a4{};
-        if (::inet_pton(AF_INET, ip.c_str(), &a4) != 1) return std::nullopt;
-        char buf[INET_ADDRSTRLEN]{};
-        if (::inet_ntop(AF_INET, &a4, buf, sizeof(buf)) == nullptr) return std::nullopt;
-        return CanonicalIpBind{4, std::string(buf), ntohl(a4.s_addr) == 0, port};
-    }
-    if (fam == 6) {
-        in6_addr a6{};
-        if (::inet_pton(AF_INET6, ip.c_str(), &a6) != 1) return std::nullopt;
-        char buf[INET6_ADDRSTRLEN]{};
-        if (::inet_ntop(AF_INET6, &a6, buf, sizeof(buf)) == nullptr) return std::nullopt;
-        bool all_zero = true;
-        for (int i = 0; i < 16; ++i) {
-            if (a6.s6_addr[i] != 0) {
-                all_zero = false;
-                break;
-            }
-        }
-        return CanonicalIpBind{6, std::string(buf), all_zero, port};
-    }
-    return std::nullopt;
+    auto parsed = parse_normalized_ip_literal(ip, /*allow_brackets=*/false);
+    if (!parsed.has_value() || !parsed->is_valid_listener_ip()) return std::nullopt;
+    return CanonicalIpBind{parsed->family, parsed->canonical, parsed->is_unspecified(), port};
 }
 
-bool tcp_binds_collide(const CanonicalIpBind& a, const CanonicalIpBind& b) {
+bool binds_collide(const CanonicalIpBind& a, const CanonicalIpBind& b) {
+    if (a.port == 0 || b.port == 0) return false;
     if (a.port != b.port || a.family != b.family) return false;
     return a.wildcard || b.wildcard || a.canonical == b.canonical;
 }
@@ -85,7 +219,7 @@ bool ip_hosts_overlap(int fam_a, bool wild_a, const std::string& ip_a,
 }
 
 bool range_collides_with_single(const CanonicalIpRangeBind& r, const CanonicalIpBind& b) {
-    if (b.port < r.start_port || b.port > r.end_port) return false;
+    if (b.port == 0 || b.port < r.start_port || b.port > r.end_port) return false;
     return ip_hosts_overlap(r.family, r.wildcard, r.canonical,
                             b.family, b.wildcard, b.canonical);
 }
@@ -95,6 +229,91 @@ bool ranges_collide(const CanonicalIpRangeBind& a, const CanonicalIpRangeBind& b
     return ip_hosts_overlap(a.family, a.wildcard, a.canonical,
                             b.family, b.wildcard, b.canonical);
 }
+
+struct BindTracker {
+    std::vector<CanonicalIpBind> tcp_binds;
+    std::vector<CanonicalIpBind> udp_binds;
+    std::vector<CanonicalIpRangeBind> tcp_ranges;
+    std::vector<CanonicalIpRangeBind> udp_ranges;
+
+    bool add_tcp(const CanonicalIpBind& b, const std::string& label, std::string& error) {
+        if (b.port == 0) return true;
+        for (const auto& prev : tcp_binds) {
+            if (binds_collide(b, prev)) {
+                error = label + " collides with existing TCP listener on " +
+                        b.canonical + ":" + std::to_string(b.port);
+                return false;
+            }
+        }
+        for (const auto& prev_r : tcp_ranges) {
+            if (range_collides_with_single(prev_r, b)) {
+                error = label + " collides with TCP forward range on port " +
+                        std::to_string(b.port);
+                return false;
+            }
+        }
+        tcp_binds.push_back(b);
+        return true;
+    }
+
+    bool add_udp(const CanonicalIpBind& b, const std::string& label, std::string& error) {
+        if (b.port == 0) return true;
+        for (const auto& prev : udp_binds) {
+            if (binds_collide(b, prev)) {
+                error = label + " collides with existing UDP listener on " +
+                        b.canonical + ":" + std::to_string(b.port);
+                return false;
+            }
+        }
+        for (const auto& prev_r : udp_ranges) {
+            if (range_collides_with_single(prev_r, b)) {
+                error = label + " collides with UDP forward range on port " +
+                        std::to_string(b.port);
+                return false;
+            }
+        }
+        udp_binds.push_back(b);
+        return true;
+    }
+
+    bool add_tcp_range(const CanonicalIpRangeBind& r, const std::string& tag,
+                       std::string& error) {
+        for (const auto& prev : tcp_binds) {
+            if (range_collides_with_single(r, prev)) {
+                error = "forward " + tag + " collides with TCP listener on port " +
+                        std::to_string(prev.port);
+                return false;
+            }
+        }
+        for (const auto& prev_r : tcp_ranges) {
+            if (ranges_collide(r, prev_r)) {
+                error = "forward " + tag + " collides with existing TCP forward range";
+                return false;
+            }
+        }
+        tcp_ranges.push_back(r);
+        return true;
+    }
+
+    bool add_udp_range(const CanonicalIpRangeBind& r, const std::string& tag,
+                       std::string& error) {
+        for (const auto& prev : udp_binds) {
+            if (range_collides_with_single(r, prev)) {
+                error = "forward " + tag + " collides with UDP listener on port " +
+                        std::to_string(prev.port);
+                return false;
+            }
+        }
+        for (const auto& prev_r : udp_ranges) {
+            if (ranges_collide(r, prev_r)) {
+                error = "forward " + tag + " collides with existing UDP forward range";
+                return false;
+            }
+        }
+        udp_ranges.push_back(r);
+        return true;
+    }
+};
 
 constexpr size_t kMaxForwardSocketBindings = 16384;
 
@@ -252,14 +471,14 @@ bool parse_cidr(const std::string& text, bool allow_zero_prefix, uint8_t& prefix
         plen = plen * 10u + static_cast<uint32_t>(c - '0');
     }
 
-    int fam = dns_wire::ip_literal_family(ip_part);
-    if (fam == 4) {
-        in_addr a4{};
-        if (::inet_pton(AF_INET, ip_part.c_str(), &a4) != 1) return false;
+    in_addr a4{};
+    in6_addr a6{};
+    if (::inet_pton(AF_INET, ip_part.c_str(), &a4) == 1) {
         family_bits_out = 32;
-    } else if (fam == 6) {
-        in6_addr a6{};
-        if (::inet_pton(AF_INET6, ip_part.c_str(), &a6) != 1) return false;
+    } else if (::inet_pton(AF_INET6, ip_part.c_str(), &a6) == 1) {
+        static constexpr uint8_t kV4MappedPrefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (std::memcmp(a6.s6_addr, kV4MappedPrefix, 12) == 0) return false;
         family_bits_out = 128;
     } else {
         return false;
@@ -272,19 +491,15 @@ bool parse_cidr(const std::string& text, bool allow_zero_prefix, uint8_t& prefix
 }
 
 bool is_nonzero_ipv4_literal(const std::string& ip) {
-    if (dns_wire::ip_literal_family(ip) != 4) return false;
-    in_addr a4{};
-    return ::inet_pton(AF_INET, ip.c_str(), &a4) == 1 && ntohl(a4.s_addr) != 0;
+    auto p = parse_normalized_ip_literal(ip, /*allow_brackets=*/false);
+    return p.has_value() && !p->was_v4_mapped && p->family == 4 &&
+           p->is_valid_peer_ip(/*allow_loopback=*/true);
 }
 
 bool is_nonzero_ipv6_literal(const std::string& ip) {
-    if (dns_wire::ip_literal_family(ip) != 6) return false;
-    in6_addr a6{};
-    if (::inet_pton(AF_INET6, ip.c_str(), &a6) != 1) return false;
-    for (int i = 0; i < 16; ++i) {
-        if (a6.s6_addr[i] != 0) return true;
-    }
-    return false;
+    auto p = parse_normalized_ip_literal(ip, /*allow_brackets=*/false);
+    return p.has_value() && !p->was_v4_mapped && p->family == 6 &&
+           p->is_valid_peer_ip(/*allow_loopback=*/true);
 }
 
 bool parse_bgp_prefix_list(const json& arr, std::vector<BgpPrefixRuleConfig>& out,
@@ -628,7 +843,8 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 return std::nullopt;
             }
             endpoint.port = static_cast<uint16_t>(lport);
-            if (endpoint.protocol.empty() || endpoint.address.empty()) {
+            if (endpoint.protocol.empty() ||
+                !validate_host_or_peer_ip(endpoint.address, /*allow_loopback=*/true)) {
                 error = "bad landing " + endpoint.name;
                 return std::nullopt;
             }
@@ -711,11 +927,26 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
         return true;
     };
 
+    BindTracker bind_tracker;
+
     // Optional top-level standalone DNS configuration.
     if (root.contains("dns")) {
         auto parsed_dns = DnsConfig::parse(root["dns"].dump(), error);
         if (!parsed_dns.has_value()) return std::nullopt;
         if (!validate_dns_landings(*parsed_dns)) return std::nullopt;
+        if (parsed_dns->listen.has_value()) {
+            const uint16_t dport = parsed_dns->listen_port.value_or(53);
+            auto dbind = make_canonical_bind(*parsed_dns->listen, dport);
+            if (!dbind.has_value()) {
+                error = "bad dns listen address";
+                return std::nullopt;
+            }
+            parsed_dns->listen = dbind->canonical;
+            if (!bind_tracker.add_tcp(*dbind, "dns", error) ||
+                !bind_tracker.add_udp(*dbind, "dns", error)) {
+                return std::nullopt;
+            }
+        }
         config.dns = std::move(*parsed_dns);
     }
 
@@ -732,10 +963,6 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             return std::nullopt;
         }
         api.listen = api_obj.value("listen", std::string("127.0.0.1"));
-        if (dns_wire::ip_literal_family(api.listen) == 0) {
-            error = "bad api listen address";
-            return std::nullopt;
-        }
         uint64_t p = 0;
         if (!api_obj.contains("port") || !read_u64_strict(api_obj["port"], p) ||
             p == 0 || p > 65535) {
@@ -743,6 +970,15 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             return std::nullopt;
         }
         api.port = static_cast<uint16_t>(p);
+        auto abind = make_canonical_bind(api.listen, api.port);
+        if (!abind.has_value()) {
+            error = "bad api listen address";
+            return std::nullopt;
+        }
+        api.listen = abind->canonical;
+        if (!bind_tracker.add_tcp(*abind, "api", error)) {
+            return std::nullopt;
+        }
         config.api = std::move(api);
     }
 
@@ -771,11 +1007,16 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             acfg.enabled = pa["enabled"].get<bool>();
         }
         if (pa.contains("listen")) {
-            if (!pa["listen"].is_string() || dns_wire::ip_literal_family(pa["listen"].get<std::string>()) == 0) {
+            if (!pa["listen"].is_string()) {
                 error = "bad p2pAssist listen address";
                 return std::nullopt;
             }
-            acfg.listen = pa["listen"].get<std::string>();
+            auto lparsed = parse_normalized_ip_literal(pa["listen"].get<std::string>(), false);
+            if (!lparsed.has_value() || !lparsed->is_valid_listener_ip()) {
+                error = "bad p2pAssist listen address";
+                return std::nullopt;
+            }
+            acfg.listen = lparsed->canonical;
         }
         if (pa.contains("port")) {
             uint64_t p = 0;
@@ -811,6 +1052,17 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             if (!pa.contains("listen") || acfg.port == 0 || acfg.secret_file.empty()) {
                 error = "enabled p2pAssist requires listen, port, and secretFile";
                 return std::nullopt;
+            }
+            auto ab = make_canonical_bind(acfg.listen, acfg.port);
+            if (!ab.has_value() || !bind_tracker.add_tcp(*ab, "p2pAssist", error)) {
+                if (error.empty()) error = "bad p2pAssist listen address";
+                return std::nullopt;
+            }
+            if (acfg.listen == "::" && acfg.dual_stack) {
+                auto ab4 = make_canonical_bind("0.0.0.0", acfg.port);
+                if (!ab4.has_value() || !bind_tracker.add_tcp(*ab4, "p2pAssist", error)) {
+                    return std::nullopt;
+                }
             }
         }
         config.p2p_assist = std::move(acfg);
@@ -871,6 +1123,19 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             auto node_dns = DnsConfig::parse(item["dns"].dump(), error);
             if (!node_dns.has_value()) return std::nullopt;
             if (!validate_dns_landings(*node_dns)) return std::nullopt;
+            if (node_dns->listen.has_value()) {
+                const uint16_t dport = node_dns->listen_port.value_or(53);
+                auto ndbind = make_canonical_bind(*node_dns->listen, dport);
+                if (!ndbind.has_value()) {
+                    error = "bad dns listen address on node " + node.tag;
+                    return std::nullopt;
+                }
+                node_dns->listen = ndbind->canonical;
+                if (!bind_tracker.add_tcp(*ndbind, "node " + node.tag + " dns", error) ||
+                    !bind_tracker.add_udp(*ndbind, "node " + node.tag + " dns", error)) {
+                    return std::nullopt;
+                }
+            }
             node.dns = std::move(*node_dns);
         }
 
@@ -947,24 +1212,47 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 error = "node " + node.tag + " has a non-array rules";
                 return std::nullopt;
             }
+            static const std::set<std::string> kAllowedRuleKeys = {
+                "outbound", "domain", "geosite", "geoip", "ip",
+            };
             for (const auto& rule : item["rules"]) {
                 if (!rule.is_object() || !rule.contains("outbound") ||
                     !rule["outbound"].is_string()) {
                     error = "node " + node.tag + " has a bad rule";
                     return std::nullopt;
                 }
+                for (auto rit = rule.begin(); rit != rule.end(); ++rit) {
+                    if (kAllowedRuleKeys.count(rit.key()) == 0) {
+                        error = "node " + node.tag + " rule has unknown key " + rit.key();
+                        return std::nullopt;
+                    }
+                }
                 Rule parsed;
-                auto push = [&](const char* key, const char* prefix) {
-                    if (!rule.contains(key) || !rule[key].is_array()) return;
+                auto push = [&](const char* key, const char* prefix) -> bool {
+                    if (!rule.contains(key)) return true;
+                    if (!rule[key].is_array() || rule[key].empty()) {
+                        error = "node " + node.tag + " rule '" + key +
+                                "' must be a non-empty string array";
+                        return false;
+                    }
                     for (const auto& line : rule[key]) {
-                        if (!line.is_string()) return;
+                        if (!line.is_string() || line.get<std::string>().empty()) {
+                            error = "node " + node.tag + " rule '" + key +
+                                    "' entries must be non-empty strings";
+                            return false;
+                        }
                         parsed.lines.push_back(prefix + line.get<std::string>());
                     }
+                    return true;
                 };
-                push("domain", "");
-                push("geosite", "geosite:");
-                push("geoip", "geoip:");
-                push("ip", "ip:");
+                if (!push("domain", "") || !push("geosite", "geosite:") ||
+                    !push("geoip", "geoip:") || !push("ip", "ip:")) {
+                    return std::nullopt;
+                }
+                if (parsed.lines.empty()) {
+                    error = "node " + node.tag + " rule specifies zero matchers";
+                    return std::nullopt;
+                }
                 std::string outbound = rule["outbound"].get<std::string>();
                 if (outbound.rfind("landing:", 0) == 0) {
                     parsed.choice = OutboundChoice::Landing;
@@ -993,11 +1281,36 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             }
         }
 
-        if (item.contains("settings") && !item["settings"].is_object()) {
-            error = "node " + node.tag + " has non-object settings";
+        json node_settings_obj = json::object();
+        if (item.contains("settings")) {
+            if (!item["settings"].is_object()) {
+                error = "node " + node.tag + " has non-object settings";
+                return std::nullopt;
+            }
+            node_settings_obj = item["settings"];
+        }
+        node.settings_json = node_settings_obj.dump();
+
+        auto nbind = make_canonical_bind(node.listen, node.port);
+        if (!nbind.has_value()) {
+            error = "bad listen " + node.listen;
             return std::nullopt;
         }
-        node.settings_json = item.contains("settings") ? item["settings"].dump() : "{}";
+        std::string node_tr_str = modjson::str(node_settings_obj, "transport", "network");
+        for (char& ch : node_tr_str) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        const bool node_both =
+            (node_tr_str == "both" || node_tr_str == "tcp,udp" || node_tr_str == "udp,tcp");
+        const bool node_udp = node_both || (modjson::transport(node_settings_obj) == Transport::Udp);
+        const bool node_tcp = node_both || !node_udp;
+        if (node_tcp && !bind_tracker.add_tcp(*nbind, "node " + node.tag, error)) {
+            return std::nullopt;
+        }
+        if (node_udp && !bind_tracker.add_udp(*nbind, "node " + node.tag, error)) {
+            return std::nullopt;
+        }
+
         if (item.contains("users")) {
             if (!item["users"].is_array()) {
                 error = "node " + node.tag + " has a non-array users";
@@ -1015,78 +1328,8 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
         config.nodes.push_back(std::move(node));
     }
 
-    // Collect existing TCP listener binds (`api`, `dns.listen`, and `inbounds`)
-    // so listening peer links and passive BGP TCP listeners never collide.
-    std::vector<CanonicalIpBind> existing_binds;
-    if (config.api.has_value()) {
-        if (auto b = make_canonical_bind(config.api->listen, config.api->port)) {
-            existing_binds.push_back(std::move(*b));
-        }
-    }
-    if (config.dns.listen.has_value()) {
-        uint16_t dport = config.dns.listen_port.value_or(53);
-        if (auto b = make_canonical_bind(*config.dns.listen, dport)) {
-            existing_binds.push_back(std::move(*b));
-        }
-    }
-    for (const auto& node : config.nodes) {
-        if (auto b = make_canonical_bind(node.listen, node.port)) {
-            existing_binds.push_back(std::move(*b));
-        }
-    }
-    if (config.p2p_assist.has_value() && config.p2p_assist->enabled) {
-        auto check_and_add_assist_bind = [&](const std::string& ip) -> bool {
-            auto b = make_canonical_bind(ip, config.p2p_assist->port);
-            if (!b.has_value()) {
-                error = "bad p2pAssist listen address";
-                return false;
-            }
-            for (const auto& prev : existing_binds) {
-                if (tcp_binds_collide(*b, prev)) {
-                    error = "p2pAssist collides with existing listener on " +
-                            config.p2p_assist->listen + ":" +
-                            std::to_string(config.p2p_assist->port);
-                    return false;
-                }
-            }
-            existing_binds.push_back(std::move(*b));
-            return true;
-        };
-        if (!check_and_add_assist_bind(config.p2p_assist->listen)) {
-            return std::nullopt;
-        }
-        if (config.p2p_assist->listen == "::" && config.p2p_assist->dual_stack) {
-            if (!check_and_add_assist_bind("0.0.0.0")) {
-                return std::nullopt;
-            }
-        }
-    }
-
     // Optional peer-link definitions (`links.<name>`).
     std::set<std::string> link_names;
-    std::vector<CanonicalIpBind> link_binds;
-    std::vector<CanonicalIpBind> udp_binds;
-    if (config.dns.listen.has_value()) {
-        uint16_t dport = config.dns.listen_port.value_or(53);
-        if (auto b = make_canonical_bind(*config.dns.listen, dport)) {
-            udp_binds.push_back(std::move(*b));
-        }
-    }
-    for (const auto& node : config.nodes) {
-        if (auto b = make_canonical_bind(node.listen, node.port)) {
-            udp_binds.push_back(std::move(*b));
-        }
-    }
-    if (config.p2p_assist.has_value() && config.p2p_assist->enabled) {
-        if (auto b = make_canonical_bind(config.p2p_assist->listen, config.p2p_assist->port)) {
-            udp_binds.push_back(std::move(*b));
-        }
-        if (config.p2p_assist->listen == "::" && config.p2p_assist->dual_stack) {
-            if (auto b4 = make_canonical_bind("0.0.0.0", config.p2p_assist->port)) {
-                udp_binds.push_back(std::move(*b4));
-            }
-        }
-    }
     if (root.contains("links")) {
         if (!root["links"].is_object()) {
             error = "links is not a JSON object";
@@ -1170,12 +1413,16 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                     pcfg.enabled = jp["enabled"].get<bool>();
                 }
                 if (jp.contains("assistAddress")) {
-                    if (!jp["assistAddress"].is_string() ||
-                        jp["assistAddress"].get<std::string>().empty()) {
+                    if (!jp["assistAddress"].is_string()) {
                         error = "link " + name + " p2p has bad assistAddress";
                         return std::nullopt;
                     }
-                    pcfg.assist_address = jp["assistAddress"].get<std::string>();
+                    std::string ahost = jp["assistAddress"].get<std::string>();
+                    if (!validate_host_or_peer_ip(ahost, /*allow_loopback=*/true)) {
+                        error = "link " + name + " p2p has bad assistAddress";
+                        return std::nullopt;
+                    }
+                    pcfg.assist_address = std::move(ahost);
                 }
                 if (jp.contains("assistPort")) {
                     uint64_t ap = 0;
@@ -1204,12 +1451,18 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                     pcfg.rendezvous_id_hex = parsed_settings["linkId"].get<std::string>();
                 }
                 if (jp.contains("bindAddress")) {
-                    if (!jp["bindAddress"].is_string() ||
-                        dns_wire::ip_literal_family(jp["bindAddress"].get<std::string>()) == 0) {
+                    if (!jp["bindAddress"].is_string()) {
                         error = "link " + name + " p2p has bad bindAddress";
                         return std::nullopt;
                     }
-                    pcfg.bind_address = jp["bindAddress"].get<std::string>();
+                    auto bp = parse_normalized_ip_literal(jp["bindAddress"].get<std::string>(),
+                                                          /*allow_brackets=*/false);
+                    if (!bp.has_value() || bp->family != 4 || !bp->is_valid_listener_ip()) {
+                        error = "link " + name +
+                                " p2p has bad bindAddress (expected IPv4 literal; use bindAddressV6 for IPv6)";
+                        return std::nullopt;
+                    }
+                    pcfg.bind_address = bp->canonical;
                 }
                 if (jp.contains("bindPort")) {
                     uint64_t bp = 0;
@@ -1227,12 +1480,18 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                     pcfg.enable_ipv6 = jp["enableIpv6"].get<bool>();
                 }
                 if (jp.contains("bindAddressV6")) {
-                    if (!jp["bindAddressV6"].is_string() ||
-                        dns_wire::ip_literal_family(jp["bindAddressV6"].get<std::string>()) != 6) {
+                    if (!jp["bindAddressV6"].is_string()) {
                         error = "link " + name + " p2p has bad bindAddressV6 (expected IPv6 literal)";
                         return std::nullopt;
                     }
-                    pcfg.bind_address_v6 = jp["bindAddressV6"].get<std::string>();
+                    auto bp6 = parse_normalized_ip_literal(jp["bindAddressV6"].get<std::string>(),
+                                                           /*allow_brackets=*/false);
+                    if (!bp6.has_value() || bp6->was_v4_mapped || bp6->family != 6 ||
+                        !bp6->is_valid_listener_ip()) {
+                        error = "link " + name + " p2p has bad bindAddressV6 (expected IPv6 literal)";
+                        return std::nullopt;
+                    }
+                    pcfg.bind_address_v6 = bp6->canonical;
                 }
                 if (jp.contains("bindPortV6")) {
                     uint64_t bp6 = 0;
@@ -1260,6 +1519,12 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                         if (!split_p2p_endpoint_host_port(mep, mhost, mport)) {
                             error = "link " + name + " p2p has invalid mappedEndpoints entry " + mep;
                             return std::nullopt;
+                        }
+                        if (auto mip = parse_normalized_ip_literal(mhost, false)) {
+                            if (mip->was_v4_mapped || !mip->is_valid_peer_ip(/*allow_loopback=*/true)) {
+                                error = "link " + name + " p2p has invalid mappedEndpoints entry " + mep;
+                                return std::nullopt;
+                            }
                         }
                         pcfg.mapped_endpoints.push_back(mep);
                     }
@@ -1334,12 +1599,16 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                         return std::nullopt;
                     }
                     if (item.contains("address")) {
-                        if (!item["address"].is_string() ||
-                            item["address"].get<std::string>().empty()) {
+                        if (!item["address"].is_string()) {
                             error = "dial link " + name + " has bad address";
                             return std::nullopt;
                         }
-                        link.address = item["address"].get<std::string>();
+                        std::string daddr = item["address"].get<std::string>();
+                        if (!validate_host_or_peer_ip(daddr, /*allow_loopback=*/true)) {
+                            error = "dial link " + name + " has bad address";
+                            return std::nullopt;
+                        }
+                        link.address = std::move(daddr);
                     }
                     if (link.address.empty() != (link.port == 0)) {
                         error = "p2p dial link " + name +
@@ -1352,43 +1621,77 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                         return std::nullopt;
                     }
                     if (item.contains("listen")) {
-                        if (!item["listen"].is_string() ||
-                            dns_wire::ip_literal_family(item["listen"].get<std::string>()) == 0) {
+                        if (!item["listen"].is_string()) {
                             error = "listen link " + name + " has bad listen address";
                             return std::nullopt;
                         }
-                        link.listen = item["listen"].get<std::string>();
-                        if (link.p2p->bind_address.empty()) {
-                            link.p2p->bind_address = link.listen;
-                        }
-                    } else {
-                        link.listen = link.p2p->bind_address.empty() ? "0.0.0.0"
-                                                                     : link.p2p->bind_address;
-                    }
-                    if (link.port != 0 && link.p2p->bind_port == 0) {
-                        link.p2p->bind_port = link.port;
-                    }
-                    if (link.p2p->bind_port != 0) {
-                        auto bind = make_canonical_bind(link.listen, link.p2p->bind_port);
-                        if (!bind.has_value()) {
-                            error = "listen link " + name + " has bad listen address " + link.listen;
+                        auto lp = parse_normalized_ip_literal(item["listen"].get<std::string>(),
+                                                              /*allow_brackets=*/false);
+                        if (!lp.has_value() || !lp->is_valid_listener_ip()) {
+                            error = "listen link " + name + " has bad listen address";
                             return std::nullopt;
                         }
-                        for (const auto& prev : link_binds) {
-                            if (tcp_binds_collide(*bind, prev)) {
-                                error = "listen link " + name + " collides on " + link.listen +
-                                        ":" + std::to_string(link.p2p->bind_port);
+                        link.listen = lp->canonical;
+                        if (lp->family == 4) {
+                            if (link.p2p->bind_address.empty()) {
+                                link.p2p->bind_address = lp->canonical;
+                            }
+                            if (link.port != 0 && link.p2p->bind_port == 0) {
+                                link.p2p->bind_port = link.port;
+                            }
+                        } else {
+                            if (!link.p2p->enable_ipv6) {
+                                error = "listen link " + name +
+                                        " cannot use IPv6 listen when p2p enableIpv6 is false";
                                 return std::nullopt;
                             }
-                        }
-                        for (const auto& prev : existing_binds) {
-                            if (tcp_binds_collide(*bind, prev)) {
-                                error = "listen link " + name + " collides with listener on " +
-                                        link.listen + ":" + std::to_string(link.p2p->bind_port);
-                                return std::nullopt;
+                            if (link.p2p->bind_address_v6.empty()) {
+                                link.p2p->bind_address_v6 = lp->canonical;
+                            }
+                            if (link.port != 0 && link.p2p->bind_port_v6 == 0) {
+                                link.p2p->bind_port_v6 = link.port;
+                            }
+                            if (lp->is_loopback() && link.p2p->bind_address.empty()) {
+                                link.p2p->bind_address = "127.0.0.1";
                             }
                         }
-                        link_binds.push_back(std::move(*bind));
+                    } else {
+                        if (!link.p2p->bind_address.empty()) {
+                            link.listen = link.p2p->bind_address;
+                            if (link.port != 0 && link.p2p->bind_port == 0) {
+                                link.p2p->bind_port = link.port;
+                            }
+                        } else if (link.p2p->enable_ipv6 && !link.p2p->bind_address_v6.empty()) {
+                            link.listen = link.p2p->bind_address_v6;
+                            if (link.port != 0 && link.p2p->bind_port_v6 == 0) {
+                                link.p2p->bind_port_v6 = link.port;
+                            }
+                        } else {
+                            link.listen = "0.0.0.0";
+                            if (link.port != 0 && link.p2p->bind_port == 0) {
+                                link.p2p->bind_port = link.port;
+                            }
+                        }
+                    }
+                }
+                if (link.p2p->bind_port != 0) {
+                    const std::string eff_v4 =
+                        link.p2p->bind_address.empty() ? "0.0.0.0" : link.p2p->bind_address;
+                    auto b4 = make_canonical_bind(eff_v4, link.p2p->bind_port);
+                    if (!b4.has_value() || !bind_tracker.add_tcp(*b4, "link " + name, error)) {
+                        if (error.empty()) error = "link " + name + " has bad p2p bindAddress";
+                        return std::nullopt;
+                    }
+                }
+                if (link.p2p->enable_ipv6 && link.p2p->bind_port_v6 != 0) {
+                    const std::string eff_v6 =
+                        !link.p2p->bind_address_v6.empty()
+                            ? link.p2p->bind_address_v6
+                            : (link.p2p->bind_address == "127.0.0.1" ? "::1" : "::");
+                    auto b6 = make_canonical_bind(eff_v6, link.p2p->bind_port_v6);
+                    if (!b6.has_value() || !bind_tracker.add_tcp(*b6, "link " + name, error)) {
+                        if (error.empty()) error = "link " + name + " has bad p2p bindAddressV6";
+                        return std::nullopt;
                     }
                 }
             } else {
@@ -1405,12 +1708,16 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                         error = "dial link " + name + " cannot set listen";
                         return std::nullopt;
                     }
-                    if (!item.contains("address") || !item["address"].is_string() ||
-                        item["address"].get<std::string>().empty()) {
+                    if (!item.contains("address") || !item["address"].is_string()) {
                         error = "dial link " + name + " needs address";
                         return std::nullopt;
                     }
-                    link.address = item["address"].get<std::string>();
+                    std::string daddr = item["address"].get<std::string>();
+                    if (!validate_host_or_peer_ip(daddr, /*allow_loopback=*/true)) {
+                        error = "dial link " + name + " has bad address";
+                        return std::nullopt;
+                    }
+                    link.address = std::move(daddr);
 
                     if (item.contains("via")) {
                         if (!item["via"].is_string()) {
@@ -1451,27 +1758,16 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                         error = "listen link " + name + " needs listen";
                         return std::nullopt;
                     }
-                    link.listen = item["listen"].get<std::string>();
-                    auto bind = make_canonical_bind(link.listen, link.port);
+                    const std::string raw_listen = item["listen"].get<std::string>();
+                    auto bind = make_canonical_bind(raw_listen, link.port);
                     if (!bind.has_value()) {
-                        error = "listen link " + name + " has bad listen address " + link.listen;
+                        error = "listen link " + name + " has bad listen address " + raw_listen;
                         return std::nullopt;
                     }
-                    for (const auto& prev : link_binds) {
-                        if (tcp_binds_collide(*bind, prev)) {
-                            error = "listen link " + name + " collides on " + link.listen + ":" +
-                                    std::to_string(link.port);
-                            return std::nullopt;
-                        }
+                    link.listen = bind->canonical;
+                    if (!bind_tracker.add_tcp(*bind, "listen link " + name, error)) {
+                        return std::nullopt;
                     }
-                    for (const auto& prev : existing_binds) {
-                        if (tcp_binds_collide(*bind, prev)) {
-                            error = "listen link " + name + " collides with listener on " +
-                                    link.listen + ":" + std::to_string(link.port);
-                            return std::nullopt;
-                        }
-                    }
-                    link_binds.push_back(std::move(*bind));
                 }
             }
 
@@ -1667,25 +1963,48 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                     const std::string raw = entry.get<std::string>();
                     const auto slash = raw.find('/');
                     if (slash == std::string::npos) {
-                        auto ip = ip_stack::IpAddr::parse(raw);
-                        if (!ip.has_value()) {
+                        auto ip = parse_normalized_ip_literal(raw, /*allow_brackets=*/false);
+                        if (!ip.has_value() || !ip->is_valid_peer_ip(/*allow_loopback=*/true)) {
                             error = "listen link " + name + " allowFrom has invalid IP " + raw;
                             return std::nullopt;
                         }
-                        link.allow_from.push_back(ip->to_string() + (ip->is_v4() ? "/32" : "/128"));
+                        link.allow_from.push_back(ip->canonical +
+                                                  (ip->family == 4 ? "/32" : "/128"));
                     } else {
+                        std::string norm_cidr = raw;
+                        const std::string ip_part = raw.substr(0, slash);
+                        const std::string len_part = raw.substr(slash + 1);
+                        auto ip = parse_normalized_ip_literal(ip_part, /*allow_brackets=*/false);
+                        if (!ip.has_value()) {
+                            error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
+                            return std::nullopt;
+                        }
+                        if (ip->was_v4_mapped) {
+                            uint32_t plen = 0;
+                            if (!bgp::parse_strict_u32_decimal(len_part, plen) ||
+                                plen < 96u || plen > 128u) {
+                                error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
+                                return std::nullopt;
+                            }
+                            norm_cidr = ip->canonical + "/" + std::to_string(plen - 96u);
+                        }
                         std::string why;
-                        auto cidr = bgp::parse_interface_cidr(raw, &why);
+                        auto cidr = bgp::parse_interface_cidr(norm_cidr, &why);
                         if (!cidr.has_value()) {
                             // Also allow `/0` if explicitly configured as `"0.0.0.0/0"` or `"::/0"`.
-                            auto sc = bgp::parse_strict_cidr(raw, &why);
-                            if (!sc.has_value()) {
+                            auto sc = bgp::parse_strict_cidr(norm_cidr, &why);
+                            if (!sc.has_value() || sc->prefix != 0) {
                                 error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
                                 return std::nullopt;
                             }
                             link.allow_from.push_back(sc->network.to_string() + "/" +
                                                       std::to_string(sc->prefix));
                         } else {
+                            if (ip->is_multicast_or_reserved() || ip->is_link_local() ||
+                                ip->is_this_network_v4_nonzero()) {
+                                error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
+                                return std::nullopt;
+                            }
                             const ip_stack::IpCidr canon = bgp::canonicalize_cidr(*cidr);
                             link.allow_from.push_back(canon.network.to_string() + "/" +
                                                       std::to_string(canon.prefix));
@@ -1913,19 +2232,10 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 error = "bad bgp listen address " + blisten;
                 return std::nullopt;
             }
-            for (const auto& prev : link_binds) {
-                if (tcp_binds_collide(*bbind, prev)) {
-                    error = "bgp listen collides with link listener";
-                    return std::nullopt;
-                }
+            if (!bind_tracker.add_tcp(*bbind, "bgp listen", error)) {
+                return std::nullopt;
             }
-            for (const auto& prev : existing_binds) {
-                if (tcp_binds_collide(*bbind, prev)) {
-                    error = "bgp listen collides with existing listener";
-                    return std::nullopt;
-                }
-            }
-            bgp.listen = blisten;
+            bgp.listen = bbind->canonical;
         } else if (bgp_obj.contains("listenPort") || bgp_obj.contains("port")) {
             error = "bgp listenPort requires listen";
             return std::nullopt;
@@ -1956,12 +2266,12 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                     }
                     eport = static_cast<uint16_t>(ep);
                 }
-                auto ebind = make_canonical_bind(addr, eport);
-                if (!ebind.has_value() || ebind->wildcard) {
+                auto eparsed = parse_normalized_ip_literal(addr, /*allow_brackets=*/false);
+                if (!eparsed.has_value() || !eparsed->is_valid_peer_ip(/*allow_loopback=*/true)) {
                     error = "bgp externalNeighbor has bad address " + addr;
                     return std::nullopt;
                 }
-                if (!seen_ext.insert({ebind->canonical, eport}).second) {
+                if (!seen_ext.insert({eparsed->canonical, eport}).second) {
                     error = "duplicate bgp externalNeighbor " + addr + ":" +
                             std::to_string(eport);
                     return std::nullopt;
@@ -1984,12 +2294,13 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 if (!parse_common_bgp_neighbor(ext_item, bgp.asn, bgp.route_maps,
                                                /*default_keepalive=*/60,
                                                /*default_hold=*/180,
-                                               "bgp externalNeighbor " + addr, common, error)) {
+                                               "bgp externalNeighbor " + eparsed->canonical,
+                                               common, error)) {
                     return std::nullopt;
                 }
 
                 BgpExternalNeighborServerConfig ext;
-                ext.address = addr;
+                ext.address = eparsed->canonical;
                 ext.port = eport;
                 ext.passive = passive;
                 ext.remote_asn = common.remote_asn;
@@ -2026,37 +2337,7 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
             error = "forwards is not a JSON array";
             return std::nullopt;
         }
-        std::vector<CanonicalIpBind> all_tcp_binds = existing_binds;
-        all_tcp_binds.insert(all_tcp_binds.end(), link_binds.begin(), link_binds.end());
-        if (config.bgp.has_value() && config.bgp->listen.has_value()) {
-            if (auto b = make_canonical_bind(*config.bgp->listen, config.bgp->listen_port)) {
-                all_tcp_binds.push_back(std::move(*b));
-            }
-        }
-
-        std::vector<CanonicalIpBind> all_udp_binds = udp_binds;
-        for (const auto& link : config.links) {
-            if (link.p2p.has_value() && link.p2p->enabled) {
-                const std::string& b4 =
-                    link.p2p->bind_address.empty() ? link.listen : link.p2p->bind_address;
-                if (!b4.empty() && link.p2p->bind_port != 0) {
-                    if (auto b = make_canonical_bind(b4, link.p2p->bind_port)) {
-                        all_udp_binds.push_back(std::move(*b));
-                    }
-                }
-                if (link.p2p->enable_ipv6 && !link.p2p->bind_address_v6.empty() &&
-                    link.p2p->bind_port_v6 != 0) {
-                    if (auto b6 = make_canonical_bind(link.p2p->bind_address_v6,
-                                                      link.p2p->bind_port_v6)) {
-                        all_udp_binds.push_back(std::move(*b6));
-                    }
-                }
-            }
-        }
-
         std::set<std::string> forward_tags;
-        std::vector<CanonicalIpRangeBind> tcp_fwd_ranges;
-        std::vector<CanonicalIpRangeBind> udp_fwd_ranges;
         size_t total_forward_bindings = 0;
 
         static const std::set<std::string> kAllowedForwardKeys = {
@@ -2103,6 +2384,7 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 error = "forward " + fwd.tag + " has bad listen address " + fwd.listen;
                 return std::nullopt;
             }
+            fwd.listen = host_bind->canonical;
 
             if (!item.contains("ports") ||
                 !parse_forward_ports(item["ports"], fwd.port_ranges, error)) {
@@ -2132,22 +2414,26 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
                 error = "forward " + fwd.tag + " needs string target";
                 return std::nullopt;
             }
-            std::string clean_target = item["target"].get<std::string>();
-            if (clean_target.size() >= 2 &&
-                clean_target.front() == '[' && clean_target.back() == ']') {
-                clean_target = clean_target.substr(1, clean_target.size() - 2);
+            const std::string raw_target = item["target"].get<std::string>();
+            const bool target_has_bracket =
+                raw_target.find('[') != std::string::npos ||
+                raw_target.find(']') != std::string::npos;
+            std::string clean_target = raw_target;
+            if (auto tip = parse_normalized_ip_literal(raw_target, /*allow_brackets=*/true)) {
+                if (tip->was_v4_mapped || !tip->is_valid_peer_ip(/*allow_loopback=*/false)) {
+                    error = "forward " + fwd.tag +
+                            " target cannot be loopback, unspecified, link-local, mapped, or multicast";
+                    return std::nullopt;
+                }
+                clean_target = tip->canonical;
+            } else if (target_has_bracket) {
+                error = "forward " + fwd.tag + " has invalid bracketed target";
+                return std::nullopt;
             }
             if (clean_target.empty() ||
                 dns_wire::normalize_host(clean_target) == "localhost") {
                 error = "forward " + fwd.tag + " has invalid target";
                 return std::nullopt;
-            }
-            if (auto tip = ip_stack::IpAddr::parse(clean_target); tip.has_value()) {
-                if (bgp::is_unspecified_addr(*tip) || bgp::is_loopback_addr(*tip) ||
-                    bgp::is_multicast_or_broadcast_addr(*tip) || bgp::is_link_local_v6(*tip)) {
-                    error = "forward " + fwd.tag + " target cannot be loopback, unspecified, link-local, or multicast";
-                    return std::nullopt;
-                }
             }
             fwd.target = std::move(clean_target);
 
@@ -2214,37 +2500,11 @@ std::optional<ServerConfig> ServerConfig::parse(const std::string& text,
 
                 CanonicalIpRangeBind rb{host_bind->family, host_bind->canonical,
                                         host_bind->wildcard, pr.start, pr.end};
-                if (use_tcp) {
-                    for (const auto& prev : all_tcp_binds) {
-                        if (range_collides_with_single(rb, prev)) {
-                            error = "forward " + fwd.tag + " collides with TCP listener on port " +
-                                    std::to_string(prev.port);
-                            return std::nullopt;
-                        }
-                    }
-                    for (const auto& prev_r : tcp_fwd_ranges) {
-                        if (ranges_collide(rb, prev_r)) {
-                            error = "forward " + fwd.tag + " collides with existing TCP forward range";
-                            return std::nullopt;
-                        }
-                    }
-                    tcp_fwd_ranges.push_back(rb);
+                if (use_tcp && !bind_tracker.add_tcp_range(rb, fwd.tag, error)) {
+                    return std::nullopt;
                 }
-                if (use_udp) {
-                    for (const auto& prev : all_udp_binds) {
-                        if (range_collides_with_single(rb, prev)) {
-                            error = "forward " + fwd.tag + " collides with UDP listener on port " +
-                                    std::to_string(prev.port);
-                            return std::nullopt;
-                        }
-                    }
-                    for (const auto& prev_r : udp_fwd_ranges) {
-                        if (ranges_collide(rb, prev_r)) {
-                            error = "forward " + fwd.tag + " collides with existing UDP forward range";
-                            return std::nullopt;
-                        }
-                    }
-                    udp_fwd_ranges.push_back(rb);
+                if (use_udp && !bind_tracker.add_udp_range(rb, fwd.tag, error)) {
+                    return std::nullopt;
                 }
             }
 

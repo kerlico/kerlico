@@ -25,8 +25,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -145,14 +147,21 @@ void run_mesh_cycle() {
         "mlkem768x25519plus.native.1rtt." + b64url_nopad(vless_x25519_pub);
     const std::string vless_uuid = "b7a1e1c0-3b2a-4f10-9a77-123456789abc";
 
+    const std::string pid = std::to_string(::getpid());
     const std::string f_b_key =
-        write_secret_file("/tmp/mesh_b_nitrogen.key", b64_encode(b_x25519_priv) + "\n");
+        write_secret_file("/tmp/mesh_b_nitrogen_" + pid + ".key", b64_encode(b_x25519_priv) + "\n");
     const std::string f_c_key =
-        write_secret_file("/tmp/mesh_c_nitrogen.key", b64_encode(c_x25519_priv) + "\n");
+        write_secret_file("/tmp/mesh_c_nitrogen_" + pid + ".key", b64_encode(c_x25519_priv) + "\n");
     const std::string f_ab_psk =
-        write_secret_file("/tmp/mesh_ab_nitrogen.psk", b64_encode(ab_psk) + "\n");
+        write_secret_file("/tmp/mesh_ab_nitrogen_" + pid + ".psk", b64_encode(ab_psk) + "\n");
     const std::string f_bak_psk =
-        write_secret_file("/tmp/mesh_ac_backup.psk", b64_encode(backup_psk) + "\n");
+        write_secret_file("/tmp/mesh_ac_backup_" + pid + ".psk", b64_encode(backup_psk) + "\n");
+    struct MeshSecretCleanup {
+        std::vector<std::string> paths;
+        ~MeshSecretCleanup() {
+            for (const auto& p : paths) ::unlink(p.c_str());
+        }
+    } secret_cleanup{{f_b_key, f_c_key, f_ab_psk, f_bak_psk}};
 
     const uint16_t port_ab = free_tcp_port();
     const uint16_t port_c_vless = free_tcp_port();
@@ -382,13 +391,19 @@ void run_mesh_cycle() {
         server_c.set_overlay_options(std::move(opts_c));
 
         std::string err;
-        assert(Server::check_config(cfg_c.dump(), builtin_modules(), err));
-        assert(Server::check_config(cfg_b.dump(), builtin_modules(), err));
-        assert(Server::check_config(cfg_a.dump(), builtin_modules(), err));
+        const auto chk_c = Server::check_config(cfg_c.dump(), builtin_modules(), err);
+        assert(chk_c.has_value());
+        const auto chk_b = Server::check_config(cfg_b.dump(), builtin_modules(), err);
+        assert(chk_b.has_value());
+        const auto chk_a = Server::check_config(cfg_a.dump(), builtin_modules(), err);
+        assert(chk_a.has_value());
 
-        assert(server_c.run(cfg_c.dump(), err));
-        assert(server_b.run(cfg_b.dump(), err));
-        assert(server_a.run(cfg_a.dump(), err));
+        const bool started_c = server_c.run(cfg_c.dump(), err);
+        assert(started_c);
+        const bool started_b = server_b.run(cfg_b.dump(), err);
+        assert(started_b);
+        const bool started_a = server_a.run(cfg_a.dump(), err);
+        assert(started_a);
 
         const auto pfx_c_v4 = *bgp::parse_strict_cidr("10.3.0.0/16");
         const auto pfx_c_v6 = *bgp::parse_strict_cidr("fd03::/64");
@@ -502,6 +517,9 @@ struct LocalEchoBlock {
     std::vector<int> udp_fds;
     std::atomic<bool> stopping{false};
     std::vector<std::thread> workers;
+    std::mutex client_mu;
+    std::vector<int> client_fds;
+    std::vector<std::thread> client_threads;
 
     void start(uint16_t count) {
         for (int attempt = 0; attempt < 64; ++attempt) {
@@ -559,7 +577,13 @@ struct LocalEchoBlock {
                         if (errno == EINTR) continue;
                         break;
                     }
-                    std::thread([cfd, port]() {
+                    std::lock_guard<std::mutex> lock(client_mu);
+                    if (stopping.load(std::memory_order_acquire)) {
+                        ::close(cfd);
+                        break;
+                    }
+                    client_fds.push_back(cfd);
+                    client_threads.emplace_back([this, cfd, port]() {
                         const std::string prefix = "P" + std::to_string(port) + ":";
                         bool sent_prefix = false;
                         char buf[16384];
@@ -579,8 +603,13 @@ struct LocalEchoBlock {
                                 off += static_cast<size_t>(w);
                             }
                         }
+                        {
+                            std::lock_guard<std::mutex> inner_lock(client_mu);
+                            auto it = std::find(client_fds.begin(), client_fds.end(), cfd);
+                            if (it != client_fds.end()) client_fds.erase(it);
+                        }
                         ::close(cfd);
-                    }).detach();
+                    });
                 }
             });
 
@@ -621,6 +650,21 @@ struct LocalEchoBlock {
         }
         for (auto& t : workers) {
             if (t.joinable()) t.join();
+        }
+        std::vector<std::thread> active_clients;
+        {
+            std::lock_guard<std::mutex> lock(client_mu);
+            for (int cfd : client_fds) {
+                if (cfd >= 0) ::shutdown(cfd, SHUT_RDWR);
+            }
+            active_clients.swap(client_threads);
+        }
+        for (auto& t : active_clients) {
+            if (t.joinable()) t.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(client_mu);
+            client_fds.clear();
         }
         tcp_fds.clear();
         udp_fds.clear();
@@ -999,11 +1043,16 @@ void run_bgp_port_forward_e2e() {
             }
             if (dest.transport == Transport::Tcp) {
                 // Wait briefly for loopback nonblocking connect completion before adoption.
-                fd_set wfds;
-                FD_ZERO(&wfds);
-                FD_SET(fd, &wfds);
-                timeval tv{1, 0};
-                if (::select(fd + 1, nullptr, &wfds, nullptr, &tv) <= 0) {
+                pollfd pfd{fd, POLLOUT, 0};
+                int prc = 0;
+                do {
+                    prc = ::poll(&pfd, 1, 1000);
+                } while (prc < 0 && errno == EINTR);
+                int so_err = 0;
+                socklen_t err_len = sizeof(so_err);
+                if (prc <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 ||
+                    ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) != 0 ||
+                    so_err != 0) {
                     ::close(fd);
                     stream->abort();
                     return;
@@ -1042,9 +1091,12 @@ void run_bgp_port_forward_e2e() {
         }
 
         std::string err;
-        assert(server_b.run(cfg_b.dump(), err) && err.empty());
-        assert(server_r.run(cfg_r.dump(), err) && err.empty());
-        assert(server_a.run(cfg_a.dump(), err) && err.empty());
+        const bool ok_b = server_b.run(cfg_b.dump(), err);
+        assert(ok_b && err.empty());
+        const bool ok_r = server_r.run(cfg_r.dump(), err);
+        assert(ok_r && err.empty());
+        const bool ok_a = server_a.run(cfg_a.dump(), err);
+        assert(ok_a && err.empty());
 
         const auto pfx_b = *bgp::parse_strict_cidr("10.30.0.1/32");
         const auto pfx_a = *bgp::parse_strict_cidr("10.10.0.1/32");

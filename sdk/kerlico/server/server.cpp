@@ -325,15 +325,25 @@ void Server::set_overlay_options(bgp::OverlayRouter::Options options) {
 }
 
 void Server::stop() {
-    // 1. Drain API callbacks while handlers still exist.
+    // 1. Drain API callbacks while user_ops_ and nodes_ still exist.
     api_server_.reset();
-    // 2. Stop host port forwarders before tearing down BGP.
+    // 2. Stop host port forwarders, external DNS listener, and inbound proxy nodes
+    //    before tearing down the BGP overlay router.
     if (port_forwards_) {
         port_forwards_->stop();
         port_forwards_.reset();
     }
+    if (dns_listener_) {
+        dns_listener_->stop();
+        dns_listener_.reset();
+    }
+    nodes_.clear();
+    {
+        std::lock_guard<std::mutex> lock(user_ops_mutex_);
+        user_ops_.clear();
+    }
     // 3. Withdraw BGP exports, fence routing callbacks, abort forward client streams,
-    //    remove owned routes, and release TUN before stopping link workers.
+    //    remove owned routes, and release TUN before stopping peer link workers.
     if (overlay_router_) {
         overlay_router_->stop();
     }
@@ -350,14 +360,8 @@ void Server::stop() {
         p2p_assist_server_->stop();
         p2p_assist_server_.reset();
     }
-    // 5. Destroy BGP router, stop inbound proxy nodes, and release DNS.
+    // 5. Destroy BGP router after all links and listeners have stopped.
     overlay_router_.reset();
-    nodes_.clear();
-    {
-        std::lock_guard<std::mutex> lock(user_ops_mutex_);
-        user_ops_.clear();
-    }
-    dns_listener_.reset();
 }
 
 std::shared_ptr<PeerLink> Server::peer_link(const std::string& name) const {
@@ -489,29 +493,19 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         return false;
     };
 
-    // 1. Ensure standalone DNS module is installed (reusing the instance created
+    // 1. Ensure standalone DNS resolver is installed (reusing the instance created
     //    during install_landings if already configured).
     auto resolver = outbound_.dns();
     if (!resolver) {
         resolver = std::make_shared<DnsResolver>(config.dns);
         outbound_.set_dns(resolver);
     }
-    if (config.dns.listen.has_value()) {
-        auto listener = std::make_unique<DnsListener>(resolver);
-        uint16_t lport = config.dns.listen_port.value_or(53);
-        if (!listener->start(*config.dns.listen, lport)) {
-            error = "dns listener failed to bind " + *config.dns.listen + ":" +
-                    std::to_string(lport);
-            return fail();
-        }
-        dns_listener_ = std::move(listener);
-    }
 
     // 1b. Enforce built-in post-rule private/loopback IP bypass in production Server
     //     (docs/architecture.md §2.3 & §4.2: private/loopback IP literals never leak to landings).
     outbound_.set_bypass_private_ip(true);
 
-    // 2. Register per-node routing & default DNS invocation before starting nodes.
+    // 2. Register per-node routing & default DNS invocation before starting overlay or nodes.
     for (const auto& node : config.nodes) {
         NodeRoute route;
         route.rules = node.rules;
@@ -526,32 +520,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         outbound_.set_node_route(node.tag, std::move(route));
     }
 
-    // 3. Start inbound nodes.
-    for (const auto& node : config.nodes) {
-        const auto* module = find_inbound(modules_, node.protocol, error);
-        if (!module) return fail();
-        InboundSpec spec;
-        spec.tag = node.tag;
-        spec.protocol = node.protocol;
-        spec.listen = node.listen;
-        spec.port = node.port;
-        spec.settings = parse_object(node.settings_json);
-        spec.accounts = node_accounts(node, spec.accounts_external);
-        std::string why;
-        auto started = module->make_inbound(spec, outbound_, stats_, why);
-        if (!started) {
-            error = "node " + node.tag + " failed to start";
-            if (!why.empty()) error += ": " + why;
-            return fail();
-        }
-        UserOps ops = started->user_ops();
-        if (ops.add || ops.remove) {
-            register_user_ops(node.tag, std::move(ops.add), std::move(ops.remove));
-        }
-        nodes_.push_back(std::move(started));
-    }
-
-    // 3b. Start optional opt-in upstream P2P rendezvous broker (`p2pAssist`) before peer links.
+    // 3. Start optional opt-in upstream P2P rendezvous broker (`p2pAssist`) before peer links.
     if (config.p2p_assist.has_value() && config.p2p_assist->enabled) {
         auto assist = std::make_unique<P2pAssistServer>(*config.p2p_assist);
         std::string why;
@@ -572,7 +541,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         }
     }
 
-    // 4. Start authenticated peer links (after landings and DNS are installed).
+    // 4. Start authenticated peer links (after landings and DNS resolver are installed).
     for (const auto& link : config.links) {
         const auto* module = find_link(modules_, link.protocol, error);
         if (!module) return fail();
@@ -639,7 +608,8 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         links_[link.name] = std::shared_ptr<PeerLink>(std::move(started));
     }
 
-    // 5. Start optional MP-BGP OverlayRouter and attach configured neighbor links.
+    // 5. Start optional MP-BGP OverlayRouter and attach configured neighbor links
+    //    before opening proxy nodes, external DNS listeners, or port forwarders.
     if (bgp_cfg.has_value()) {
         underlay_endpoint_hosts_.clear();
         for (const auto& link : config.links) {
@@ -699,7 +669,42 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         overlay_router_ = std::move(router);
     }
 
-    // 5b. Start optional built-in BGP port-forwarding reactor (`forwards`).
+    // 6. Start inbound proxy nodes, external DNS listener, and BGP port forwarders.
+    for (const auto& node : config.nodes) {
+        const auto* module = find_inbound(modules_, node.protocol, error);
+        if (!module) return fail();
+        InboundSpec spec;
+        spec.tag = node.tag;
+        spec.protocol = node.protocol;
+        spec.listen = node.listen;
+        spec.port = node.port;
+        spec.settings = parse_object(node.settings_json);
+        spec.accounts = node_accounts(node, spec.accounts_external);
+        std::string why;
+        auto started = module->make_inbound(spec, outbound_, stats_, why);
+        if (!started) {
+            error = "node " + node.tag + " failed to start";
+            if (!why.empty()) error += ": " + why;
+            return fail();
+        }
+        UserOps ops = started->user_ops();
+        if (ops.add || ops.remove) {
+            register_user_ops(node.tag, std::move(ops.add), std::move(ops.remove));
+        }
+        nodes_.push_back(std::move(started));
+    }
+
+    if (config.dns.listen.has_value()) {
+        auto listener = std::make_unique<DnsListener>(resolver);
+        uint16_t lport = config.dns.listen_port.value_or(53);
+        if (!listener->start(*config.dns.listen, lport)) {
+            error = "dns listener failed to bind " + *config.dns.listen + ":" +
+                    std::to_string(lport);
+            return fail();
+        }
+        dns_listener_ = std::move(listener);
+    }
+
     if (!config.forwards.empty()) {
         if (!overlay_router_ || !overlay_router_->has_forward_client_stack()) {
             error = "forwards require an active bgp forward client stack";
@@ -714,7 +719,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
         port_forwards_ = std::move(pf);
     }
 
-    // 6. Start optional gRPC management API over HTTP/2.
+    // 7. Start optional gRPC management API over HTTP/2.
     if (config.api.has_value()) {
         auto api = std::make_unique<GrpcApiServer>(
             stats_,

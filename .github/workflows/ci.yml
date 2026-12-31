@@ -26,7 +26,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - run: cmake -S . -B build
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel 4
       - run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 180
       - name: Check all pinned modules are registered
@@ -70,7 +70,7 @@ jobs:
         with:
           persist-credentials: false
       - run: git submodule update --init --recursive --depth 1 -- "protocols/$PROTOCOL"
-      - run: cmake -S "protocols/$PROTOCOL" -B build -DKERLICO_SDK_DIR="$GITHUB_WORKSPACE"
+      - run: cmake -S "protocols/$PROTOCOL" -B build -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR="$GITHUB_WORKSPACE"
       - run: cmake --build build --parallel 4
       - run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 180
       - name: Check the built-in module and example configuration

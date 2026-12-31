@@ -149,7 +149,7 @@ Name files `NNNN-short-title.md`. Each record has Context, Decision, Alternative
 
 ## 3. Code
 
-- Use C++20 and CMake 3.22 or newer. The Kerlico entry points declare 3.21, but a clean build configures the vendored BoringSSL, which requires 3.22. The compile flags come from `sdk/cmake/KerlicoDefaults.cmake` (`-Wall -Wextra`, asserts enabled in Debug and Release).
+- Use C++20 and CMake 3.22 or newer. The Kerlico entry points declare CMake 3.22, matching the vendored BoringSSL requirement. The compile flags come from `sdk/cmake/KerlicoDefaults.cmake` (`-Wall -Wextra`, asserts enabled in Debug and Release).
 - Include headers root-relative: `#include "kerlico/outbound/outbound.hpp"` for the SDK, `#include "foo.hpp"` for the repository's own `src/`.
 - Rules from `docs/architecture.md` that every repository keeps:
   - Protocol inbounds only authenticate and hand off a flow; only `kerlico-outbound` dials.

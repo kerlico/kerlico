@@ -12,8 +12,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <netinet/in.h>
+#include <optional>
 #include <string>
 #include <sys/socket.h>
 #include <unordered_map>
@@ -41,6 +45,13 @@ public:
     size_t bound_socket_count() const noexcept { return bindings_.size(); }
 
 private:
+    struct PendingUdpDatagram {
+        uint32_t binding_index{0};
+        sockaddr_storage peer_addr{};
+        socklen_t peer_len{0};
+        std::vector<uint8_t> payload;
+    };
+
     struct RuleState {
         std::string tag;
         std::string target;
@@ -49,6 +60,14 @@ private:
         bool target_is_literal{false};
         TrafficCounters normal_counters;
         TrafficCounters adopted_tcp_counters;
+
+        mutable std::mutex dns_mu;
+        mutable std::vector<std::string> cached_v4;
+        mutable std::vector<std::string> cached_v6;
+        mutable int64_t cache_expires_ns{0};
+        mutable int64_t cache_refresh_ns{0};
+        mutable bool dns_resolving{false};
+        mutable std::vector<PendingUdpDatagram> waiting_udp;
     };
 
     struct Binding {
@@ -74,6 +93,7 @@ private:
     };
 
     struct UdpSession {
+        std::mutex send_mu;
         int listen_fd{-1};
         sockaddr_storage client_addr{};
         socklen_t client_len{0};
@@ -83,16 +103,55 @@ private:
         std::atomic<bool> active{true};
     };
 
+    using UdpLruList = std::list<UdpSessionKey>;
+
+    struct UdpSessionEntry {
+        std::shared_ptr<UdpSession> session;
+        UdpLruList::iterator lru_it;
+        int64_t lru_ns{0};
+    };
+
+    struct WorkerEntry {
+        CompactThread thread;
+        std::atomic<bool> done{false};
+    };
+
+    static void retire_udp_session(UdpSession& sess) noexcept;
+
     bool register_poll_read(int fd, uint32_t token);
+    bool set_poll_read_enabled(int fd, uint32_t token, bool enabled) noexcept;
+    void pause_tcp_accepts(int64_t resume_ns) noexcept;
+    void resume_tcp_accepts() noexcept;
     void close_all_fds() noexcept;
     void wake_loop() noexcept;
     void event_loop();
     void handle_tcp_accept(uint32_t binding_index);
     void handle_udp_readable(uint32_t binding_index, uint8_t* scratch, size_t scratch_cap);
-    void resolve_rule_target(const RuleState& rule,
-                             std::vector<std::string>& v4,
-                             std::vector<std::string>& v6) const;
+    void process_udp_datagram(uint32_t binding_index,
+                              const sockaddr_storage& peer_ss,
+                              socklen_t peer_len,
+                              const uint8_t* data,
+                              size_t len,
+                              bool allow_async_dns);
+    void drain_ready_udp_packets();
+    void resolve_rule_target_blocking(RuleState& rule,
+                                      std::vector<std::string>& v4,
+                                      std::vector<std::string>& v6) const;
+    bool try_get_cached_rule_target(RuleState& rule,
+                                    int64_t now_ns,
+                                    std::vector<std::string>& v4,
+                                    std::vector<std::string>& v6,
+                                    bool& should_refresh,
+                                    bool& negative_cached) const;
+    void schedule_async_dns_refresh(uint32_t rule_index,
+                                    std::optional<PendingUdpDatagram> waiting_pkt);
+    void evict_one_udp_session_lru(int64_t now_ns);
     void sweep_expired_udp_sessions(int64_t now_ns);
+
+    void begin_workers_shutdown();
+    bool spawn_worker(std::function<void()> fn);
+    void reap_finished_workers();
+    void join_all_workers();
 
     bgp::OverlayRouter& router_;
     std::shared_ptr<DnsResolver> dns_;
@@ -100,12 +159,23 @@ private:
 
     int poll_fd_{-1};
     int wake_pipe_[2]{-1, -1};
-    std::vector<RuleState> rules_;
+    std::vector<std::unique_ptr<RuleState>> rules_;
     std::vector<Binding> bindings_;
-    std::unordered_map<UdpSessionKey, std::shared_ptr<UdpSession>, UdpSessionKeyHash> udp_sessions_;
+    UdpLruList udp_lru_;
+    std::unordered_map<UdpSessionKey, UdpSessionEntry, UdpSessionKeyHash> udp_sessions_;
 
-    ip_stack::WorkerReaper worker_reaper_;
+    bool tcp_accept_paused_{false};
+    int64_t accept_resume_ns_{0};
+
+    std::mutex ready_udp_mu_;
+    std::vector<PendingUdpDatagram> ready_udp_packets_;
+
+    std::mutex workers_mu_;
+    bool workers_shutdown_{false};
+    std::vector<std::shared_ptr<WorkerEntry>> workers_;
+
     std::atomic<size_t> in_flight_tcp_dials_{0};
+    std::atomic<size_t> in_flight_dns_jobs_{0};
     std::atomic<bool> started_{false};
     std::atomic<bool> stopping_{false};
     CompactThread loop_thread_;

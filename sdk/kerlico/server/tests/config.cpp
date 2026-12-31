@@ -130,6 +130,65 @@ int main() {
         assert(config->nodes[0].accounts_json.empty());
     }
 
+    // Malformed or empty rules (zero known matchers, unknown keys, non-array or empty matchers).
+    assert(rejected(R"({
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                     "rules": [{ "outbound": "native-v4" }] }]
+    })"));
+    assert(rejected(R"({
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                     "rules": [{ "domains": ["example.com"], "outbound": "native-v4" }] }]
+    })"));
+    assert(rejected(R"({
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                     "rules": [{ "domain": "example.com", "outbound": "native-v4" }] }]
+    })"));
+    assert(rejected(R"({
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                     "rules": [{ "domain": [], "outbound": "native-v4" }] }]
+    })"));
+    assert(rejected(R"({
+      "inbounds": [{ "tag": "n", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+                     "rules": [{ "domain": [""], "outbound": "native-v4" }] }]
+    })"));
+
+    // Wildcard vs specific-IP port collisions on the same transport across inbounds, api, and dns.
+    assert(rejected(R"({
+      "inbounds": [
+        { "tag": "n1", "protocol": "mock", "listen": "0.0.0.0", "port": 1080 },
+        { "tag": "n2", "protocol": "mock", "listen": "127.0.0.1", "port": 1080 }
+      ]
+    })"));
+    assert(rejected(R"({
+      "inbounds": [
+        { "tag": "n1", "protocol": "mock", "listen": "::", "port": 1080 },
+        { "tag": "n2", "protocol": "mock", "listen": "::1", "port": 1080 }
+      ]
+    })"));
+    assert(rejected(R"({
+      "api": { "listen": "127.0.0.1", "port": 1080 },
+      "inbounds": [{ "tag": "n1", "protocol": "mock", "listen": "0.0.0.0", "port": 1080 }]
+    })"));
+    assert(rejected(R"({
+      "dns": { "listen": "0.0.0.0", "port": 5353 },
+      "api": { "listen": "127.0.0.1", "port": 5353 },
+      "inbounds": []
+    })"));
+    assert(rejected(R"({
+      "dns": { "listen": "0.0.0.0", "port": 5353 },
+      "inbounds": [{ "tag": "u1", "protocol": "mock", "listen": "127.0.0.1", "port": 5353,
+                     "settings": { "transport": "udp" } }]
+    })"));
+    // Different transports (TCP vs UDP) or different address families (IPv4 vs IPv6) do not collide.
+    assert(ok(R"({
+      "api": { "listen": "127.0.0.1", "port": 1080 },
+      "inbounds": [
+        { "tag": "u4", "protocol": "mock", "listen": "0.0.0.0", "port": 1080,
+          "settings": { "transport": "udp" } },
+        { "tag": "t6", "protocol": "mock", "listen": "::", "port": 1080 }
+      ]
+    })").has_value());
+
     std::printf("server config tests ok\n");
     return 0;
 }
