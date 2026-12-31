@@ -359,23 +359,31 @@ bool parse_ip_port_to_sockaddr(const std::string& ip_text,
         af_out = AF_INET6;
         return true;
     }
-    if (clean.find(':') != std::string::npos && clean.find('%') != std::string::npos) {
-        addrinfo hints{};
-        hints.ai_family = AF_INET6;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = AI_NUMERICHOST;
-        addrinfo* res = nullptr;
-        if (::getaddrinfo(clean.c_str(), nullptr, &hints, &res) == 0 && res != nullptr) {
-            bool ok = false;
-            if (res->ai_family == AF_INET6 && res->ai_addrlen >= sizeof(sockaddr_in6)) {
-                std::memcpy(&ss, res->ai_addr, sizeof(sockaddr_in6));
-                reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port = htons(port);
+    const size_t pct = clean.find('%');
+    if (clean.find(':') != std::string::npos && pct != std::string::npos && pct > 0 &&
+        pct + 1 < clean.size()) {
+        const std::string ip_part = clean.substr(0, pct);
+        const std::string scope_part = clean.substr(pct + 1);
+        if (::inet_pton(AF_INET6, ip_part.c_str(), &a6) == 1) {
+            uint32_t scope_id = ::if_nametoindex(scope_part.c_str());
+            if (scope_id == 0) {
+                char* endp = nullptr;
+                const unsigned long parsed = std::strtoul(scope_part.c_str(), &endp, 10);
+                if (endp != scope_part.c_str() && endp != nullptr && *endp == '\0' &&
+                    parsed > 0 && parsed <= UINT32_MAX) {
+                    scope_id = static_cast<uint32_t>(parsed);
+                }
+            }
+            if (scope_id != 0) {
+                auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+                sin6->sin6_family = AF_INET6;
+                sin6->sin6_port = htons(port);
+                sin6->sin6_addr = a6;
+                sin6->sin6_scope_id = scope_id;
                 slen = sizeof(sockaddr_in6);
                 af_out = AF_INET6;
-                ok = true;
+                return true;
             }
-            ::freeaddrinfo(res);
-            return ok;
         }
     }
     return false;
