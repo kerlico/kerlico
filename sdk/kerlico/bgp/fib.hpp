@@ -44,7 +44,8 @@ struct FibRouteEntry {
     std::optional<ip_stack::IpAddr> gateway;
 };
 
-/// Compact flat-array binary prefix trie for lock-free IPv4 (/0..32) and IPv6 (/0..128) LPM.
+/// Compact 16-way (4-bit nibble stride) multi-bit prefix trie for lock-free IPv4 (<= 8 loads)
+/// and IPv6 (<= 32 loads) Longest-Prefix-Match lookup with bounded 144 B nodes.
 class PrefixTrie {
 public:
     PrefixTrie() { nodes_.resize(2); }
@@ -57,9 +58,18 @@ public:
 
 private:
     struct Node {
-        int32_t child[2]{-1, -1};
-        int32_t entry_index{-1};
+        std::array<int32_t, 16> child;
+        std::array<int32_t, 16> match_idx;
+        std::array<uint8_t, 16> match_plen;
+
+        Node() noexcept {
+            child.fill(-1);
+            match_idx.fill(-1);
+            match_plen.fill(0);
+        }
     };
+    int32_t v4_default_idx_{-1};
+    int32_t v6_default_idx_{-1};
     std::vector<Node> nodes_;
 };
 

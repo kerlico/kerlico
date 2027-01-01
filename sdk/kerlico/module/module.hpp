@@ -160,6 +160,58 @@ public:
     virtual void set_event_callback(std::function<void()> on_event) = 0;
 };
 
+/// Scoped per-thread packet-drain wave allowing PeerLink modules to stage
+/// bursts of packets received in one I/O readiness turn and flush them in a
+/// single lock/wakeup pass on scope exit with zero timer hold delay.
+class PeerLinkTxWave {
+public:
+    using FlushHookFn = void (*)() noexcept;
+
+    PeerLinkTxWave() noexcept { ++tls_state().depth; }
+
+    ~PeerLinkTxWave() noexcept {
+        auto& st = tls_state();
+        if (st.depth > 0 && --st.depth == 0 && st.count > 0) {
+            const size_t n = st.count;
+            st.count = 0;
+            for (size_t i = 0; i < n; ++i) {
+                FlushHookFn fn = st.hooks[i];
+                st.hooks[i] = nullptr;
+                if (fn != nullptr) fn();
+            }
+        }
+    }
+
+    PeerLinkTxWave(const PeerLinkTxWave&) = delete;
+    PeerLinkTxWave& operator=(const PeerLinkTxWave&) = delete;
+
+    static bool active() noexcept { return tls_state().depth > 0; }
+
+    static bool register_flush_hook(FlushHookFn fn) noexcept {
+        if (fn == nullptr) return false;
+        auto& st = tls_state();
+        if (st.depth == 0) return false;
+        for (size_t i = 0; i < st.count; ++i) {
+            if (st.hooks[i] == fn) return true;
+        }
+        if (st.count >= kMaxHooks) return false;
+        st.hooks[st.count++] = fn;
+        return true;
+    }
+
+private:
+    static constexpr size_t kMaxHooks = 4;
+    struct TlsState {
+        uint32_t depth{0};
+        size_t count{0};
+        FlushHookFn hooks[kMaxHooks]{};
+    };
+    static TlsState& tls_state() noexcept {
+        thread_local TlsState st{};
+        return st;
+    }
+};
+
 /// An authenticated router link carries IP packets and a BGP channel. A packet
 /// span is borrowed only for the duration of send_ip_packet or a sink callback.
 class PeerLink {
