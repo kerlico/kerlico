@@ -3896,6 +3896,119 @@ void test_security_and_protocol_hardening_regressions() {
     }
 }
 
+void test_multibit_fib_lpm_and_tx_wave() {
+    struct OracleRule {
+        IpCidr prefix;
+        std::string tag;
+    };
+
+    auto prefix_matches_ip = [](const IpCidr& pfx, const IpAddr& ip) -> bool {
+        return pfx.contains(ip);
+    };
+
+    // Verify 16-way multi-bit LPM matches brute-force LPM regardless of prefix insertion order
+    // (fine-before-coarse, coarse-before-fine, non-nibble-aligned prefix lengths, and overwrites).
+    const std::vector<std::pair<const char*, const char*>> raw_v4 = {
+        {"10.200.3.1/32", "3201"}, {"10.200.3.0/31", "3101"}, {"10.200.3.0/25", "2501"},
+        {"10.0.0.0/8", "801"},     {"10.128.0.0/9", "901"},   {"10.192.0.0/10", "1001"},
+        {"0.0.0.0/0", "1"},        {"10.200.0.0/16", "1601"}, {"10.200.0.0/15", "1501"},
+        {"10.200.2.0/23", "2301"}, {"10.200.3.0/24", "2401"}, {"10.200.0.0/17", "1701"},
+        {"10.200.3.0/24", "2499"},
+    };
+    const std::vector<std::pair<const char*, const char*>> raw_v6 = {
+        {"fd00:10:200:3::1/128", "12801"}, {"fd00:10:200:3::/127", "12701"},
+        {"fd00::/8", "8001"},              {"fc00::/7", "7001"},
+        {"::/0", "6001"},                  {"fd00:10::/32", "32001"},
+        {"fd00:10:200::/53", "53001"},     {"fd00:10:200::/48", "48001"},
+        {"fd00:10:200:3::/64", "64001"},   {"fd00:10:200:3::/65", "65001"},
+        {"fd00:10:200:3::/120", "12001"},  {"fd00:10:200:3::/64", "64999"},
+    };
+
+    std::vector<OracleRule> oracle;
+    FibSnapshot snap;
+    snap.set_generation(1);
+    auto make_entry = [](const IpCidr& p, const char* tag) {
+        FibRouteEntry e;
+        e.prefix = p;
+        e.disposition = FibDisposition::LocalTun;
+        e.neighbor_name = tag;
+        return e;
+    };
+    auto upsert_oracle = [&](const IpCidr& p, const char* tag) {
+        for (auto& r : oracle) {
+            if (r.prefix == p) {
+                r.tag = tag;
+                return;
+            }
+        }
+        oracle.push_back(OracleRule{p, tag});
+    };
+
+    for (const auto& [cidr, tag] : raw_v4) {
+        IpCidr p = must_cidr(cidr);
+        snap.add_route(make_entry(p, tag));
+        upsert_oracle(p, tag);
+    }
+    for (const auto& [cidr, tag] : raw_v6) {
+        IpCidr p = must_cidr(cidr);
+        snap.add_route(make_entry(p, tag));
+        upsert_oracle(p, tag);
+    }
+
+    auto check_ip = [&](const IpAddr& ip) {
+        int best_len = -1;
+        std::string best_tag;
+        for (const auto& r : oracle) {
+            if (prefix_matches_ip(r.prefix, ip) && r.prefix.prefix > best_len) {
+                best_len = r.prefix.prefix;
+                best_tag = r.tag;
+            }
+        }
+        const FibRouteEntry* got = snap.lookup(ip);
+        assert(got != nullptr);
+        assert(got->neighbor_name == best_tag);
+    };
+
+    const char* v4_probes[] = {
+        "1.1.1.1",      "10.1.2.3",     "10.130.0.1",   "10.195.0.1",   "10.201.5.5",
+        "10.200.129.1", "10.200.1.1",   "10.200.2.99",  "10.200.3.200", "10.200.3.100",
+        "10.200.3.0",   "10.200.3.1",   "10.200.3.2",   "192.168.1.1",
+    };
+    for (const char* s : v4_probes) {
+        check_ip(must_ip(s));
+    }
+    const char* v6_probes[] = {
+        "2001:4860:4860::8888", "fc12::1",              "fd12::1",
+        "fd00:10:1::1",         "fd00:10:200:ff::1",    "fd00:10:200:4::1",
+        "fd00:10:200:3:8000::1","fd00:10:200:3::ff00",  "fd00:10:200:3::2",
+        "fd00:10:200:3::0",     "fd00:10:200:3::1",
+    };
+    for (const char* s : v6_probes) {
+        check_ip(must_ip(s));
+    }
+
+    // Nested PeerLinkTxWave scopes fire registered flush hooks once at outermost exit.
+    static int g_wave_flushes = 0;
+    g_wave_flushes = 0;
+    auto hook_fn = +[]() noexcept { ++g_wave_flushes; };
+    assert(!PeerLinkTxWave::active());
+    assert(!PeerLinkTxWave::register_flush_hook(hook_fn));
+    {
+        PeerLinkTxWave outer;
+        assert(PeerLinkTxWave::active());
+        assert(PeerLinkTxWave::register_flush_hook(hook_fn));
+        {
+            PeerLinkTxWave inner;
+            assert(PeerLinkTxWave::register_flush_hook(hook_fn));
+            assert(g_wave_flushes == 0);
+        }
+        assert(PeerLinkTxWave::active());
+        assert(g_wave_flushes == 0);
+    }
+    assert(!PeerLinkTxWave::active());
+    assert(g_wave_flushes == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -3931,8 +4044,11 @@ int main() {
     std::printf("[10/11] Programmable BGP route-map policy engine (importPolicy & exportPolicy)...\n");
     test_programmable_route_maps();
 
-    std::printf("[11/11] Security & protocol hardening regressions...\n");
+    std::printf("[11/12] Security & protocol hardening regressions...\n");
     test_security_and_protocol_hardening_regressions();
+
+    std::printf("[12/12] Multi-bit FIB LPM trie & PeerLinkTxWave scoping...\n");
+    test_multibit_fib_lpm_and_tx_wave();
 
     std::printf("ALL BGP & FIB TESTS PASSED.\n");
     return 0;

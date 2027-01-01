@@ -1419,34 +1419,27 @@ ReloadOutcome Server::reload(const std::string& config_text) {
         }
     }
 
-    auto rollback_new_links = [&]() {
-        for (auto& [_, coord] : new_coords) {
-            if (coord) coord->stop();
-        }
-        for (auto& l : newly_started_links) {
-            if (l) l->stop();
-        }
-    };
-
-    for (const auto& link : next.links) {
-        auto old_cfg_it = link_configs_.find(link.name);
-        auto old_link_it = links_.find(link.name);
-        if (old_cfg_it != link_configs_.end() && old_link_it != links_.end() &&
-            link_config_equal(old_cfg_it->second, link)) {
-            merged_links[link.name] = old_link_it->second;
-            links_kept.push_back(link.name);
-            continue;
-        }
-        // Start newly added or modified link (if a modified listen link binds the
-        // same port, it cannot overlap; stop the old one only after checking mode).
-        const auto* module = find_link(modules_, link.protocol, error);
+    auto build_and_start_link = [&](const LinkConfig& link,
+                                    std::shared_ptr<P2pPunchCoordinator>& coord_out,
+                                    std::string& why_out) -> std::shared_ptr<PeerLink> {
+        std::string mod_err;
+        const auto* module = find_link(modules_, link.protocol, mod_err);
         if (!module) {
-            rollback_new_links();
-            out.error = std::move(error);
-            return out;
+            why_out = std::move(mod_err);
+            return nullptr;
+        }
+        LinkDefaults defs{};
+        auto dit = link_defaults.find(link.name);
+        if (dit != link_defaults.end()) {
+            defs = dit->second;
+        } else {
+            LinkSpec vspec = make_link_spec_from_config(link);
+            if (module->validate_link) {
+                std::string verr;
+                (void)module->validate_link(vspec, &defs, verr);
+            }
         }
         LinkSpec spec = make_link_spec_from_config(link);
-        const LinkDefaults defs = link_defaults[link.name];
         const uint8_t effective_streams = link.streams_explicit ? link.streams : defs.streams;
         const bool low_lowat = (effective_streams == 0);
         if (spec.p2p_enabled) {
@@ -1468,9 +1461,8 @@ ReloadOutcome Server::reload(const std::string& config_text) {
                 next_resolver, low_lowat, std::move(fallback_fn));
             std::string why;
             if (!coord->init(why)) {
-                rollback_new_links();
-                out.error = "link " + link.name + " p2p setup failed: " + why;
-                return out;
+                why_out = "link " + link.name + " p2p setup failed: " + why;
+                return nullptr;
             }
             spec.cancel_io = [coord]() { coord->stop(); };
             if (spec.mode == LinkMode::Dial) {
@@ -1482,7 +1474,7 @@ ReloadOutcome Server::reload(const std::string& config_text) {
                     return coord->accept_stream(aerr);
                 };
             }
-            new_coords[link.name] = std::move(coord);
+            coord_out = std::move(coord);
         } else if (spec.mode == LinkMode::Dial || spec.mode == LinkMode::Both) {
             if (link.via.has_value()) {
                 const std::string via_ref = *link.via;
@@ -1508,12 +1500,104 @@ ReloadOutcome Server::reload(const std::string& config_text) {
             why.clear();
         }
         if (!started) {
-            rollback_new_links();
-            out.error = "link " + link.name + " failed to start";
-            if (!why.empty()) out.error += ": " + why;
+            if (coord_out) {
+                coord_out->stop();
+                coord_out.reset();
+            }
+            why_out = "link " + link.name + " failed to start";
+            if (!why.empty()) why_out += ": " + why;
+            return nullptr;
+        }
+        return std::shared_ptr<PeerLink>(std::move(started));
+    };
+
+    for (const auto& link : next.links) {
+        if (!find_link(modules_, link.protocol, error)) {
+            out.error = std::move(error);
             return out;
         }
-        auto sp = std::shared_ptr<PeerLink>(std::move(started));
+    }
+
+    std::vector<LinkConfig> stopped_for_rebind;
+    auto stop_old_link_listener = [&](const std::string& lname) {
+        if (auto cit = p2p_coordinators_.find(lname); cit != p2p_coordinators_.end()) {
+            if (cit->second) cit->second->stop();
+            p2p_coordinators_.erase(cit);
+        }
+        if (auto lit = links_.find(lname); lit != links_.end() && lit->second) {
+            lit->second->stop();
+        }
+        if (auto cfg_it = link_configs_.find(lname); cfg_it != link_configs_.end()) {
+            stopped_for_rebind.push_back(cfg_it->second);
+        }
+    };
+
+    auto rollback_new_links = [&]() {
+        for (auto& [_, coord] : new_coords) {
+            if (coord) coord->stop();
+        }
+        for (auto& l : newly_started_links) {
+            if (l) l->stop();
+        }
+        // Best-effort restore of previous links stopped solely to free listener ports.
+        bool restored_any = false;
+        for (const auto& prev_cfg : stopped_for_rebind) {
+            std::shared_ptr<P2pPunchCoordinator> prev_coord;
+            std::string ignore_err;
+            auto restored = build_and_start_link(prev_cfg, prev_coord, ignore_err);
+            if (restored) {
+                links_[prev_cfg.name] = std::move(restored);
+                if (prev_coord) p2p_coordinators_[prev_cfg.name] = std::move(prev_coord);
+                restored_any = true;
+            }
+        }
+        if (restored_any && overlay_router_ && cur.bgp.has_value()) {
+            std::map<std::string, LinkDefaults> cur_defs;
+            std::optional<bgp::RouterConfig> cur_bgp_cfg;
+            std::string ignore_err;
+            if (validate_links_and_bgp(cur, modules_, cur_defs, cur_bgp_cfg, ignore_err) &&
+                cur_bgp_cfg.has_value()) {
+                bool req_rst = false;
+                auto cur_eps = collect_protected_underlay_endpoints();
+                (void)overlay_router_->reload(*cur_bgp_cfg, links_, cur_eps, req_rst, ignore_err);
+            }
+        }
+    };
+
+    // Stop deleted listener links first so newly added links can reuse freed ports.
+    for (const auto& [name, old_cfg] : link_configs_) {
+        if (next_link_cfgs.count(name) == 0 &&
+            (old_cfg.mode != LinkMode::Dial || old_cfg.p2p.has_value())) {
+            stop_old_link_listener(name);
+        }
+    }
+
+    for (const auto& link : next.links) {
+        auto old_cfg_it = link_configs_.find(link.name);
+        auto old_link_it = links_.find(link.name);
+        if (old_cfg_it != link_configs_.end() && old_link_it != links_.end() &&
+            link_config_equal(old_cfg_it->second, link)) {
+            merged_links[link.name] = old_link_it->second;
+            links_kept.push_back(link.name);
+            continue;
+        }
+        // Release the old listener port before rebinding a modified Listen/Both/P2P link.
+        if (old_cfg_it != link_configs_.end() && old_link_it != links_.end() &&
+            (old_cfg_it->second.mode != LinkMode::Dial || link.mode != LinkMode::Dial ||
+             old_cfg_it->second.p2p.has_value() || link.p2p.has_value())) {
+            stop_old_link_listener(link.name);
+        }
+        std::shared_ptr<P2pPunchCoordinator> coord;
+        std::string why;
+        auto sp = build_and_start_link(link, coord, why);
+        if (!sp) {
+            rollback_new_links();
+            out.error = std::move(why);
+            return out;
+        }
+        if (coord) {
+            new_coords[link.name] = std::move(coord);
+        }
         newly_started_links.push_back(sp);
         merged_links[link.name] = std::move(sp);
         links_started.push_back(link.name);

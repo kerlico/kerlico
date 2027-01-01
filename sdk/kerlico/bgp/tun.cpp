@@ -1,7 +1,9 @@
 #include "kerlico/bgp/tun.hpp"
 
+#include "kerlico/core/fast_containers.hpp"
 #include "kerlico/core/listener.hpp"
 #include "kerlico/core/socket_tune.hpp"
+#include "kerlico/module/module.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -314,8 +316,9 @@ private:
         io_state_.fetch_sub(1, std::memory_order_acq_rel);
     }
     void rx_loop() {
+        static constexpr size_t kDrainWaveMax = 32;
         const size_t buf_cap = static_cast<size_t>(mtu_) + 64;
-        std::vector<uint8_t> buf(buf_cap);
+        AlignedRawBuf buf(buf_cap);
         std::shared_ptr<const PacketSinkFn> local_sink;
         uint64_t local_sink_gen = 0;
 
@@ -323,49 +326,59 @@ private:
             const int w = stop_pipe_.wait_readable(fd_, -1);
             if (w <= 0) break;
 
-            for (;;) {
-                const ssize_t n = ::read(fd_, buf.data(), buf.size());
-                if (n < 0) {
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    return;
-                }
-                if (n == 0) return;
-
-                const uint8_t* payload = buf.data();
-                size_t payload_len = static_cast<size_t>(n);
-                if (macos_af_header_) {
-                    if (payload_len <= 4) continue;
-                    uint32_t af_be = 0;
-                    std::memcpy(&af_be, payload, 4);
-                    const uint32_t af = ntohl(af_be);
-                    payload += 4;
-                    payload_len -= 4;
-                    const uint8_t ver = payload[0] >> 4;
-                    if ((af == AF_INET && ver != 4) || (af == AF_INET6 && ver != 6)) {
-                        continue;
-                    }
-                }
-                if (payload_len < 20) continue;
-
-                const uint64_t cur_gen = sink_gen_.load(std::memory_order_acquire);
-                if (cur_gen != local_sink_gen) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    local_sink = sink_ptr_;
-                    local_sink_gen = sink_gen_.load(std::memory_order_relaxed);
-                }
-                if (!local_sink) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    if (!sink_ptr_) {
-                        if (rx_queue_.size() < MemoryTunDevice::kMaxQueuedPackets) {
-                            rx_queue_.emplace_back(payload, payload + payload_len);
+            bool hit_eagain = false;
+            while (!hit_eagain && !stopped_.load(std::memory_order_relaxed)) {
+                PeerLinkTxWave tx_wave;
+                size_t drained = 0;
+                while (drained < kDrainWaveMax) {
+                    const ssize_t n = ::read(fd_, buf.data(), buf_cap);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            hit_eagain = true;
+                            break;
                         }
-                        continue;
+                        return;
                     }
-                    local_sink = sink_ptr_;
-                    local_sink_gen = sink_gen_.load(std::memory_order_relaxed);
+                    if (n == 0) return;
+
+                    const uint8_t* payload = buf.data();
+                    size_t payload_len = static_cast<size_t>(n);
+                    if (macos_af_header_) {
+                        if (payload_len <= 4) continue;
+                        uint32_t af_be = 0;
+                        std::memcpy(&af_be, payload, 4);
+                        const uint32_t af = ntohl(af_be);
+                        payload += 4;
+                        payload_len -= 4;
+                        const uint8_t ver = payload[0] >> 4;
+                        if ((af == AF_INET && ver != 4) || (af == AF_INET6 && ver != 6)) {
+                            continue;
+                        }
+                    }
+                    if (payload_len < 20) continue;
+
+                    const uint64_t cur_gen = sink_gen_.load(std::memory_order_acquire);
+                    if (cur_gen != local_sink_gen) {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        local_sink = sink_ptr_;
+                        local_sink_gen = sink_gen_.load(std::memory_order_relaxed);
+                    }
+                    if (!local_sink) {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        if (!sink_ptr_) {
+                            if (rx_queue_.size() < MemoryTunDevice::kMaxQueuedPackets) {
+                                rx_queue_.emplace_back(payload, payload + payload_len);
+                            }
+                            ++drained;
+                            continue;
+                        }
+                        local_sink = sink_ptr_;
+                        local_sink_gen = sink_gen_.load(std::memory_order_relaxed);
+                    }
+                    (*local_sink)(std::span<const uint8_t>(payload, payload_len));
+                    ++drained;
                 }
-                (*local_sink)(std::span<const uint8_t>(payload, payload_len));
             }
         }
     }
@@ -586,10 +599,10 @@ bool configure_linux_tun(const std::string& ifname, const TunConfig& cfg, std::s
         return false;
     }
 
-    // Raise Linux TUN txqueuelen from default 500 to absorb high-BDP TCP bursts.
+    // Raise Linux TUN txqueuelen from default 500 to absorb multi-stream BBR Startup bursts.
     std::memset(&ifr, 0, sizeof(ifr));
     std::strncpy(ifr.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
-    ifr.ifr_qlen = 4096;
+    ifr.ifr_qlen = 8192;
     (void)::ioctl(s4, SIOCSIFTXQLEN, &ifr);
 
     std::memset(&ifr, 0, sizeof(ifr));

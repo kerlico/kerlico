@@ -405,6 +405,8 @@ Linux `UDP_SEGMENT` 要求一批中前 `N - 1` 段的报文长度都等于 `gso_
 67. **Vision 的 `kCommandDirect` 分三种模式，`HeaderXorFilter` 以 64 字节分块并使用 `xor_5_fast`。** 当 `VLESS Encryption` 采用 `random` 模式（`xor_mode == 2`）时，内层 TLS 的五字节记录头仍需异或处理，因此 Vision `kCommandDirect` 不能将原始套接字交给 `SOCKHASH` 或 `splice()`。此时进入 `DirectMode::XorHeadersOnly`，释放 `EVP_AEAD_CTX` 和临时缓冲区，仅保留按 `64 B` 缓冲的 `HeaderCtr`（`xor_5_fast` 检查 `pos_ + 5 <= 64`，每个首部约四条指令）。每次 `::recv()` 都要还原首部，包括合并尾部时。并行 AEAD 封装后按顺序处理发送首部。嵌套在 `REALITY` 内时用 `DirectMode::KeepOuter` 停用内层 AEAD，保留外层 TLS 1.3。若 1-RTT `random` 客户端直接读走 `peer_padding_remaining_` 字节而未调用 `rx_xor_inplace`，将 `rx_skip` 初始化为 `0`，避免重复跳过 `peer_padding_remaining_`。0-RTT 在 `total_plain == 0` 时刷新 `pre_write_`，仍要对 `pre_write_` 调用 `tx_xor_inplace`。
 68. **后台解析失败后释放任务状态。** `PortForwardManager` 的 UDP 规则同一时间只允许一个刷新任务。若上游回调抛出异常，必须清除正在解析的标志并处理等待队列。仅归还全局任务名额会使该规则无法再刷新。保持过期地址可用时，仍应遵守失败后的重试间隔。
 69. **连接清理后仍需识别迟到的重置报文。** 对端最后一个 TCP 重置报文到达时，转发连接可能已经退出。仅在活跃连接表未命中且收到重置报文时检查最近关闭的客户端五元组。普通主机数据不需要扫描历史记录。
+70. **热重载绑定相同端口前，先停止已修改的监听型链路。** 在 `Server::reload()` 中，若 `"listen"`、`"both"` 或 `p2p` 类型的 `PeerLink` 保留原 `listenPort` 并修改其他配置，在旧监听器关闭套接字前启动新链路会触发 `EADDRINUSE`。先停止已删除的链路，并在启动替换实例前停止带监听器的已修改链路；若替换实例启动抛出异常，则按保存的 `LinkConfig` 恢复原链路。
+71. **探测延迟发送的 TLS 1.3 `NewSessionTicket` 时启用会话缓存、ALPN 并发送首笔客户端请求。** 客户端未通告 `psk_key_exchange_modes`（`0x002d`，通过 `SSL_SESS_CACHE_CLIENT` 启用）时，BoringSSL 和 Go TLS 1.3 服务端不会签发票据，且可将已排队的票据推迟到服务端首次 `SSL_write` 时一并刷出。`probe_target_post_hs` 通告 `ALPN = {"h2", "http/1.1"}`，发送 HTTP/2 连接前导或 `HEAD /`，通过 `SSL_CTX_set_msg_callback` 仅记录 `kHsNewSessionTicket` 消息在线上的记录长度，并在校验完 `ClientFinished` 后才发出镜像票据（RFC 8446 §4.6.1）。
 
 ### 7.3 验证要求与 `mieru` 测量结果
 
@@ -583,3 +585,19 @@ macOS arm64 路径不含 Linux `io_uring` 的 `PBUF_RING` 或 eBPF `SOCKHASH`。
 2. **`16 KiB` 合批和以 1 字节为步长的后缀。** `NitrogenPeerLink::run_slot_tx` 对队列中的单个报文采用 `0 us` 的合批等待时间。每次 `AES-256-GCM` 或 `ChaCha20-Poly1305` 加密最多合并 `32` 条就绪记录（明文 `<= 16,436` B）。经 ChaCha20 掩码处理的 24 位报头同时携带 `plain_len` 和未编码的可打印 ASCII 后缀长度（直连默认为 `0..33` B）。握手带 `36..99` B 已认证后缀和 12 字节可打印前导，拆为 2..3 次 TCP 写入，无需按 8 字节对齐。这样可分散内层 `1,360` B MTU 附近的帧长分布，并覆盖 mod-8/mod-17 的不同余数。
 
 `16,436` B 上限（`16,436 + 19 = 15 * 1,097`）恰好填满 `1,097` 个编码组而不浪费填充字节，`0..33` B 后缀范围（`34 = 2 * 17` 个取值）让满载批次均匀覆盖全部 `mod 17` 余数。
+
+### 7.11 16 路多比特 LPM FIB、`PeerLinkTxWave` 波次合批、Flowlet 选路与 AVX2 载体编解码
+
+实现见 `sdk/kerlico/bgp/fib.cpp`、`sdk/kerlico/bgp/tun.cpp`、`protocols/nitrogen/src/session.cpp`、`protocols/nitrogen/src/flow.cpp` 和 `protocols/nitrogen/src/low_entropy.cpp`。
+
+1. **16 路（4 比特半字节步长）LPM FIB 与 `TUN` / 中转波次合批移交。** `FibRouter` 使用与插入顺序无关的 16 路前缀树保存路由（每节点 `144 B`，IPv4 查找最多 `8` 次访存，IPv6 最多 `32` 次，`uint8_t match_plen` 覆盖 `/0../128`）。`PosixOsTunDevice::rx_loop`（`SIOCSIFTXQLEN = 8192`）与 `NitrogenPeerLink::run_slot_rx` 将每次最多 `32` 个报文的连续读取置于 `PeerLinkTxWave` 作用域内：逐包 `memcpy` 与记录封装在 `tx_mu` 锁外的线程局部 `TxWaveContext` 中完成，整批报文仅通过一次加锁和一次 `notify_all()` 发布到槽位队列；`take_next_multi` 每次 TCP 写入合并最多 4 个已封装帧（`<= 64 KiB`）供内核 TSO 分段，配合 `100 ms` `SO_RCVTIMEO` 阻塞读取省去空读时的额外 `recv`/`poll` 系统调用。
+2. **非拥塞优先槽位排序、`250 ms` Flowlet 选路与运行时分派的 x86_64 AVX2 编解码。** `FlowScheduler` 将非拥塞数据槽位（`queued_bytes < 512 KiB` 且最近一次写耗时 `< 25 ms`）排在拥塞槽位之前，并在五元组空闲满 `250 ms` 后重新选槽，使突发流在避免包列乱序的前提下迁离受阻的 TCP 载体。在 `CPUID` 与 `XGETBV` 均确认支持 AVX2 的 x86_64 主机上，`low_entropy.cpp` 单次 `_mm256_shuffle_epi8` 并行编解码两组 `15-to-17` 数据（`30 -> 34 B`），`reliability.cpp` 以每次迭代 `32 B` 累加 `GF(2^8)` Cauchy 校验分片。
+
+在三条海外公网 BGP 组网路径（`kerlico0` `MTU 1360`、公网 `MTU 1500`、4 条 TCP 数据槽位、Linux `bbr + fq`、10 s `iperf3`）上，保持相同主机与内核 `sysctl` 参数，对 `nitrogen v2.2.1` 与启用波次合批及 16 路 FIB 的构建进行了 A/B 测试：
+
+| 海外路径与 RTT | 负载 | 基线（`v2.2.1`） | 优化后（`PeerLinkTxWave` + 16 路 FIB + Flowlet） | 变化 |
+|---|---|---|---|---|
+| `rfc-hk -> aws-tyo`（RTT `~49 ms`） | `P=1` TCP | `799.2 Mbit/s` | `970.5 Mbit/s` | `+21.4%`（首秒爬坡 `+90.1%`，发送端 CPU `-17%`） |
+| `rfc-hk -> aws-tyo`（RTT `~49 ms`） | `P=4` TCP | `1,059.7 Mbit/s`（`TUN` 丢包 `+11,164`） | `1,429.8 Mbit/s`（`TUN` 丢包 `0`） | `+34.9%`，`rx_loop` CPU `-22%`，`lowEntropy=true` AVX2 达 `968 Mbit/s` |
+| `bwg-lax -> contabo-fr`（RTT `~142 ms`） | `P=4` TCP | `TUN` 丢包 `+3,491` | `TUN` 丢包 `0` | 首秒爬坡 `+50%`，进程 CPU `-27.6%` |
+| `bwg-lax -> contabo-fr -> rfc-hk`（两跳中转，RTT `~340 ms`） | `P=1` / `P=4` TCP | `15.2` / `46.1 Mbit/s` | `32.4` / `95.7 Mbit/s` | `2.13x`（`P=1`）/ `2.08x`（`P=4`） |

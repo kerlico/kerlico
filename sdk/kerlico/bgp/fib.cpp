@@ -325,40 +325,77 @@ bool should_suppress_icmp_error(std::span<const uint8_t> pkt,
 
 void PrefixTrie::insert(const ip_stack::IpCidr& raw_cidr, int32_t entry_index) {
     if (!raw_cidr.network.valid()) return;
+    if (nodes_.size() < 2) nodes_.resize(2);
     const ip_stack::IpCidr cidr = canonicalize_cidr(raw_cidr);
-    const int max_bits = cidr.network.is_v4() ? 32 : 128;
+    const bool is_v4 = cidr.network.is_v4();
+    const int max_bits = is_v4 ? 32 : 128;
     const int plen = std::clamp(cidr.prefix, 0, max_bits);
+    if (plen == 0) {
+        if (is_v4) {
+            v4_default_idx_ = entry_index;
+        } else {
+            v6_default_idx_ = entry_index;
+        }
+        return;
+    }
 
-    int32_t cur = 0;
-    for (int bit_idx = 0; bit_idx < plen; ++bit_idx) {
-        const uint8_t byte = cidr.network.bytes[static_cast<size_t>(bit_idx >> 3)];
-        const uint8_t bit = static_cast<uint8_t>((byte >> (7 - (bit_idx & 7))) & 1u);
-        int32_t next = nodes_[static_cast<size_t>(cur)].child[bit];
+    auto nibble_at = [](const uint8_t* bytes, int nib_idx) noexcept -> uint8_t {
+        const uint8_t b = bytes[static_cast<size_t>(nib_idx >> 1)];
+        return (nib_idx & 1) ? static_cast<uint8_t>(b & 0x0Fu) : static_cast<uint8_t>(b >> 4);
+    };
+
+    int32_t cur = is_v4 ? 0 : 1;
+    const int full_nibbles = (plen - 1) >> 2;
+    for (int i = 0; i < full_nibbles; ++i) {
+        const uint8_t nib = nibble_at(cidr.network.bytes.data(), i);
+        int32_t next = nodes_[static_cast<size_t>(cur)].child[nib];
         if (next < 0) {
             next = static_cast<int32_t>(nodes_.size());
-            nodes_.push_back(Node{});
-            nodes_[static_cast<size_t>(cur)].child[bit] = next;
+            nodes_.emplace_back();
+            nodes_[static_cast<size_t>(cur)].child[nib] = next;
         }
         cur = next;
     }
-    nodes_[static_cast<size_t>(cur)].entry_index = entry_index;
+
+    const int rem_bits = plen - (full_nibbles << 2);
+    const uint32_t mask = (0x0Fu << (4 - rem_bits)) & 0x0Fu;
+    const uint32_t base =
+        static_cast<uint32_t>(nibble_at(cidr.network.bytes.data(), full_nibbles)) & mask;
+    const uint32_t span = 1u << (4 - rem_bits);
+    Node& leaf = nodes_[static_cast<size_t>(cur)];
+    const uint8_t plen8 = static_cast<uint8_t>(plen);
+    for (uint32_t n = base; n < base + span; ++n) {
+        if (plen8 >= leaf.match_plen[n]) {
+            leaf.match_plen[n] = plen8;
+            leaf.match_idx[n] = entry_index;
+        }
+    }
 }
 
 int32_t PrefixTrie::longest_prefix_match(const ip_stack::IpAddr& addr) const noexcept {
-    if (!addr.valid() || nodes_.empty()) return -1;
-    const int max_bits = addr.is_v4() ? 32 : 128;
+    if (!addr.valid() || nodes_.size() < 2) return -1;
+    const bool is_v4 = addr.is_v4();
+    int32_t best = is_v4 ? v4_default_idx_ : v6_default_idx_;
+    int32_t cur = is_v4 ? 0 : 1;
+    const size_t nbytes = is_v4 ? 4 : 16;
 
-    int32_t cur = 0;
-    int32_t best = nodes_[0].entry_index;
-    for (int bit_idx = 0; bit_idx < max_bits; ++bit_idx) {
-        const uint8_t byte = addr.bytes[static_cast<size_t>(bit_idx >> 3)];
-        const uint8_t bit = static_cast<uint8_t>((byte >> (7 - (bit_idx & 7))) & 1u);
-        const int32_t next = nodes_[static_cast<size_t>(cur)].child[bit];
-        if (next < 0) break;
-        cur = next;
-        if (nodes_[static_cast<size_t>(cur)].entry_index >= 0) {
-            best = nodes_[static_cast<size_t>(cur)].entry_index;
+    for (size_t i = 0; i < nbytes; ++i) {
+        const uint8_t byte = addr.bytes[i];
+        const uint8_t hi = static_cast<uint8_t>(byte >> 4);
+        const Node& n0 = nodes_[static_cast<size_t>(cur)];
+        if (n0.match_idx[hi] >= 0) {
+            best = n0.match_idx[hi];
         }
+        cur = n0.child[hi];
+        if (cur < 0) break;
+
+        const uint8_t lo = static_cast<uint8_t>(byte & 0x0Fu);
+        const Node& n1 = nodes_[static_cast<size_t>(cur)];
+        if (n1.match_idx[lo] >= 0) {
+            best = n1.match_idx[lo];
+        }
+        cur = n1.child[lo];
+        if (cur < 0) break;
     }
     return best;
 }

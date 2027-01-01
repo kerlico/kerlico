@@ -1218,12 +1218,112 @@ void run_bgp_port_forward_e2e() {
     ::unlink(f_b.c_str());
 }
 
+void run_both_link_hot_reload_rebind_test() {
+    std::array<uint8_t, 32> psk{};
+    assert(RAND_bytes(psk.data(), psk.size()) == 1);
+    const std::string f_psk = write_secret_file(
+        "/tmp/kerlico_hr_both_" + std::to_string(::getpid()) + ".key", b64_encode(psk) + "\n");
+    const std::string lid = "abababababababababababababababab";
+
+    const uint16_t port_a = free_tcp_port();
+    uint16_t port_b = free_tcp_port();
+    while (port_b == port_a) port_b = free_tcp_port();
+
+    auto make_node_cfg = [&](const char* rid, uint32_t asn, uint32_t rasn,
+                             uint16_t my_port, uint16_t peer_port, bool low_entropy, int streams) {
+        return json{
+            {"inbounds", json::array()},
+            {"links", {
+                {"ab", {
+                    {"protocol", "nitrogen"},
+                    {"mode", "both"},
+                    {"listen", "127.0.0.1"},
+                    {"listenPort", my_port},
+                    {"address", "127.0.0.1"},
+                    {"port", peer_port},
+                    {"streams", streams},
+                    {"mtu", 1360},
+                    {"settings", {
+                        {"linkId", lid},
+                        {"pskFile", f_psk},
+                        {"lowEntropy", low_entropy},
+                        {"paddingMax", 0},
+                    }},
+                }},
+            }},
+            {"bgp", {
+                {"asn", asn},
+                {"routerId", rid},
+                {"tun", {
+                    {"enabled", true},
+                    {"addresses", json::array({std::string(rid) + "/32"})},
+                    {"mtu", 1360},
+                }},
+                {"networks", json::array({std::string(rid) + "/32"})},
+                {"neighbors", json::array({
+                    {
+                        {"link", "ab"},
+                        {"remoteAsn", rasn},
+                        {"allowInPrefixes", json::array({{{"prefix", "10.99.0.0/16"}, {"maxLength", 32}}})},
+                        {"allowOutPrefixes", json::array({{{"prefix", "10.99.0.0/16"}, {"maxLength", 32}}})},
+                    },
+                })},
+            }},
+        };
+    };
+
+    Server sa, sb;
+    {
+        bgp::OverlayRouter::Options oa;
+        oa.custom_tun = std::make_shared<bgp::MemoryTunDevice>("hr-tun-a", 1360);
+        oa.custom_route_backend = std::make_shared<bgp::MockRouteBackend>();
+        sa.set_overlay_options(std::move(oa));
+
+        bgp::OverlayRouter::Options ob;
+        ob.custom_tun = std::make_shared<bgp::MemoryTunDevice>("hr-tun-b", 1360);
+        ob.custom_route_backend = std::make_shared<bgp::MockRouteBackend>();
+        sb.set_overlay_options(std::move(ob));
+    }
+    std::string err;
+    assert(sa.run(make_node_cfg("10.99.0.1", 65501, 65502, port_a, port_b, false, 2).dump(), err));
+    assert(sb.run(make_node_cfg("10.99.0.2", 65502, 65501, port_b, port_a, false, 2).dump(), err));
+
+    const auto pfx_b = *bgp::parse_strict_cidr("10.99.0.2/32");
+    assert(wait_until([&] {
+        for (const auto& e : sa.overlay_router()->engine()->loc_rib_snapshot()) {
+            if (e.prefix == pfx_b) return true;
+        }
+        return false;
+    }));
+
+    // Hot-reloading modified settings (`lowEntropy` and `streams`) on `"mode": "both"` links
+    // keeping the same `listenPort` must release the old listener fd before rebinding.
+    const auto r_a = sa.reload(make_node_cfg("10.99.0.1", 65501, 65502, port_a, port_b, true, 4).dump());
+    assert(r_a.ok && r_a.error.empty());
+    const auto r_b = sb.reload(make_node_cfg("10.99.0.2", 65502, 65501, port_b, port_a, true, 4).dump());
+    assert(r_b.ok && r_b.error.empty());
+
+    assert(wait_until([&] {
+        const auto lnk = sa.peer_link("ab");
+        if (!lnk || lnk->metrics().active_data_slots != 4) return false;
+        for (const auto& e : sa.overlay_router()->engine()->loc_rib_snapshot()) {
+            if (e.prefix == pfx_b) return true;
+        }
+        return false;
+    }));
+
+    sa.stop();
+    sb.stop();
+    ::unlink(f_psk.c_str());
+}
+
 int main() {
     const size_t baseline_fds = count_open_fds();
     const size_t baseline_ip_socks = count_open_ip_sockets();
     run_mesh_cycle();
     run_mesh_cycle();
     run_bgp_port_forward_e2e();
+    run_both_link_hot_reload_rebind_test();
     // IP sockets must return to baseline. The descriptor limit separately
     // allows for lazy relay pollers and their wake pipes.
     assert(wait_until([&] {
