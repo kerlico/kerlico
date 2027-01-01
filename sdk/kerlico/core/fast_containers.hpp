@@ -155,7 +155,12 @@ public:
         const size_t next_cap = compute_next_cap(need);
         auto* next_buf = static_cast<T*>(
             ::operator new[](next_cap * sizeof(T), std::align_val_t{alignof(T)}));
-        relocate_into(next_buf, next_cap);
+        try {
+            relocate_into(next_buf, next_cap);
+        } catch (...) {
+            ::operator delete[](next_buf, std::align_val_t{alignof(T)});
+            throw;
+        }
     }
 
     template <typename... Args>
@@ -180,6 +185,7 @@ public:
                 if constexpr (!std::is_trivially_destructible_v<T>) {
                     std::launder(next_buf + size_)->~T();
                 }
+                ::operator delete[](next_buf, std::align_val_t{alignof(T)});
                 throw;
             }
             ++size_;
@@ -235,7 +241,6 @@ private:
                         std::launder(next_buf + j)->~T();
                     }
                 }
-                ::operator delete[](next_buf, std::align_val_t{alignof(T)});
                 throw;
             }
             if constexpr (!std::is_trivially_destructible_v<T>) {
@@ -369,10 +374,10 @@ public:
             Slot& s = slots_[idx];
             if (s.state == State::Empty) {
                 size_t dst = (first_tomb < cap_) ? first_tomb : idx;
-                if (first_tomb < cap_) --tombs_;
                 new (slots_[dst].storage) std::pair<K, V>(
                     std::piecewise_construct, std::forward_as_tuple(key),
                     std::forward_as_tuple(std::forward<Args>(args)...));
+                if (first_tomb < cap_) --tombs_;
                 slots_[dst].state = State::Full;
                 ++size_;
                 return {&slots_[dst].ptr()->second, true};
@@ -499,15 +504,25 @@ private:
         auto* next = new Slot[new_cap];
         const size_t mask = new_cap - 1;
         if (slots_ != nullptr) {
-            for (size_t i = 0; i < cap_; ++i) {
-                if (slots_[i].state == State::Full) {
-                    auto* kv = slots_[i].ptr();
-                    size_t idx = hash_(kv->first) & mask;
-                    while (next[idx].state == State::Full) idx = (idx + 1) & mask;
-                    new (next[idx].storage) std::pair<K, V>(std::move(*kv));
-                    next[idx].state = State::Full;
-                    kv->~pair();
+            try {
+                for (size_t i = 0; i < cap_; ++i) {
+                    if (slots_[i].state == State::Full) {
+                        auto* kv = slots_[i].ptr();
+                        size_t idx = hash_(kv->first) & mask;
+                        while (next[idx].state == State::Full) idx = (idx + 1) & mask;
+                        new (next[idx].storage) std::pair<K, V>(std::move_if_noexcept(*kv));
+                        next[idx].state = State::Full;
+                    }
                 }
+            } catch (...) {
+                for (size_t j = 0; j < new_cap; ++j) {
+                    if (next[j].state == State::Full) next[j].ptr()->~pair();
+                }
+                delete[] next;
+                throw;
+            }
+            for (size_t i = 0; i < cap_; ++i) {
+                if (slots_[i].state == State::Full) slots_[i].ptr()->~pair();
             }
             delete[] slots_;
         }
@@ -758,9 +773,15 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (stopping_) return;
-            inflight_.fetch_add(1, std::memory_order_relaxed);
+            const bool want_spawn =
+                (queue_.size() + 1 > idle_workers_ && total_workers_ < max_workers_);
+            if (want_spawn && threads_.capacity() < total_workers_ + 1) {
+                threads_.reserve(std::min(
+                    max_workers_, std::max<size_t>(threads_.capacity() * 2, total_workers_ + 1)));
+            }
             queue_.push_back(std::move(task));
-            if (queue_.size() > idle_workers_ && total_workers_ < max_workers_) {
+            inflight_.fetch_add(1, std::memory_order_relaxed);
+            if (want_spawn) {
                 ++total_workers_;
                 ++spawning_;
                 spawn = true;
@@ -775,18 +796,21 @@ public:
             try {
                 t = CompactThread([this]() { worker_loop(); });
             } catch (...) {
-                std::lock_guard<std::mutex> lock(mu_);
-                if (spawning_ > 0) --spawning_;
-                if (total_workers_ > 0) --total_workers_;
-                if (stopping_) {
-                    if (spawning_ == 0) cv_.notify_all();
-                    return;
-                }
-                if (total_workers_ > 0) {
-                    cv_.notify_all();
-                } else if (!queue_.empty()) {
-                    queue_.pop_back();
-                    inflight_.fetch_sub(1, std::memory_order_relaxed);
+                std::vector<std::function<void()>> dropped;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (spawning_ > 0) --spawning_;
+                    if (total_workers_ > 0) --total_workers_;
+                    if (stopping_) {
+                        if (spawning_ == 0) cv_.notify_all();
+                        return;
+                    }
+                    if (total_workers_ > 0) {
+                        cv_.notify_all();
+                    } else if (!queue_.empty()) {
+                        inflight_.fetch_sub(queue_.size(), std::memory_order_relaxed);
+                        dropped.swap(queue_);
+                    }
                 }
                 return;
             }
@@ -815,6 +839,7 @@ public:
 
     void shutdown() {
         std::vector<CompactThread> to_join;
+        std::vector<std::function<void()>> dropped;
         {
             std::unique_lock<std::mutex> lock(mu_);
             if (stopping_) {
@@ -823,11 +848,12 @@ public:
             }
             stopping_ = true;
             inflight_.fetch_sub(queue_.size(), std::memory_order_relaxed);
-            queue_.clear();
+            dropped.swap(queue_);
             cv_.notify_all();
             cv_.wait(lock, [&]() { return spawning_ == 0; });
             to_join.swap(threads_);
         }
+        dropped.clear();
         cv_.notify_all();
         for (auto& t : to_join) {
             if (t.joinable()) t.join();

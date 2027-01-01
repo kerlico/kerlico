@@ -420,6 +420,75 @@ void OverlayRouter::stop() {
     }
 }
 
+bool OverlayRouter::reload(const RouterConfig& next,
+                           const std::map<std::string, std::shared_ptr<PeerLink>>& next_links,
+                           const std::vector<ip_stack::IpAddr>& protected_endpoints,
+                           bool& requires_restart,
+                           std::string& error) {
+    requires_restart = false;
+    error.clear();
+    if (!started_.load(std::memory_order_acquire) ||
+        stopped_.load(std::memory_order_acquire) || !engine_) {
+        error = "overlay router is not running";
+        return false;
+    }
+    if (!validate_router_config(next, error)) return false;
+
+    std::map<std::string, std::shared_ptr<PeerLink>> neighbor_links;
+    for (const auto& nb : next.neighbors) {
+        auto it = next_links.find(nb.link);
+        if (it == next_links.end() || !it->second) {
+            error = "missing PeerLink for BGP neighbor '" + nb.link + "'";
+            return false;
+        }
+        neighbor_links[nb.link] = it->second;
+    }
+
+    if (!engine_->reload_config(next, neighbor_links, requires_restart, error)) {
+        return false;
+    }
+
+    // Detach callbacks from removed or replaced PeerLinks.
+    for (const auto& [name, old_link] : attached_links_) {
+        auto it = neighbor_links.find(name);
+        if (old_link && (it == neighbor_links.end() || it->second.get() != old_link.get())) {
+            old_link->set_packet_sink({});
+            old_link->set_state_callback({});
+            old_link->bgp_channel().set_event_callback({});
+        }
+    }
+
+    // Attach callbacks to newly added or replaced PeerLinks.
+    auto gate = callback_gate_;
+    for (const auto& [name, link] : neighbor_links) {
+        auto old_it = attached_links_.find(name);
+        if (old_it == attached_links_.end() || old_it->second.get() != link.get()) {
+            link->set_packet_sink([gate, name](std::span<const uint8_t> pkt) {
+                if (!gate->active.load(std::memory_order_acquire)) return;
+                gate->fib->on_peer_packet(name, pkt);
+            });
+            link->set_state_callback([gate, name](const LinkMetrics& m) {
+                if (!gate->active.load(std::memory_order_acquire)) return;
+                gate->engine->on_link_state_change(name, m);
+            });
+            link->bgp_channel().set_event_callback([gate, name]() {
+                if (!gate->active.load(std::memory_order_acquire)) return;
+                gate->engine->notify_channel_event(name);
+            });
+            engine_->notify_channel_event(name);
+        }
+    }
+
+    attached_links_ = std::move(neighbor_links);
+    config_.networks = next.networks;
+    config_.max_paths = next.max_paths;
+    config_.route_maps = next.route_maps;
+    config_.neighbors = next.neighbors;
+    config_.external_neighbors = next.external_neighbors;
+    (void)set_protected_endpoints(protected_endpoints);
+    return true;
+}
+
 bool OverlayRouter::set_protected_endpoints(const std::vector<ip_stack::IpAddr>& endpoints) {
     if (!route_sync_) return true;
     std::vector<ip_stack::IpAddr> merged = endpoints;

@@ -244,8 +244,11 @@ bool Parser::parse_forwards() {
                 error = "forward " + fwd.tag + " has invalid bracketed target";
                 return false;
             }
-            if (clean_target.empty() ||
-                dns_wire::normalize_host(clean_target) == "localhost") {
+            const std::string norm_target = dns_wire::normalize_host(clean_target);
+            if (clean_target.empty() || clean_target.find('\0') != std::string::npos ||
+                norm_target == "localhost" ||
+                (norm_target.size() > 10 &&
+                 norm_target.compare(norm_target.size() - 10, 10, ".localhost") == 0)) {
                 error = "forward " + fwd.tag + " has invalid target";
                 return false;
             }

@@ -184,12 +184,6 @@ bool parse_as_path_bytes(const uint8_t* data,
     return true;
 }
 
-size_t total_as_count(const std::vector<BgpAsPathSegment>& segs) noexcept {
-    size_t total = 0;
-    for (const auto& s : segs) total += s.asns.size();
-    return total;
-}
-
 std::vector<uint8_t> serialize_as_path(const std::vector<BgpAsPathSegment>& segs,
                                        bool four_byte_asn,
                                        bool* had_unmappable_4byte = nullptr) {
@@ -237,7 +231,11 @@ std::optional<BgpFrameHeader> peek_bgp_frame_header(std::span<const uint8_t> buf
                                                     uint8_t& err_subcode,
                                                     std::vector<uint8_t>& err_data) {
     err_data.clear();
-    if (buf.size() < kBgpHeaderSize) return std::nullopt;
+    if (buf.size() < kBgpHeaderSize) {
+        err_code = BgpErrorCode::MessageHeaderError;
+        err_subcode = 2;  // Bad Message Length
+        return std::nullopt;
+    }
 
     for (size_t i = 0; i < 16; ++i) {
         if (buf[i] != 0xFFu) {
@@ -534,7 +532,15 @@ std::optional<BgpOpenMessage> decode_bgp_open(std::span<const uint8_t> frame,
                     err_subcode = 0;
                     return std::nullopt;
                 }
-                out.capabilities.four_octet_asn = read_u32(cval);
+                const uint32_t as4 = read_u32(cval);
+                if (out.capabilities.four_octet_asn.has_value() &&
+                    *out.capabilities.four_octet_asn != as4) {
+                    err_code = BgpErrorCode::OpenMessageError;
+                    err_subcode = 2;  // Bad Peer AS
+                    if (diag) *diag = "OPEN carries conflicting 4-octet AS capabilities";
+                    return std::nullopt;
+                }
+                out.capabilities.four_octet_asn = as4;
             } else if (cap_code == kCapAddPath) {
                 // RFC 7911 §4: multiples of 4-octet <AFI(2), SAFI(1), Send/Receive(1)> tuples.
                 if ((cap_len % 4) != 0) {
@@ -602,6 +608,10 @@ std::vector<uint8_t> encode_bgp_keepalive() {
 std::vector<uint8_t> encode_bgp_notification(BgpErrorCode code,
                                              uint8_t subcode,
                                              std::span<const uint8_t> data) {
+    const size_t max_data = kBgpExtendedMaxMessage - kBgpHeaderSize - 2;
+    if (data.size() > max_data) {
+        data = data.first(max_data);
+    }
     std::vector<uint8_t> out;
     out.reserve(kBgpHeaderSize + 2 + data.size());
     append_bgp_header(out, BgpMessageType::Notification, 2 + data.size());
@@ -714,7 +724,7 @@ std::vector<uint8_t> encode_bgp_update(const std::vector<ip_stack::IpCidr>& clas
         }
 
         // 14. MP_REACH_NLRI (Optional Non-transitive = 0x80)
-        if (has_mp_reach && attrs.mp_next_hop.has_value()) {
+        if (has_mp_reach && attrs.mp_next_hop.has_value() && attrs.mp_next_hop->valid()) {
             std::vector<uint8_t> mp;
             const ip_stack::IpCidr& first_pfx =
                 !attrs.mp_reach_paths.empty() ? attrs.mp_reach_paths.front().prefix
@@ -1161,7 +1171,9 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                 break;
             }
             case kAttrAtomicAggregate: {
-                if (alen != 0) {
+                if ((flags & kAttrFlagOptional) != 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen != 0) {
                     // RFC 7606 §7.6: attribute discard.
                     ++res.discarded_attributes;
                     break;
@@ -1171,7 +1183,9 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
             }
             case kAttrAggregator: {
                 const size_t expected = params.four_byte_asn ? 8 : 6;
-                if (alen != expected) {
+                if ((flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen != expected) {
                     // RFC 7606 §7.7: attribute discard.
                     ++res.discarded_attributes;
                     break;
@@ -1185,7 +1199,9 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                 break;
             }
             case kAttrCommunities: {
-                if (alen == 0 || (alen % 4) != 0) {
+                if ((flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen == 0 || (alen % 4) != 0) {
                     // RFC 7606 §7.8: attribute discard.
                     ++res.discarded_attributes;
                     break;
@@ -1233,7 +1249,11 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                 break;
             }
             case kAttrMpReachNlri: {
-                // RFC 7606 §7.11: malformed MP_REACH_NLRI requires session reset.
+                // RFC 7606 §3(c) & §7.11: malformed MP_REACH_NLRI requires session reset.
+                if ((flags & kAttrFlagOptional) == 0 || (flags & kAttrFlagTransitive) != 0) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 4,
+                                      "invalid Attribute Flags on MP_REACH_NLRI");
+                }
                 if (alen < 5) {
                     return fail_reset(BgpErrorCode::UpdateMessageError, 9,
                                       "MP_REACH_NLRI shorter than 5 bytes");
@@ -1304,6 +1324,10 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                 break;
             }
             case kAttrMpUnreachNlri: {
+                if ((flags & kAttrFlagOptional) == 0 || (flags & kAttrFlagTransitive) != 0) {
+                    return fail_reset(BgpErrorCode::UpdateMessageError, 4,
+                                      "invalid Attribute Flags on MP_UNREACH_NLRI");
+                }
                 if (alen < 3) {
                     return fail_reset(BgpErrorCode::UpdateMessageError, 9,
                                       "MP_UNREACH_NLRI shorter than 3 bytes");
@@ -1324,8 +1348,10 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                 break;
             }
             case kAttrAs4Path: {
-                if (params.four_byte_asn) {
-                    // RFC 6793 §4.1: discard AS4_PATH on native 4-octet BGP sessions.
+                if (params.four_byte_asn ||
+                    (flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) == 0) {
+                    // RFC 6793 §4.1 & §6: discard AS4_PATH on 4-octet sessions or bad flags.
                     ++res.discarded_attributes;
                     break;
                 }
@@ -1338,7 +1364,10 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                 break;
             }
             case kAttrAs4Aggregator: {
-                if (params.four_byte_asn || alen != 8) {
+                if (params.four_byte_asn ||
+                    (flags & kAttrFlagOptional) == 0 ||
+                    (flags & kAttrFlagTransitive) == 0 ||
+                    alen != 8) {
                     ++res.discarded_attributes;
                     break;
                 }
@@ -1351,6 +1380,10 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
             }
             case kAttrAigp: {
                 // RFC 7311 §3.2 / RFC 7606 §7.13: malformed AIGP -> attribute discard.
+                if ((flags & kAttrFlagOptional) == 0 || (flags & kAttrFlagTransitive) != 0) {
+                    ++res.discarded_attributes;
+                    break;
+                }
                 size_t tpos = 0;
                 bool aigp_bad = (alen < 11);
                 std::optional<uint64_t> first_aigp;
@@ -1424,16 +1457,26 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
         }
     }
 
-    // Reconstruct 4-octet AS_PATH on legacy 2-octet speaker sessions per RFC 6793 §4.2.3.
+    // Reconstruct 4-octet AS_PATH on legacy 2-octet speaker sessions per RFC 6793 §4.2.3
+    // (counting each AS_SET as 1 hop per RFC 4271 §9.1.2.2).
     if (!params.four_byte_asn && has_as_path && parsed_as4_path.has_value()) {
-        const size_t n2 = total_as_count(res.attrs.as_path);
-        const size_t n4 = total_as_count(*parsed_as4_path);
-        if (n2 >= n4) {
-            const size_t keep_leading = n2 - n4;
+        const uint32_t n2 = compute_as_path_length(res.attrs.as_path);
+        const uint32_t n4 = compute_as_path_length(*parsed_as4_path);
+        if (n2 < n4) {
+            ++res.discarded_attributes;
+        } else {
+            const uint32_t keep_leading = n2 - n4;
             std::vector<BgpAsPathSegment> merged;
-            size_t kept = 0;
+            uint32_t kept = 0;
             for (const auto& s : res.attrs.as_path) {
                 if (kept >= keep_leading) break;
+                if (s.segment_type == 1) {  // AS_SET counts as 1 atomic hop
+                    if (!s.asns.empty()) {
+                        merged.push_back(s);
+                        ++kept;
+                    }
+                    continue;
+                }
                 BgpAsPathSegment part;
                 part.segment_type = s.segment_type;
                 for (uint32_t a : s.asns) {
@@ -1444,7 +1487,14 @@ DecodedBgpUpdate decode_bgp_update(std::span<const uint8_t> frame,
                 if (!part.asns.empty()) merged.push_back(std::move(part));
             }
             for (const auto& s4 : *parsed_as4_path) {
-                merged.push_back(s4);
+                if (!merged.empty() && merged.back().segment_type == 2 &&
+                    s4.segment_type == 2 &&
+                    merged.back().asns.size() + s4.asns.size() <= 255) {
+                    merged.back().asns.insert(merged.back().asns.end(),
+                                              s4.asns.begin(), s4.asns.end());
+                } else {
+                    merged.push_back(s4);
+                }
             }
             res.attrs.as_path = std::move(merged);
         }

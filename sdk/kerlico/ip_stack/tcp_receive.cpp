@@ -21,7 +21,7 @@ void UserSpaceStack::TcpConn::on_segment(
         return;
     }
 
-    if ((seg.flags & (kTcpSyn | kTcpAck | kTcpRst)) == kTcpSyn &&
+    if ((seg.flags & (kTcpSyn | kTcpFin | kTcpAck | kTcpRst)) == kTcpSyn &&
         state_ == State::SynReceived && seg.seq == irs_) {
         out_pkts.push_back(build_syn_packet_locked(true));
         return;
@@ -39,6 +39,16 @@ void UserSpaceStack::TcpConn::on_segment(
     // passive open or accepting any advertised window update.
     if (!acceptable_sequence_locked(seg)) {
         if (!(seg.flags & kTcpRst)) {
+            if (peer_eof_ && !(seg.flags & kTcpSyn) &&
+                (seg.flags & (kTcpFin | kTcpAck)) == (kTcpFin | kTcpAck) &&
+                seg.seq + static_cast<uint32_t>(seg.payload_len) + 1u == rcv_nxt_) {
+                if (seq_gt(seg.ack, snd_una_) && seq_le(seg.ack, snd_nxt_)) {
+                    handle_ack_locked(seg, now, false, out_pkts);
+                }
+                if (state_ == State::TimeWait) {
+                    closed_at_ = now;
+                }
+            }
             out_pkts.push_back(build_dup_ack_packet_locked());
         }
         return;
@@ -106,20 +116,16 @@ void UserSpaceStack::TcpConn::handle_syn_sent_locked(
     const ParsedTcpSegment& seg, Time now, Replies& out_pkts) {
     if (seg.flags & kTcpAck) {
         if (seq_le(seg.ack, iss_) || seq_gt(seg.ack, snd_nxt_)) {
-            if (seg.flags & kTcpRst) {
-                // RFC 9293 §3.10.7.3: allow RST+ACK when SND.UNA <= SEG.ACK <= SND.NXT.
-                if (seq_le(snd_una_, seg.ack) && seq_le(seg.ack, snd_nxt_)) {
-                    mark_aborted_locked();
-                }
-                return;
+            // RFC 9293 §3.10.7.3: in SYN-SENT only ISS < SEG.ACK <= SND.NXT is acceptable;
+            // drop unacceptable RST segments and reply with RST otherwise.
+            if (!(seg.flags & kTcpRst)) {
+                out_pkts.push_back(build_ctrl_packet_locked(seg.ack, 0, kTcpRst));
             }
-            out_pkts.push_back(build_ctrl_packet_locked(seg.ack, 0, kTcpRst));
             return;
         }
     }
     if (seg.flags & kTcpRst) {
-        if ((seg.flags & kTcpAck) &&
-            seq_le(snd_una_, seg.ack) && seq_le(seg.ack, snd_nxt_)) {
+        if (seg.flags & kTcpAck) {
             mark_aborted_locked();
         }
         return;
@@ -406,12 +412,8 @@ void UserSpaceStack::TcpConn::accept_peer_fin_locked() {
     }
     if (state_ == State::Established) {
         state_ = State::CloseWait;
-    } else if (state_ == State::FinWait) {
-        if (tx_unacked_.empty()) {
-            enter_timewait_locked(std::chrono::steady_clock::now());
-        } else {
-            state_ = State::LastAck;
-        }
+    } else if (state_ == State::FinWait && tx_unacked_.empty()) {
+        enter_timewait_locked(std::chrono::steady_clock::now());
     }
 }
 

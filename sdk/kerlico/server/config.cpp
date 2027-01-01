@@ -88,6 +88,89 @@ bool Parser::parse_services() {
             return false;
         }
         api.listen = abind->canonical;
+        if (api_obj.contains("tokenFile")) {
+            if (!api_obj["tokenFile"].is_string()) {
+                error = "api tokenFile must be a string";
+                return false;
+            }
+            api.token_file = api_obj["tokenFile"].get<std::string>();
+            if (api.token_file.empty() || api.token_file.find('\0') != std::string::npos) {
+                error = "bad api tokenFile";
+                return false;
+            }
+        }
+        if (api_obj.contains("token")) {
+            if (!api_obj["token"].is_string()) {
+                error = "api token must be a string";
+                return false;
+            }
+            api.token = api_obj["token"].get<std::string>();
+            if (api.token.size() < 16 || api.token.size() > 512) {
+                error = "api token length must be in 16..512 bytes";
+                return false;
+            }
+            for (char ch : api.token) {
+                const unsigned char c = static_cast<unsigned char>(ch);
+                if (c <= 0x20 || c >= 0x7F) {
+                    error = "api token must contain printable ASCII characters";
+                    return false;
+                }
+            }
+        }
+        if (!api.token_file.empty() && !api.token.empty()) {
+            error = "api cannot set both tokenFile and token";
+            return false;
+        }
+        auto parsed_api_ip = parse_normalized_ip_literal(api.listen, /*allow_brackets=*/false);
+        bool is_local_or_private = false;
+        if (parsed_api_ip.has_value() && !parsed_api_ip->is_unspecified()) {
+            if (parsed_api_ip->family == 4) {
+                const uint32_t h = ntohl(parsed_api_ip->v4.s_addr);
+                const uint8_t b0 = static_cast<uint8_t>(h >> 24);
+                const uint8_t b1 = static_cast<uint8_t>((h >> 16) & 0xFFu);
+                is_local_or_private =
+                    (b0 == 127u) ||
+                    (b0 == 10u) ||
+                    (b0 == 172u && b1 >= 16u && b1 <= 31u) ||
+                    (b0 == 192u && b1 == 168u) ||
+                    (b0 == 100u && b1 >= 64u && b1 <= 127u) ||
+                    (b0 == 169u && b1 == 254u);
+            } else if (parsed_api_ip->family == 6) {
+                const auto& b = parsed_api_ip->v6.s6_addr;
+                const bool is_v6_loopback =
+                    b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+                    b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+                    b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 &&
+                    b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 1;
+                const bool is_ula = (b[0] & 0xFEu) == 0xFCu;
+                const bool is_ll = b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u;
+                is_local_or_private = is_v6_loopback || is_ula || is_ll;
+            }
+        }
+        if (!is_local_or_private) {
+            error = "api listen address must be loopback or private";
+            return false;
+        }
+        if (api_obj.contains("allowCidrs")) {
+            if (!api_obj["allowCidrs"].is_array()) {
+                error = "api allowCidrs must be an array";
+                return false;
+            }
+            for (const auto& entry : api_obj["allowCidrs"]) {
+                if (!entry.is_string()) {
+                    error = "api allowCidrs entries must be strings";
+                    return false;
+                }
+                const std::string cidr_str = entry.get<std::string>();
+                std::string why;
+                auto parsed = bgp::parse_strict_cidr(cidr_str, &why);
+                if (!parsed.has_value() || parsed->prefix == 0) {
+                    error = "bad api allowCidrs entry";
+                    return false;
+                }
+                api.allow_cidrs.push_back(cidr_str);
+            }
+        }
         if (!bind_tracker.add_tcp(*abind, "api", error)) {
             return false;
         }
@@ -190,6 +273,49 @@ std::optional<ServerConfig> Parser::parse() {
         !validate_forwarding()) {
         return std::nullopt;
     }
+
+    // By default the management API cannot bind an address inside the virtual
+    // BGP overlay (`bgp.tun.addresses` or `bgp.networks`) unless `api.allowCidrs`
+    // explicitly authorizes that subnet.
+    if (config.api.has_value() && config.bgp.has_value()) {
+        auto api_ip = ip_stack::IpAddr::parse(config.api->listen);
+        if (api_ip.has_value()) {
+            bool in_virtual_overlay = false;
+            for (const auto& net_str : config.bgp->networks) {
+                std::string why;
+                if (auto cidr = bgp::parse_strict_cidr(net_str, &why);
+                    cidr.has_value() && cidr->contains(*api_ip)) {
+                    in_virtual_overlay = true;
+                    break;
+                }
+            }
+            if (!in_virtual_overlay) {
+                for (const auto& tun_str : config.bgp->tun.addresses) {
+                    std::string why;
+                    if (auto cidr = bgp::parse_interface_cidr(tun_str, &why);
+                        cidr.has_value() && cidr->contains(*api_ip)) {
+                        in_virtual_overlay = true;
+                        break;
+                    }
+                }
+            }
+            if (in_virtual_overlay) {
+                bool explicitly_allowed = false;
+                for (const auto& allow_str : config.api->allow_cidrs) {
+                    std::string why;
+                    if (auto cidr = bgp::parse_strict_cidr(allow_str, &why);
+                        cidr.has_value() && cidr->contains(*api_ip)) {
+                        explicitly_allowed = true;
+                        break;
+                    }
+                }
+                if (!explicitly_allowed) {
+                    error = "api listen address is inside virtual overlay network; set api.allowCidrs explicitly";
+                    return std::nullopt;
+                }
+            }
+        }
+    }
     return std::move(config);
 }
 
@@ -198,6 +324,7 @@ std::optional<ServerConfig> Parser::parse() {
 namespace kerlico {
 
 std::optional<ServerConfig> ServerConfig::parse(const std::string& text, std::string& error) {
+    error.clear();
     using config_detail::json;
     const auto root = json::parse(text, nullptr, /*allow_exceptions=*/false, /*ignore_comments=*/true);
     if (root.is_discarded() || !root.is_object()) {

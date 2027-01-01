@@ -103,7 +103,7 @@ struct UserSpaceStack::StackCore {
                                             const IpAddr& target_ip,
                                             uint16_t target_port,
                                             bool is_tcp);
-    void reclaim_tcp_slot_locked();
+    void reclaim_tcp_slot_locked(std::optional<uint64_t> peer_id = std::nullopt);
     void reclaim_udp_slot_locked(SmallVec<std::shared_ptr<UdpFlow>, 8>& evicted);
 
     std::atomic<uint16_t> mtu{1420};

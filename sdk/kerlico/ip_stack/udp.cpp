@@ -5,6 +5,10 @@
 #include <cstring>
 #include <sys/socket.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 namespace kerlico::ip_stack {
 
 namespace {
@@ -84,11 +88,8 @@ bool UserSpaceStack::UdpFlow::set_datagram_sink(TunnelStream::DatagramSinkFn sin
         ~DrainGuard() {
             if (!lk.owns_lock()) lk.lock();
             self->sink_draining_ = false;
-            if (--self->sink_inflight_ == 0) {
-                self->sink_cv_.notify_all();
-            } else {
-                self->sink_cv_.notify_all();
-            }
+            --self->sink_inflight_;
+            self->sink_cv_.notify_all();
         }
     } drain_guard{this, lock};
 
@@ -237,19 +238,36 @@ size_t UserSpaceStack::UdpFlow::write(const uint8_t* data, size_t length) {
 }
 
 void UserSpaceStack::UdpFlow::close_internal(bool abort_flag) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    closed_.store(true, std::memory_order_release);
-    ++sink_epoch_;
-    datagram_sink_.reset();
-    if (abort_flag) {
-        aborted_ = true;
-        std::deque<std::vector<uint8_t>>().swap(rx_queue_);
-    } else if (rx_queue_.empty()) {
-        std::deque<std::vector<uint8_t>>().swap(rx_queue_);
+    bool wake_reactor = false;
+    uint64_t reactor_token = 0;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        closed_.store(true, std::memory_order_release);
+        ++sink_epoch_;
+        datagram_sink_.reset();
+        if (abort_flag) {
+            aborted_ = true;
+            std::deque<std::vector<uint8_t>>().swap(rx_queue_);
+        } else if (rx_queue_.empty()) {
+            std::deque<std::vector<uint8_t>>().swap(rx_queue_);
+        }
+        cv_.notify_all();
+        const uint32_t self_depth = ReentrantDepthTracker<UdpSinkCallbackTag>::current(this);
+        sink_cv_.wait(lock, [&] { return sink_inflight_ <= self_depth; });
+        if (is_adopted() && adopted_fd_.load(std::memory_order_relaxed) >= 0 &&
+            !core_->is_closed()) {
+            wake_reactor = true;
+            reactor_token = token;
+        }
     }
-    cv_.notify_all();
-    const uint32_t self_depth = ReentrantDepthTracker<UdpSinkCallbackTag>::current(this);
-    sink_cv_.wait(lock, [&] { return sink_inflight_ <= self_depth; });
+    if (wake_reactor) {
+        std::shared_ptr<IpStackRelayReactor> reactor;
+        {
+            std::lock_guard<std::mutex> table_lock(core_->mutex);
+            reactor = core_->reactor;
+        }
+        if (reactor) reactor->refresh(reactor_token);
+    }
 }
 
 void UserSpaceStack::UdpFlow::close(bool abort_flag, bool unregister_from_table) {

@@ -239,6 +239,85 @@ int main() {
       ]
     })").has_value());
 
+    // Non-string landing fields return an error instead of throwing, stale error is cleared,
+    // node DNS must obey landingAccess, user email cannot contain '>', and IPv6 zones are rejected.
+    {
+        std::string stale = "previous-error";
+        assert(ServerConfig::parse(R"({ "inbounds": [] })", stale).has_value());
+        assert(stale.empty());
+    }
+    assert(rejected(R"({
+      "landings": { "jp": { "protocol": 123, "address": "1.2.3.4", "port": 443 } },
+      "inbounds": []
+    })"));
+    assert(rejected(R"({
+      "landings": { "jp": { "protocol": "socks", "address": "2001:db8::1%en0", "port": 443 } },
+      "inbounds": []
+    })"));
+    assert(rejected(R"({
+      "landings": {
+        "jp": { "protocol": "socks", "address": "1.2.3.4", "port": 1080 },
+        "us": { "protocol": "socks", "address": "1.2.3.5", "port": 1080 }
+      },
+      "inbounds": [{
+        "tag": "n1", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+        "landingAccess": ["jp"],
+        "dns": { "servers": [{ "address": "1.1.1.1", "outbound": "landing:us" }] }
+      }]
+    })"));
+    assert(rejected(R"({
+      "inbounds": [{
+        "tag": "n1", "protocol": "mock", "listen": "127.0.0.1", "port": 1080,
+        "users": [{ "email": "bad>name" }]
+      }]
+    })"));
+
+    // API listener must bind loopback or private addresses; wildcard and public IPs are rejected.
+    // Loopback/private addresses work without requiring a token; optional token settings are validated.
+    assert(rejected(R"({
+      "api": { "listen": "0.0.0.0", "port": 10085 },
+      "inbounds": []
+    })"));
+    assert(rejected(R"({
+      "api": { "listen": "203.0.113.10", "port": 10085 },
+      "inbounds": []
+    })"));
+    assert(rejected(R"({
+      "api": { "listen": "127.0.0.1", "port": 10085, "token": "too-short" },
+      "inbounds": []
+    })"));
+    assert(rejected(R"({
+      "api": { "listen": "127.0.0.1", "port": 10085, "token": "0123456789abcdef", "tokenFile": "/tmp/tok" },
+      "inbounds": []
+    })"));
+    assert(ok(R"({
+      "api": { "listen": "10.0.0.1", "port": 10085 },
+      "inbounds": []
+    })").has_value());
+    assert(ok(R"({
+      "api": { "listen": "127.0.0.1", "port": 10085, "tokenFile": "/etc/kerlico/api.token" },
+      "inbounds": []
+    })").has_value());
+    // API listener cannot bind inside virtual BGP overlay networks unless api.allowCidrs explicitly allows it.
+    assert(rejected(R"({
+      "api": { "listen": "10.20.0.1", "port": 10085 },
+      "inbounds": [],
+      "bgp": {
+        "asn": 65001, "routerId": "10.20.0.1",
+        "tun": { "enabled": true, "addresses": ["10.20.0.1/32"] },
+        "networks": ["10.20.0.0/16"]
+      }
+    })"));
+    assert(ok(R"({
+      "api": { "listen": "10.20.0.1", "port": 10085, "allowCidrs": ["10.20.0.0/24"] },
+      "inbounds": [],
+      "bgp": {
+        "asn": 65001, "routerId": "10.20.0.1",
+        "tun": { "enabled": true, "addresses": ["10.20.0.1/32"] },
+        "networks": ["10.20.0.0/16"]
+      }
+    })").has_value());
+
     std::printf("server config tests ok\n");
     return 0;
 }

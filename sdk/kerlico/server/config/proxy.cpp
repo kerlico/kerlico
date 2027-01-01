@@ -16,8 +16,8 @@ bool Parser::parse_landings() {
         }
         for (auto it = root["landings"].begin(); it != root["landings"].end(); ++it) {
             const json& item = it.value();
-            if (it.key().empty()) {
-                error = "empty landing name";
+            if (it.key().empty() || it.key().find('>') != std::string::npos) {
+                error = "bad landing name";
                 return false;
             }
             if (endpoint_names.insert(it.key()).second == false) {
@@ -25,6 +25,11 @@ bool Parser::parse_landings() {
                 return false;
             }
             if (!item.is_object()) {
+                error = "bad landing " + it.key();
+                return false;
+            }
+            if ((item.contains("protocol") && !item["protocol"].is_string()) ||
+                (item.contains("address") && !item["address"].is_string())) {
                 error = "bad landing " + it.key();
                 return false;
             }
@@ -60,8 +65,8 @@ bool Parser::parse_landings() {
             return false;
         }
         for (auto it = root["landingPolicies"].begin(); it != root["landingPolicies"].end(); ++it) {
-            if (it.key().empty()) {
-                error = "empty policy name";
+            if (it.key().empty() || it.key().find('>') != std::string::npos) {
+                error = "bad policy name";
                 return false;
             }
             if (!policy_names.insert(it.key()).second) {
@@ -340,6 +345,26 @@ bool Parser::parse_inbounds() {
 
         if (!parse_node_routing(item, node)) return false;
 
+        if (node.dns.has_value() && node.landing_access.has_value()) {
+            const auto& allowed = *node.landing_access;
+            const auto bare_policy = node.landing_policy ? node.landing_policy
+                                                         : config.default_landing_policy;
+            for (const auto& srv : node.dns->servers) {
+                std::string target_name;
+                if (srv.outbound == "landing" && bare_policy.has_value()) {
+                    target_name = *bare_policy;
+                } else if (srv.outbound.rfind("landing:", 0) == 0) {
+                    target_name = srv.outbound.substr(8);
+                }
+                if (!target_name.empty() &&
+                    std::find(allowed.begin(), allowed.end(), target_name) == allowed.end()) {
+                    error = "node " + node.tag + " dns names landing " + target_name +
+                            " outside its landingAccess";
+                    return false;
+                }
+            }
+        }
+
         json node_settings_obj = json::object();
         if (item.contains("settings")) {
             if (!item["settings"].is_object()) {
@@ -379,6 +404,11 @@ bool Parser::parse_inbounds() {
                 if (!user.is_object() || !user.contains("email") ||
                     !user["email"].is_string()) {
                     error = "node " + node.tag + " has a user without an email";
+                    return false;
+                }
+                const std::string& email = user["email"].get<std::string>();
+                if (email.empty() || email.find('>') != std::string::npos) {
+                    error = "node " + node.tag + " has a user with an invalid email";
                     return false;
                 }
             }

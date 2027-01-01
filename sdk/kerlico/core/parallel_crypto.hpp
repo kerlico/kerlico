@@ -110,10 +110,10 @@ public:
             const size_t idx = claimed[h];
             WorkerSlot& slot = slots_[idx];
             const size_t chunk = base_chunk + ((h + 1) < rem ? 1 : 0);
-            if (!ensure_started(idx, slot) || chunk == 0) {
+            if (chunk == 0 || !ensure_started(idx, slot)) {
                 // Only dispatched ranges advance cursor. The caller takes the remaining tail.
-                slot.free.store(true, std::memory_order_release);
                 idle_count_.fetch_add(1, std::memory_order_relaxed);
+                slot.free.store(true, std::memory_order_release);
                 continue;
             }
             slot.fn_ctx = static_cast<void*>(fn_ptr);
@@ -162,8 +162,8 @@ public:
                 }
                 slot.caller_waiting.store(false, std::memory_order_relaxed);
             }
-            slot.free.store(true, std::memory_order_release);
             idle_count_.fetch_add(1, std::memory_order_relaxed);
+            slot.free.store(true, std::memory_order_release);
         }
     }
 

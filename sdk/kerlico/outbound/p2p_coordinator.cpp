@@ -64,6 +64,7 @@ bool P2pPunchCoordinator::init(std::string& error) {
 }
 
 bool P2pPunchCoordinator::init_locked(std::string& error) {
+    error.clear();
     if (initialized_) return true;
     if (config_.assist_address.empty() || config_.assist_port == 0) {
         error = "p2p requires non-empty assistAddress and nonzero assistPort";
@@ -178,8 +179,15 @@ bool resolve_host_targets(const std::string& raw_host,
     is_domain_out = false;
 
     const std::string target = strip_brackets_if_v6(raw_host);
+    if (target.find('%') != std::string::npos) {
+        return false;
+    }
     const int fam = dns_wire::ip_literal_family(target);
     if (fam == 6) {
+        in6_addr a6{};
+        if (::inet_pton(AF_INET6, target.c_str(), &a6) != 1 || is_v4_mapped_v6(a6.s6_addr)) {
+            return false;
+        }
         if (enable_ipv6) v6_out.push_back(target);
         return !v6_out.empty();
     }
@@ -193,7 +201,12 @@ bool resolve_host_targets(const std::string& raw_host,
     ResolvedAddresses resolved =
         dns ? dns->resolve(target, strat) : DnsResolver{}.resolve(target, strat);
     if (enable_ipv6) {
-        v6_out = std::move(resolved.v6);
+        for (auto& ip6 : resolved.v6) {
+            in6_addr a6{};
+            if (::inet_pton(AF_INET6, ip6.c_str(), &a6) == 1 && !is_v4_mapped_v6(a6.s6_addr)) {
+                v6_out.push_back(std::move(ip6));
+            }
+        }
     }
     v4_out = std::move(resolved.v4);
     return !v6_out.empty() || !v4_out.empty();
@@ -205,9 +218,10 @@ bool connect_with_stop(int fd,
                        int stop_rfd,
                        const std::atomic<bool>& stopped,
                        int timeout_ms) {
+    if (stopped.load(std::memory_order_acquire)) return false;
     const int rc = ::connect(fd, addr, alen);
     if (rc == 0) return true;
-    if (errno != EINPROGRESS) return false;
+    if (errno != EINPROGRESS && errno != EINTR) return false;
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (!stopped.load(std::memory_order_acquire)) {
@@ -241,7 +255,9 @@ bool send_all_with_stop(int fd,
                         size_t len,
                         int stop_rfd,
                         const std::atomic<bool>& stopped,
-                        int timeout_ms) {
+                        int timeout_ms,
+                        bool* timed_out_out = nullptr) {
+    if (timed_out_out != nullptr) *timed_out_out = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     size_t off = 0;
     while (off < len && !stopped.load(std::memory_order_acquire)) {
@@ -254,7 +270,10 @@ bool send_all_with_stop(int fd,
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return false;
 
         const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) return false;
+        if (now >= deadline) {
+            if (timed_out_out != nullptr) *timed_out_out = true;
+            return false;
+        }
         const int rem = std::max<int>(
             1, static_cast<int>(
                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
@@ -265,6 +284,7 @@ bool send_all_with_stop(int fd,
         const int pr = ::poll(pfds, 2, rem);
         if (pr <= 0) {
             if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0 && timed_out_out != nullptr) *timed_out_out = true;
             return false;
         }
         if ((pfds[0].revents & POLLIN) != 0) return false;
@@ -277,7 +297,9 @@ bool recv_all_with_stop(int fd,
                         size_t len,
                         int stop_rfd,
                         const std::atomic<bool>& stopped,
-                        int timeout_ms) {
+                        int timeout_ms,
+                        bool* timed_out_out = nullptr) {
+    if (timed_out_out != nullptr) *timed_out_out = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     size_t off = 0;
     while (off < len && !stopped.load(std::memory_order_acquire)) {
@@ -291,7 +313,10 @@ bool recv_all_with_stop(int fd,
         if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
 
         const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) return false;
+        if (now >= deadline) {
+            if (timed_out_out != nullptr) *timed_out_out = true;
+            return false;
+        }
         const int rem = std::max<int>(
             1, static_cast<int>(
                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
@@ -302,6 +327,7 @@ bool recv_all_with_stop(int fd,
         const int pr = ::poll(pfds, 2, rem);
         if (pr <= 0) {
             if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0 && timed_out_out != nullptr) *timed_out_out = true;
             return false;
         }
         if ((pfds[0].revents & POLLIN) != 0) return false;
@@ -369,7 +395,7 @@ uint16_t query_bound_port(int fd) noexcept {
     return 0;
 }
 
-/// Uses a connected UDP socket (`SOCK_DGRAM` `connect()` + `getsockname()`, zero wire packets!)
+/// Uses a connected UDP socket (`SOCK_DGRAM` `connect()` + `getsockname()`, no wire packets)
 /// so the OS kernel's RFC 6724 source-address selection table chooses the preferred routable
 /// non-deprecated outbound Global Unicast IPv6 or IPv4 source address.
 std::string probe_kernel_preferred_source_ip(int af) noexcept {
@@ -427,8 +453,12 @@ std::vector<WireIpEndpoint> discover_local_ip_candidates(
     };
 
     if (secondary_obs_ep.has_value()) {
-        const int bonus = (secondary_obs_ep->family == 6) ? 100 : 80;
-        push_candidate(bonus, *secondary_obs_ep);
+        const P2pEndpoint pub = secondary_obs_ep->to_public();
+        if (pub.valid() &&
+            classify_p2p_local_ip_candidate(pub.address, allow_loopback, excluded_ips) > 0) {
+            const int bonus = (secondary_obs_ep->family == 6) ? 100 : 80;
+            push_candidate(bonus, *secondary_obs_ep);
+        }
     }
 
     if (allow_loopback) {
@@ -541,6 +571,7 @@ std::optional<WireIpEndpoint> run_single_probe_exchange(
     uint16_t assist_port,
     const std::string& bind_addr,
     uint16_t bind_port,
+    bool allow_ephemeral_fallback,
     const std::array<uint8_t, 32>& secret,
     const std::array<uint8_t, 16>& rendezvous_id,
     int stop_rfd,
@@ -554,8 +585,7 @@ std::optional<WireIpEndpoint> run_single_probe_exchange(
         return std::nullopt;
     }
 
-    int reg_fd = bind_shared_tcp_socket(af, bind_addr, bind_port,
-                                        /*allow_ephemeral_fallback=*/true);
+    int reg_fd = bind_shared_tcp_socket(af, bind_addr, bind_port, allow_ephemeral_fallback);
     if (reg_fd < 0) return std::nullopt;
 
     if (!connect_with_stop(reg_fd, reinterpret_cast<const sockaddr*>(&assist_ss), assist_len,
@@ -569,6 +599,10 @@ std::optional<WireIpEndpoint> run_single_probe_exchange(
     socklen_t local_len = sizeof(local_ss);
     if (::getsockname(reg_fd, reinterpret_cast<sockaddr*>(&local_ss), &local_len) == 0) {
         const WireIpEndpoint lep = WireIpEndpoint::from_sockaddr(local_ss);
+        if (!allow_ephemeral_fallback && bind_port != 0 && lep.port != bind_port) {
+            ::close(reg_fd);
+            return std::nullopt;
+        }
         if (!lep.is_unspecified() && lep.port != 0) {
             local_cands.push_back(lep);
         }
@@ -685,6 +719,7 @@ void prepare_stream_fd_for_handoff(int fd, bool single_stream_lowat) noexcept {
 }  // namespace
 
 std::vector<P2pEndpoint> P2pPunchCoordinator::probe_external_endpoints(std::string& error) {
+    error.clear();
     std::vector<P2pEndpoint> out;
     ActiveOpScope op_guard(lifecycle_mu_, lifecycle_cv_, active_ops_, stopped_);
     if (!op_guard.active) {
@@ -720,7 +755,8 @@ std::vector<P2pEndpoint> P2pPunchCoordinator::probe_external_endpoints(std::stri
     if (binds.enable_v6) {
         for (const auto& ip6 : assist_v6) {
             if (auto obs6 = run_single_probe_exchange(
-                    ip6, config_.assist_port, binds.bind_v6, binds.port_v6, secret_,
+                    ip6, config_.assist_port, binds.bind_v6, binds.port_v6,
+                    /*allow_ephemeral_fallback=*/true, secret_,
                     rendezvous_id_, local_stop_rfd, stopped_, 3000, auth_errors_)) {
                 if (P2pEndpoint pub = obs6->to_public(); pub.valid()) {
                     out.push_back(std::move(pub));
@@ -732,7 +768,8 @@ std::vector<P2pEndpoint> P2pPunchCoordinator::probe_external_endpoints(std::stri
     if (binds.enable_v4) {
         for (const auto& ip4 : assist_v4) {
             if (auto obs4 = run_single_probe_exchange(
-                    ip4, config_.assist_port, binds.bind_v4, binds.port_v4, secret_,
+                    ip4, config_.assist_port, binds.bind_v4, binds.port_v4,
+                    /*allow_ephemeral_fallback=*/true, secret_,
                     rendezvous_id_, local_stop_rfd, stopped_, 3000, auth_errors_)) {
                 if (P2pEndpoint pub = obs4->to_public(); pub.valid()) {
                     if (std::find(out.begin(), out.end(), pub) == out.end()) {
@@ -949,11 +986,15 @@ std::shared_ptr<RawTcpStream> P2pPunchCoordinator::run_one_punch_round(
     std::optional<WireIpEndpoint> secondary_obs;
     if (reg_af == AF_INET6 && binds.enable_v4 && !assist_v4.empty() && port_v4 != 0) {
         secondary_obs = run_single_probe_exchange(assist_v4.front(), config_.assist_port,
-                                                  probe_bind_v4, port_v4, secret_, rendezvous_id_,
+                                                  probe_bind_v4, port_v4,
+                                                  /*allow_ephemeral_fallback=*/false,
+                                                  secret_, rendezvous_id_,
                                                   local_stop_rfd, stopped_, 600, auth_errors_);
     } else if (reg_af == AF_INET && binds.enable_v6 && !assist_v6.empty() && port_v6 != 0) {
         secondary_obs = run_single_probe_exchange(assist_v6.front(), config_.assist_port,
-                                                  probe_bind_v6, port_v6, secret_, rendezvous_id_,
+                                                  probe_bind_v6, port_v6,
+                                                  /*allow_ephemeral_fallback=*/false,
+                                                  secret_, rendezvous_id_,
                                                   local_stop_rfd, stopped_, 600, auth_errors_);
     }
 
@@ -973,18 +1014,28 @@ std::shared_ptr<RawTcpStream> P2pPunchCoordinator::run_one_punch_round(
 
     const int wait_ms =
         (role_ == P2pPunchRole::Listen)
-            ? 20000
+            ? 65000
             : static_cast<int>(std::clamp<uint32_t>(config_.punch_timeout_ms, 500, 30000));
 
     std::array<uint8_t, kResponseWireBytes> resp{};
-    if (!send_all_with_stop(reg_fd, req.data(), req.size(), local_stop_rfd, stopped_, 3000) ||
-        !recv_all_with_stop(reg_fd, resp.data(), resp.size(), local_stop_rfd, stopped_, wait_ms)) {
+    bool send_timed_out = false;
+    bool recv_timed_out = false;
+    if (!send_all_with_stop(reg_fd, req.data(), req.size(), local_stop_rfd, stopped_, 3000,
+                            &send_timed_out) ||
+        !recv_all_with_stop(reg_fd, resp.data(), resp.size(), local_stop_rfd, stopped_, wait_ms,
+                            &recv_timed_out)) {
         cleanup_fds(-1);
-        timed_out_waiting = !stopped_.load(std::memory_order_acquire);
-        if (timed_out_waiting) {
+        const bool stopped_now = stopped_.load(std::memory_order_acquire);
+        const bool io_timed_out = !stopped_now && (send_timed_out || recv_timed_out);
+        timed_out_waiting = io_timed_out;
+        if (io_timed_out) {
             timeouts_.fetch_add(1, std::memory_order_relaxed);
+            error = "p2p rendezvous wait timed out";
+        } else if (stopped_now) {
+            error = "p2p coordinator stopped";
+        } else {
+            error = "p2p assist connection closed before response";
         }
-        error = "p2p rendezvous wait timed out";
         return nullptr;
     }
 
@@ -1014,6 +1065,9 @@ std::shared_ptr<RawTcpStream> P2pPunchCoordinator::run_one_punch_round(
     if (status == kStatusWaitTimeout) {
         cleanup_fds(-1);
         timed_out_waiting = true;
+        if (role_ == P2pPunchRole::Dial) {
+            timeouts_.fetch_add(1, std::memory_order_relaxed);
+        }
         error = "p2p assist wait lease expired without peer";
         return nullptr;
     }
@@ -1207,7 +1261,7 @@ std::shared_ptr<RawTcpStream> P2pPunchCoordinator::run_one_punch_round(
         if (pfd < 0) return;
 
         const int rc = ::connect(pfd, reinterpret_cast<const sockaddr*>(&dst_ss), dst_len);
-        if (rc < 0 && errno != EINPROGRESS) {
+        if (rc < 0 && errno != EINPROGRESS && errno != EINTR) {
             const int saved_err = errno;
             ::close(pfd);
             // If kernel rejected connecting from the active listener port (e.g. BSD loopback),
@@ -1217,7 +1271,7 @@ std::shared_ptr<RawTcpStream> P2pPunchCoordinator::run_one_punch_round(
                 pfd = open_unbound();
                 if (pfd < 0) return;
                 const int rc2 = ::connect(pfd, reinterpret_cast<const sockaddr*>(&dst_ss), dst_len);
-                if (rc2 < 0 && errno != EINPROGRESS) {
+                if (rc2 < 0 && errno != EINPROGRESS && errno != EINTR) {
                     ::close(pfd);
                     return;
                 }
@@ -1320,7 +1374,20 @@ std::shared_ptr<RawTcpStream> P2pPunchCoordinator::run_one_punch_round(
             }
             const WireIpEndpoint lep = query_local_ep(afd);
             const WireIpEndpoint rep = WireIpEndpoint::from_sockaddr(peer_ss);
-            if (has_duplicate_4tuple(lep, rep)) {
+            bool already_established = false;
+            if (lep.port != 0 && rep.port != 0) {
+                for (auto& existing : cands) {
+                    if (existing.fd >= 0 && existing.local_ep == lep && existing.remote_ep == rep) {
+                        if (!existing.connecting) {
+                            already_established = true;
+                            break;
+                        }
+                        ::close(existing.fd);
+                        existing.fd = -1;
+                    }
+                }
+            }
+            if (already_established) {
                 ::close(afd);
                 continue;
             }
@@ -1555,6 +1622,10 @@ std::shared_ptr<RawTcpStream> P2pPunchCoordinator::run_one_punch_round(
 
     close_all_cands_except(-1);
     cleanup_fds(-1);
+    if (stopped_.load(std::memory_order_acquire)) {
+        error = "p2p coordinator stopped";
+        return nullptr;
+    }
     if (dns_) {
         for (const auto& dhost : peer_ddns_hosts) {
             dns_->invalidate(dhost);
@@ -1566,6 +1637,11 @@ std::shared_ptr<RawTcpStream> P2pPunchCoordinator::run_one_punch_round(
 }
 
 DialedLinkStream P2pPunchCoordinator::dial_stream(std::string& error) {
+    error.clear();
+    if (role_ != P2pPunchRole::Dial) {
+        error = "p2p coordinator is not configured for dial mode";
+        return {};
+    }
     ActiveOpScope op_guard(lifecycle_mu_, lifecycle_cv_, active_ops_, stopped_);
     if (!op_guard.active) {
         error = "p2p coordinator stopped";
@@ -1583,9 +1659,12 @@ DialedLinkStream P2pPunchCoordinator::dial_stream(std::string& error) {
             if (config_.direct_fallback && fallback_dial_ &&
                 !stopped_.load(std::memory_order_acquire)) {
                 fallback_dials_.fetch_add(1, std::memory_order_relaxed);
+                error.clear();
                 return fallback_dial_(error);
             }
-            error = "p2p hole punch in failure cooldown";
+            error = stopped_.load(std::memory_order_acquire)
+                        ? "p2p coordinator stopped"
+                        : "p2p hole punch in failure cooldown";
             return {};
         }
     }
@@ -1598,6 +1677,7 @@ DialedLinkStream P2pPunchCoordinator::dial_stream(std::string& error) {
             consecutive_failures_ = 0;
             cooldown_until_ = {};
         }
+        error.clear();
         return DialedLinkStream{std::move(stream), std::string("p2p"), CarrierSharing::Dedicated};
     }
 
@@ -1614,12 +1694,18 @@ DialedLinkStream P2pPunchCoordinator::dial_stream(std::string& error) {
     if (config_.direct_fallback && fallback_dial_ &&
         !stopped_.load(std::memory_order_acquire)) {
         fallback_dials_.fetch_add(1, std::memory_order_relaxed);
+        error.clear();
         return fallback_dial_(error);
     }
     return {};
 }
 
 std::shared_ptr<InboundStream> P2pPunchCoordinator::accept_stream(std::string& error) {
+    error.clear();
+    if (role_ != P2pPunchRole::Listen) {
+        error = "p2p coordinator is not configured for listen mode";
+        return nullptr;
+    }
     ActiveOpScope op_guard(lifecycle_mu_, lifecycle_cv_, active_ops_, stopped_);
     if (!op_guard.active) {
         error = "p2p listener stopped";

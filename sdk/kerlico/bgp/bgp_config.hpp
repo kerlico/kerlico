@@ -93,14 +93,34 @@ inline bool parse_strict_u32_decimal(std::string_view s, uint32_t& out) noexcept
     return true;
 }
 
+inline bool read_bgp_json_u64(const nlohmann::json& val,
+                              uint64_t max_v,
+                              uint64_t& dst) noexcept {
+    if (val.is_number_unsigned()) {
+        const uint64_t u = val.get<uint64_t>();
+        if (u > max_v) return false;
+        dst = u;
+        return true;
+    }
+    if (val.is_number_integer()) {
+        const int64_t s = val.get<int64_t>();
+        if (s < 0) return false;
+        const uint64_t u = static_cast<uint64_t>(s);
+        if (u > max_v) return false;
+        dst = u;
+        return true;
+    }
+    return false;
+}
+
 /// Parses a standard 32-bit BGP community from `"ASN:VAL"`, well-known name
 /// (`"no-export"`, `"no-advertise"`, `"no-export-subconfed"`, `"nopeer"`), or `uint32` JSON.
 inline std::optional<uint32_t> parse_bgp_community_json(const nlohmann::json& j,
                                                         std::string* error = nullptr) {
-    if (j.is_number_unsigned()) {
-        const uint64_t v = j.get<uint64_t>();
-        if (v > 0xFFFFFFFFULL) {
-            if (error) *error = "community value exceeds uint32";
+    if (j.is_number_integer()) {
+        uint64_t v = 0;
+        if (!read_bgp_json_u64(j, 0xFFFFFFFFULL, v)) {
+            if (error) *error = "community value must be in 0..4294967295";
             return std::nullopt;
         }
         return static_cast<uint32_t>(v);
@@ -596,9 +616,10 @@ struct PrefixRule {
         }
         auto cidr = parse_strict_cidr(j["prefix"].get<std::string>(), error);
         if (!cidr.has_value()) return std::nullopt;
-        const int64_t max_len = j["maxLength"].get<int64_t>();
         const int max_bits = cidr->network.is_v4() ? 32 : 128;
-        if (max_len < cidr->prefix || max_len > max_bits) {
+        uint64_t max_len = 0;
+        if (!read_bgp_json_u64(j["maxLength"], static_cast<uint64_t>(max_bits), max_len) ||
+            max_len < static_cast<uint64_t>(cidr->prefix)) {
             if (error) *error = "prefix rule maxLength out of valid range";
             return std::nullopt;
         }
@@ -699,14 +720,7 @@ struct RouteMapRule {
 
         auto read_strict_uint = [&](const nlohmann::json& val, uint64_t max_v,
                                     uint64_t& dst) -> bool {
-            if (!val.is_number_unsigned() &&
-                !(val.is_number_integer() && val.get<int64_t>() >= 0)) {
-                return false;
-            }
-            const uint64_t u = val.get<uint64_t>();
-            if (u > max_v) return false;
-            dst = u;
-            return true;
+            return read_bgp_json_u64(val, max_v, dst);
         };
 
         RouteMapRule r;

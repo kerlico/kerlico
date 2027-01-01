@@ -110,6 +110,7 @@ P2pAssistServer::~P2pAssistServer() {
 }
 
 bool P2pAssistServer::start(std::string& error) {
+    error.clear();
     if (!config_.enabled) return true;
     std::lock_guard<std::mutex> lock(impl_->start_stop_mu);
     if (impl_->running.load(std::memory_order_acquire)) return true;
@@ -122,6 +123,7 @@ bool P2pAssistServer::start(std::string& error) {
     socklen_t bind_len = 0;
     int af = 0;
     if (!parse_ip_port_to_sockaddr(config_.listen, config_.port, bind_ss, bind_len, af)) {
+        OPENSSL_cleanse(secret_.data(), secret_.size());
         error = "p2pAssist has invalid listen address";
         return false;
     }
@@ -131,6 +133,7 @@ bool P2pAssistServer::start(std::string& error) {
         !set_nonblocking(pfd[0], true) || !set_nonblocking(pfd[1], true)) {
         if (pfd[0] >= 0) ::close(pfd[0]);
         if (pfd[1] >= 0) ::close(pfd[1]);
+        OPENSSL_cleanse(secret_.data(), secret_.size());
         error = "p2pAssist failed to create wakeup pipe";
         return false;
     }
@@ -140,6 +143,7 @@ bool P2pAssistServer::start(std::string& error) {
         if (lfd >= 0) ::close(lfd);
         ::close(pfd[0]);
         ::close(pfd[1]);
+        OPENSSL_cleanse(secret_.data(), secret_.size());
         error = "p2pAssist failed to create listen socket";
         return false;
     }
@@ -159,6 +163,7 @@ bool P2pAssistServer::start(std::string& error) {
         ::close(lfd);
         ::close(pfd[0]);
         ::close(pfd[1]);
+        OPENSSL_cleanse(secret_.data(), secret_.size());
         return false;
     }
 
@@ -187,6 +192,7 @@ bool P2pAssistServer::start(std::string& error) {
     impl_->running.store(true, std::memory_order_release);
 
     const uint32_t lease_ms = std::clamp<uint32_t>(config_.wait_lease_ms, 500, 60000);
+    try {
     impl_->thread = CompactThread([this, lease_ms]() {
         std::deque<Impl::PendingClient> pending;
         std::map<std::pair<std::array<uint8_t, 16>, uint8_t>, Impl::RegisteredWaiter> waiters;
@@ -220,7 +226,7 @@ bool P2pAssistServer::start(std::string& error) {
             if (n > 0) {
                 r.tx_off = static_cast<size_t>(n);
                 push_bounded_reply(r);
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            } else if (n == 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
                 push_bounded_reply(r);
             } else {
                 ::close(fd);
@@ -562,6 +568,19 @@ bool P2pAssistServer::start(std::string& error) {
         for (const auto& r : replies) ::close(r.fd);
         impl_->active_waiters.store(0, std::memory_order_relaxed);
     });
+    } catch (...) {
+        impl_->running.store(false, std::memory_order_release);
+        bound_port_.store(0, std::memory_order_release);
+        ::close(impl_->listen_fd);
+        impl_->listen_fd = -1;
+        ::close(impl_->stop_rfd);
+        impl_->stop_rfd = -1;
+        ::close(impl_->stop_wfd);
+        impl_->stop_wfd = -1;
+        OPENSSL_cleanse(secret_.data(), secret_.size());
+        error = "p2pAssist failed to start worker thread";
+        return false;
+    }
 
     return true;
 }
@@ -592,6 +611,7 @@ void P2pAssistServer::stop() {
         ::close(impl_->stop_wfd);
         impl_->stop_wfd = -1;
     }
+    OPENSSL_cleanse(secret_.data(), secret_.size());
     bound_port_.store(0, std::memory_order_release);
 }
 

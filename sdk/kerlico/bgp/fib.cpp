@@ -601,8 +601,10 @@ void FibRouter::publish_snapshot(std::shared_ptr<const FibSnapshot> snapshot) {
     }
 }
 
-std::shared_ptr<const FibSnapshot> FibRouter::load_published_slow() const noexcept {
+std::shared_ptr<const FibSnapshot> FibRouter::load_published_slow(
+    uint64_t& out_gen) const noexcept {
     SpinLockGuard guard(snapshot_latch_);
+    out_gen = published_gen_.load(std::memory_order_relaxed);
     return published_snapshot_;
 }
 
@@ -612,10 +614,11 @@ std::shared_ptr<const FibSnapshot> FibRouter::current_snapshot() const noexcept 
     if (slot.router_id == instance_id_ && slot.generation == gen && slot.snapshot) [[likely]] {
         return slot.snapshot;
     }
-    auto fresh = load_published_slow();
+    uint64_t fresh_gen = 0;
+    auto fresh = load_published_slow(fresh_gen);
     if (slot.pin_depth == 0 && fresh) {
         slot.router_id = instance_id_;
-        slot.generation = fresh->generation();
+        slot.generation = fresh_gen;
         slot.snapshot = fresh;
     }
     return fresh;
@@ -713,14 +716,15 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
         snap_guard.pinned_slot = &slot;
         snap_guard.ptr = slot.snapshot.get();
     } else {
-        auto fresh = load_published_slow();
+        uint64_t fresh_gen = 0;
+        auto fresh = load_published_slow(fresh_gen);
         if (!fresh) {
             fib_drops_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         if (slot.pin_depth == 0) {
             slot.router_id = instance_id_;
-            slot.generation = fresh->generation();
+            slot.generation = fresh_gen;
             slot.snapshot = std::move(fresh);
             ++slot.pin_depth;
             snap_guard.pinned_slot = &slot;

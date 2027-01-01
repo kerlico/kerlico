@@ -83,9 +83,10 @@ std::optional<BgpEngine::ResolvedCandidate> BgpEngine::resolve_candidate_locked(
             return std::nullopt;
         }
         if (route.next_hop != sess.ext_peer_ip) {
-            // Third-party next hop on single-hop eBGP is valid only when both the peer and the
-            // advertised next hop reside directly on the same non-TUN L2 interface (no gateway).
-            if (route_backend_ == nullptr || route.next_hop.family != sess.ext_peer_ip.family) {
+            // Third-party or cross-family next hop on single-hop eBGP is valid only when both
+            // the peer and the advertised next hop reside directly on the same non-TUN L2
+            // interface (no gateway).
+            if (route_backend_ == nullptr) {
                 return std::nullopt;
             }
             std::string err1;
@@ -204,7 +205,7 @@ std::optional<BgpEngine::ResolvedCandidate> BgpEngine::resolve_candidate_locked(
     }
 
     // Case 4: External BGP numbered next hop -> requires local TUN delivery (`tun.enabled`)
-    // and an independent underlay host gateway (never resolving solely through the overlay!).
+    // and an independent underlay host gateway (never resolving solely through the overlay).
     if (!config_.tun.enabled) {
         return std::nullopt;
     }
@@ -284,8 +285,8 @@ void BgpEngine::recompute_routing_locked() {
     routing_dirty_ = false;
     std::map<ip_stack::IpCidr, std::vector<ResolvedCandidate>, IpCidrLess> local_origins_by_prefix;
 
-    // 1. Originate `config_.networks` while a local delivery path (`tun`, `egress`, or
-    //    `service_stack`) is active.
+    // 1. Originate `config_.networks` while local delivery (`tun.enabled` or
+    //    `forward_client_enabled`) is active.
     if (config_.has_local_delivery()) {
         for (const auto& raw_net : config_.networks) {
             const ip_stack::IpCidr net = canonicalize_cidr(raw_net);
@@ -380,6 +381,10 @@ void BgpEngine::recompute_routing_locked() {
         } else {
             ++it;
         }
+    }
+    if (local_path_ids_.empty()) {
+        next_local_path_id_ = 2;
+        local_path_id_wrapped_ = false;
     }
 
     std::map<ip_stack::IpCidr, ResolvedCandidate, IpCidrLess> direct_nh_rib;
@@ -716,6 +721,13 @@ void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
                                 target.neg_link_local_nh)) {
                         export_nh = *target.next_hop_v6;
                         via_mp_reach = true;
+                    } else if (!target.is_link && target.neg_rfc8950 &&
+                               target.local_sock_ip.has_value() &&
+                               target.local_sock_ip->is_v6() &&
+                               (!is_link_local_v6(*target.local_sock_ip) ||
+                                target.neg_link_local_nh)) {
+                        export_nh = *target.local_sock_ip;
+                        via_mp_reach = true;
                     }
                 } else {  // IPv6 NLRI
                     if (target.next_hop_v6.has_value()) {
@@ -745,7 +757,7 @@ void BgpEngine::sync_neighbor_exports_locked(NeighborSession& target) {
                     const ip_stack::IpAddr orig_id =
                         best.originator_id.value_or(best.sender_router_id);
                     if (target.peer_router_id.valid() && orig_id == target.peer_router_id) {
-                        continue;  // Do not reflect back to the route's originator!
+                        continue;  // Do not reflect back to the route's originator.
                     }
                     export_orig_id = orig_id;
                     export_cluster_list.push_back(config_.router_id);

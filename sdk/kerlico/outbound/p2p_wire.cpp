@@ -103,28 +103,42 @@ bool parse_ip_port_to_sockaddr(const std::string& ip_text,
         af_out = AF_INET;
         return true;
     }
+    // Check `%scope` before `inet_pton(AF_INET6)`: Darwin's `inet_pton` silently stops at `%`
+    // and returns 1 without populating `sin6_scope_id` or validating the suffix.
     in6_addr a6{};
-    if (::inet_pton(AF_INET6, clean.c_str(), &a6) == 1) {
-        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
-        sin6->sin6_family = AF_INET6;
-        sin6->sin6_port = htons(port);
-        sin6->sin6_addr = a6;
-        slen = sizeof(sockaddr_in6);
-        af_out = AF_INET6;
-        return true;
-    }
     const size_t pct = clean.find('%');
-    if (clean.find(':') != std::string::npos && pct != std::string::npos && pct > 0 &&
-        pct + 1 < clean.size()) {
+    if (pct == std::string::npos) {
+        if (::inet_pton(AF_INET6, clean.c_str(), &a6) == 1) {
+            if (is_v4_mapped_v6(a6.s6_addr)) return false;
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&ss);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons(port);
+            sin6->sin6_addr = a6;
+            slen = sizeof(sockaddr_in6);
+            af_out = AF_INET6;
+            return true;
+        }
+        return false;
+    }
+    if (clean.find(':') != std::string::npos && pct > 0 && pct + 1 < clean.size()) {
         const std::string ip_part = clean.substr(0, pct);
         const std::string scope_part = clean.substr(pct + 1);
-        if (::inet_pton(AF_INET6, ip_part.c_str(), &a6) == 1) {
+        if (scope_part.find('%') == std::string::npos &&
+            ::inet_pton(AF_INET6, ip_part.c_str(), &a6) == 1 &&
+            !is_v4_mapped_v6(a6.s6_addr)) {
             uint32_t scope_id = ::if_nametoindex(scope_part.c_str());
-            if (scope_id == 0) {
-                char* endp = nullptr;
-                const unsigned long parsed = std::strtoul(scope_part.c_str(), &endp, 10);
-                if (endp != scope_part.c_str() && endp != nullptr && *endp == '\0' &&
-                    parsed > 0 && parsed <= UINT32_MAX) {
+            if (scope_id == 0 && !scope_part.empty() && scope_part.size() <= 10 &&
+                scope_part.front() != '0') {
+                uint64_t parsed = 0;
+                bool digits_ok = true;
+                for (char c : scope_part) {
+                    if (c < '0' || c > '9') {
+                        digits_ok = false;
+                        break;
+                    }
+                    parsed = parsed * 10ULL + static_cast<uint64_t>(c - '0');
+                }
+                if (digits_ok && parsed > 0 && parsed <= UINT32_MAX) {
                     scope_id = static_cast<uint32_t>(parsed);
                 }
             }
@@ -206,13 +220,15 @@ void write_wire_ep(uint8_t* dst20, const WireIpEndpoint& ep) noexcept {
 
 WireIpEndpoint read_wire_ep(const uint8_t* src20) noexcept {
     WireIpEndpoint ep;
-    ep.family = src20[0];
-    if (ep.family != 4 && ep.family != 6) {
-        ep.family = 0;
-        return ep;
+    if (src20[0] == 4) {
+        ep.family = 4;
+        std::memcpy(ep.bytes.data(), src20 + 2, 4);
+        ep.port = read_be16(src20 + 18);
+    } else if (src20[0] == 6 && !is_v4_mapped_v6(src20 + 2)) {
+        ep.family = 6;
+        std::memcpy(ep.bytes.data(), src20 + 2, 16);
+        ep.port = read_be16(src20 + 18);
     }
-    std::memcpy(ep.bytes.data(), src20 + 2, 16);
-    ep.port = read_be16(src20 + 18);
     return ep;
 }
 

@@ -60,7 +60,7 @@ bool might_be_fake_ip(std::string_view s) noexcept {
 
 bool parse_fake_pool_ip(const std::string& ip_literal, bool& is_v4,
                         std::string* canonical_out) noexcept {
-    if (!might_be_fake_ip(ip_literal)) return false;
+    if (!might_be_fake_ip(ip_literal) || ip_literal.find('\0') != std::string::npos) return false;
     char buf[INET6_ADDRSTRLEN]{};
     if (ip_literal[0] == '1') {
         in_addr a4{};
@@ -286,13 +286,19 @@ std::optional<DnsConfig> DnsConfig::parse(const std::string& json_text, std::str
                 return std::nullopt;
             }
             DnsUpstream upstream;
-            upstream.address = item.value("address", std::string());
+            if (!item.contains("address") || !item["address"].is_string()) {
+                error = "bad dns server address";
+                return std::nullopt;
+            }
+            upstream.address = item["address"].get<std::string>();
             if (item.contains("port")) {
-                if (!item["port"].is_number_unsigned()) {
-                    error = "bad dns server port";
-                    return std::nullopt;
+                uint64_t p = 0;
+                if (item["port"].is_number_unsigned()) {
+                    p = item["port"].get<uint64_t>();
+                } else if (item["port"].is_number_integer()) {
+                    int64_t sp = item["port"].get<int64_t>();
+                    if (sp > 0) p = static_cast<uint64_t>(sp);
                 }
-                uint64_t p = item["port"].get<uint64_t>();
                 if (p == 0 || p > 65535) {
                     error = "bad dns server port";
                     return std::nullopt;
@@ -314,7 +320,13 @@ std::optional<DnsConfig> DnsConfig::parse(const std::string& json_text, std::str
                     return std::nullopt;
                 }
             }
-            upstream.outbound = item.value("outbound", std::string("default"));
+            if (item.contains("outbound")) {
+                if (!item["outbound"].is_string()) {
+                    error = "bad dns outbound";
+                    return std::nullopt;
+                }
+                upstream.outbound = item["outbound"].get<std::string>();
+            }
             if (upstream.address.empty() || dns_wire::ip_literal_family(upstream.address) == 0) {
                 error = "bad dns server " + upstream.address;
                 return std::nullopt;
@@ -339,11 +351,13 @@ std::optional<DnsConfig> DnsConfig::parse(const std::string& json_text, std::str
         }
         uint16_t port = 53;
         if (root.contains("port")) {
-            if (!root["port"].is_number_unsigned()) {
-                error = "bad dns listen";
-                return std::nullopt;
+            uint64_t p = 0;
+            if (root["port"].is_number_unsigned()) {
+                p = root["port"].get<uint64_t>();
+            } else if (root["port"].is_number_integer()) {
+                int64_t sp = root["port"].get<int64_t>();
+                if (sp > 0) p = static_cast<uint64_t>(sp);
             }
-            uint64_t p = root["port"].get<uint64_t>();
             if (p == 0 || p > 65535) {
                 error = "bad dns listen";
                 return std::nullopt;

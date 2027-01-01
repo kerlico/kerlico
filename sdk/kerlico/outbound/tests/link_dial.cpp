@@ -1,5 +1,6 @@
 #include "kerlico/outbound/outbound.hpp"
 #include "kerlico/outbound/p2p_assist.hpp"
+#include "kerlico/outbound/p2p_internal.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -395,7 +396,7 @@ int main() {
     //    probe, wrong-secret rejection, hole-punch stream pairing, and directFallback.
     {
         const std::string good_secret_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-        const std::string bad_secret_b64 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        const std::string bad_secret_b64 = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=";
         const std::string good_path =
             "/tmp/kerlico_p2p_good_" + std::to_string(::getpid()) + ".key";
         const std::string bad_path =
@@ -415,13 +416,54 @@ int main() {
         write_key_file(bad_path, bad_secret_b64 + "\n", 0600);
         write_key_file(perm_path, good_secret_b64 + "\n", 0644);
 
-        // (a) 0644 permissions must be rejected WITHOUT leaking file path or secret contents!
+        // (a) 0644 permissions, non-canonical Base64 padding bits, interior whitespace, and FIFOs
+        //     must be rejected without blocking or leaking file path or secret contents.
         {
             std::array<uint8_t, 32> key_out{};
             std::string kerr;
             assert(!load_p2p_secret_file(perm_path, key_out, kerr));
             assert(kerr.find(perm_path) == std::string::npos);
             assert(kerr.find(good_secret_b64) == std::string::npos);
+
+            const std::string noncanon_path =
+                "/tmp/kerlico_p2p_noncanon_" + std::to_string(::getpid()) + ".key";
+            const std::string space_path =
+                "/tmp/kerlico_p2p_space_" + std::to_string(::getpid()) + ".key";
+            const std::string padded_ws_path =
+                "/tmp/kerlico_p2p_padws_" + std::to_string(::getpid()) + ".key";
+            const std::string fifo_path =
+                "/tmp/kerlico_p2p_fifo_" + std::to_string(::getpid()) + ".fifo";
+
+            // Non-canonical trailing padding bit ('B' = 0b000001 before '=') decodes to 32 zero
+            // bytes in permissive PEM parsers; canonical RFC 4648 validation must reject it.
+            const std::string noncanon_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=";
+            write_key_file(noncanon_path, noncanon_b64 + "\n", 0600);
+            assert(!load_p2p_secret_file(noncanon_path, key_out, kerr));
+            assert(kerr.find(noncanon_path) == std::string::npos);
+            assert(kerr.find(noncanon_b64) == std::string::npos);
+
+            // Interior whitespace inside the Base64 token must be rejected, while surrounding
+            // ASCII whitespace is trimmed cleanly.
+            write_key_file(space_path, "AAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAAAA=\n", 0600);
+            assert(!load_p2p_secret_file(space_path, key_out, kerr));
+
+            write_key_file(padded_ws_path, "  \t" + good_secret_b64 + " \r\n", 0600);
+            kerr = "stale";
+            assert(load_p2p_secret_file(padded_ws_path, key_out, kerr));
+            assert(kerr.empty());
+
+            // A FIFO without a writer must fail immediately via O_NONBLOCK + fstat(!S_ISREG)
+            // instead of blocking inside open().
+            ::unlink(fifo_path.c_str());
+            if (::mkfifo(fifo_path.c_str(), 0600) == 0) {
+                assert(!load_p2p_secret_file(fifo_path, key_out, kerr));
+                assert(kerr.find(fifo_path) == std::string::npos);
+                ::unlink(fifo_path.c_str());
+            }
+
+            ::unlink(noncanon_path.c_str());
+            ::unlink(space_path.c_str());
+            ::unlink(padded_ws_path.c_str());
         }
 
         // (b) Start P2pAssistServer on 127.0.0.1:0 (ephemeral port).
@@ -494,7 +536,8 @@ int main() {
         accepted_stream.reset();
         broker.stop();
 
-        // (e) When assist server is offline and `directFallback` is enabled, coordinator falls back!
+        // (e) When assist server is offline and `directFallback` is enabled, coordinator falls back
+        //     and clears any transient punch error when the fallback succeeds.
         bool fb_called = false;
         P2pPunchCoordinator coord_fb(
             pcfg_a, P2pPunchRole::Dial, nullptr, false,
@@ -503,9 +546,19 @@ int main() {
                 return DialedLinkStream{std::make_shared<MemoryStream>(-1), "direct-fb",
                                         CarrierSharing::Dedicated};
             });
+        derr = "stale-error";
         DialedLinkStream fb_res = coord_fb.dial_stream(derr);
         assert(fb_called && fb_res.stream != nullptr && fb_res.endpoint_name == "direct-fb");
+        assert(derr.empty());
         assert(coord_fb.stats().fallback_dials == 1);
+
+        // Role guards reject mismatched dial_stream / accept_stream invocations.
+        {
+            std::string rerr;
+            assert(coord_fb.accept_stream(rerr) == nullptr && !rerr.empty());
+            P2pPunchCoordinator listen_only(pcfg_a, P2pPunchRole::Listen);
+            assert(listen_only.dial_stream(rerr).stream == nullptr && !rerr.empty());
+        }
 
         // (f) Endpoint host:port parser & IPv6 GUA / ULA / link-local / TUN-exclusion classifier:
         {
@@ -518,13 +571,40 @@ int main() {
             assert(split_p2p_endpoint_host_port("198.51.100.9:4500", phost, pport));
             assert(phost == "198.51.100.9" && pport == 4500);
             assert(!split_p2p_endpoint_host_port("240e:390:100::8:24500", phost, pport));
+            assert(!split_p2p_endpoint_host_port("[::ffff:192.168.1.20]:24500", phost, pport));
+            assert(!split_p2p_endpoint_host_port("[240e:390:100::8%lo0]:24500", phost, pport));
             assert(!split_p2p_endpoint_host_port("edge-b.dynv6.net:0", phost, pport));
             assert(!split_p2p_endpoint_host_port("edge-b.dynv6.net:70000", phost, pport));
             assert(!split_p2p_endpoint_host_port("edge-b.dynv6.net:02450", phost, pport));
             assert(!split_p2p_endpoint_host_port(":24500", phost, pport));
 
+            // Wire IPv4 endpoints ignore trailing padding bytes for deduplication, and IPv4-mapped
+            // IPv6 literals or wire family-6 slots are rejected rather than unwrapped to IPv4.
+            assert(!p2p_detail::WireIpEndpoint::from_ip_port("::ffff:192.168.1.20", 24500)
+                        .to_public()
+                        .valid());
+            uint8_t raw_v4_a[20]{4, 0, 198, 51, 100, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x94};
+            uint8_t raw_v4_b[20]{4, 9, 198, 51, 100, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x11, 0x94};
+            assert(p2p_detail::read_wire_ep(raw_v4_a) == p2p_detail::read_wire_ep(raw_v4_b));
+            uint8_t raw_v6_mapped[20]{6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 168, 1, 20, 0x11, 0x94};
+            assert(p2p_detail::read_wire_ep(raw_v6_mapped).family == 0);
+            sockaddr_storage tmp_ss{};
+            socklen_t tmp_slen = 0;
+            int tmp_af = 0;
+            assert(!p2p_detail::parse_ip_port_to_sockaddr("::ffff:127.0.0.1", 4500,
+                                                          tmp_ss, tmp_slen, tmp_af));
+            assert(!p2p_detail::parse_ip_port_to_sockaddr("fe80::1%-1", 4500,
+                                                          tmp_ss, tmp_slen, tmp_af));
+            assert(!p2p_detail::parse_ip_port_to_sockaddr("fe80::1%01", 4500,
+                                                          tmp_ss, tmp_slen, tmp_af));
+            assert(p2p_detail::parse_ip_port_to_sockaddr("fe80::1%1", 4500,
+                                                         tmp_ss, tmp_slen, tmp_af));
+            assert(tmp_af == AF_INET6 &&
+                   reinterpret_cast<const sockaddr_in6*>(&tmp_ss)->sin6_scope_id == 1);
+
             const std::vector<std::string> tun_ips = {"10.88.1.1/24", "240e:390:100::99/64"};
             assert(classify_p2p_local_ip_candidate("240e:390:100::1", false, tun_ips) == 3);
+            assert(classify_p2p_local_ip_candidate("240e:390:100::1%1", false, tun_ips) == 0);
             assert(classify_p2p_local_ip_candidate("fd88:1234::1", false, tun_ips) == 2);
             assert(classify_p2p_local_ip_candidate("192.168.1.20", false, tun_ips) == 1);
             assert(classify_p2p_local_ip_candidate("fe80::1", false, tun_ips) == 0);
@@ -845,6 +925,17 @@ int main() {
                 v6_disabled.enable_ipv6 = false;
                 P2pPunchCoordinator c_bad2(v6_disabled, P2pPunchRole::Dial);
                 assert(!c_bad2.init(berr) && !berr.empty());
+
+                LinkP2pConfig v4_mapped_bind = v6_cfg_a;
+                v4_mapped_bind.bind_address = "::ffff:127.0.0.1";
+                P2pPunchCoordinator c_bad3(v4_mapped_bind, P2pPunchRole::Dial);
+                assert(!c_bad3.init(berr) && !berr.empty());
+
+                LinkP2pConfig v4_mapped_bind6 = v6_cfg_a;
+                v4_mapped_bind6.bind_address = "127.0.0.1";
+                v4_mapped_bind6.bind_address_v6 = "::ffff:127.0.0.1";
+                P2pPunchCoordinator c_bad4(v4_mapped_bind6, P2pPunchRole::Dial);
+                assert(!c_bad4.init(berr) && !berr.empty());
             }
             // Concurrent lazy `init()` across threads must be race-free:
             {
@@ -987,7 +1078,44 @@ int main() {
                 waiter.join();
             }
 
+            // Immediate broker EOF on auth failure must trigger 200ms listener backoff without
+            // spinning or inflating `timeouts`, while an unanswered Dial wait lease records a timeout.
+            {
+                LinkP2pConfig bad_listen_cfg = v6_cfg_a;
+                bad_listen_cfg.secret_file = bad_path;
+                bad_listen_cfg.rendezvous_id_hex = "abcdefabcdefabcdefabcdefabcdefab";
+                P2pPunchCoordinator bad_listener(bad_listen_cfg, P2pPunchRole::Listen);
+                std::thread bad_lthr([&]() {
+                    std::string lerr;
+                    assert(bad_listener.accept_stream(lerr) == nullptr);
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(320));
+                bad_listener.stop();
+                bad_lthr.join();
+                const auto bad_stats = bad_listener.stats();
+                assert(bad_stats.attempts >= 1 && bad_stats.attempts <= 5);
+                assert(bad_stats.timeouts == 0);
+            }
+
             v6_broker.stop();
+
+            {
+                P2pAssistConfig short_lease = v6_assist;
+                short_lease.wait_lease_ms = 500;
+                P2pAssistServer short_broker(short_lease);
+                assert(short_broker.start(err));
+
+                LinkP2pConfig lone_dial_cfg = v6_cfg_a;
+                lone_dial_cfg.assist_port = short_broker.bound_port();
+                lone_dial_cfg.rendezvous_id_hex = "fedcbafedcbafedcbafedcbafedcbafe";
+                lone_dial_cfg.punch_timeout_ms = 2500;
+                lone_dial_cfg.direct_fallback = false;
+                P2pPunchCoordinator lone_dial(lone_dial_cfg, P2pPunchRole::Dial);
+                std::string lerr;
+                assert(lone_dial.dial_stream(lerr).stream == nullptr);
+                assert(lone_dial.stats().timeouts == 1);
+                short_broker.stop();
+            }
         }
 
         ::unlink(good_path.c_str());

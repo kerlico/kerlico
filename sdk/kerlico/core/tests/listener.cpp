@@ -71,6 +71,22 @@ int main() {
         ::close(client);
         ::close(fd);
 
+        // Mismatched peer/len arguments must fall back to ignoring the peer address
+        // instead of failing accept with EFAULT or EINVAL.
+        for (int k = 0; k < 2; ++k) {
+            int c2 = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(::connect(c2, address, length) == 0);
+            socklen_t untouched_len = 123;
+            int fd2 = (k == 0)
+                          ? accept_client(listener, stop, nullptr, &untouched_len)
+                          : accept_client(listener, stop, reinterpret_cast<sockaddr*>(&peer),
+                                          nullptr);
+            assert(fd2 >= 0);
+            assert(untouched_len == 123);
+            ::close(c2);
+            ::close(fd2);
+        }
+
         std::latch started(4);
         std::thread waiters[4];
         for (auto& waiter : waiters) {

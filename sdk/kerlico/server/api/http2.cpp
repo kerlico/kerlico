@@ -56,7 +56,7 @@ bool read_exact(int fd, int stop_fd, uint8_t* out, size_t len, TimePoint deadlin
         }
         ssize_t n = ::recv(fd, out + got, len - got, 0);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (n == 0) return false;
@@ -96,7 +96,7 @@ bool write_all(int fd, int stop_fd, const uint8_t* data, size_t len, TimePoint d
         if ((pfds[0].revents & POLLOUT) == 0) continue;
         ssize_t n = ::send(fd, data + sent, len - sent, send_flags());
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (n == 0) return false;

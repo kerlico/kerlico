@@ -45,7 +45,7 @@ std::string normalize_host(const std::string& host) {
 
 int ip_literal_family(const std::string& text) {
     const size_t n = text.size();
-    if (n < 2 || n > 45) return 0;
+    if (n < 2 || n > 45 || text.find('\0') != std::string::npos) return 0;
     const unsigned char first = static_cast<unsigned char>(text[0]);
     if (n >= 7 && n <= 15 && first >= '0' && first <= '9') {
         const unsigned char last = static_cast<unsigned char>(text[n - 1]);
@@ -62,7 +62,7 @@ int ip_literal_family(const std::string& text) {
             break;
         }
     }
-    if (has_early_colon) {
+    if (has_early_colon && text.find('%') == std::string::npos) {
         in6_addr v6{};
         if (::inet_pton(AF_INET6, text.c_str(), &v6) == 1) return 6;
     }
@@ -92,27 +92,30 @@ bool encode_qname(std::string_view host, std::vector<uint8_t>& out) {
 }
 
 // Decoding and skipping must accept the same names. The first compression
-// pointer ends the on-wire field even when its target contains more labels.
+// pointer ends the on-wire field even when its target contains more labels,
+// and every jump target must terminate strictly before the referencing pointer.
 bool read_name(const uint8_t* packet, size_t length, size_t& offset, std::string* name) {
     if (offset < 12 || offset >= length) return false;
     size_t cur = offset;
+    size_t scan_limit = length;
     size_t jumps = 0;
     size_t total = 0;
-    while (cur < length) {
+    while (cur < scan_limit) {
         const uint8_t b = packet[cur];
         if (b == 0) {
             if (jumps == 0) offset = cur + 1;
             return true;
         }
         if ((b & 0xC0) == 0xC0) {
-            if (cur + 1 >= length) return false;
+            if (scan_limit - cur < 2) return false;
             const size_t ptr = ((b & 0x3F) << 8) | packet[cur + 1];
             if (ptr < 12 || ptr >= cur || jumps == 32) return false;
             if (jumps++ == 0) offset = cur + 2;
+            scan_limit = cur;
             cur = ptr;
             continue;
         }
-        if ((b & 0xC0) != 0 || cur + 1 + b > length) return false;
+        if ((b & 0xC0) != 0 || scan_limit - cur <= b) return false;
         if (name && total) name->push_back('.');
         total += b + (total != 0);
         if (total > kMaxHostLength) return false;
@@ -403,7 +406,7 @@ std::vector<uint8_t> encode_answer(const Question& question,
     // Truncated replies contain the first question and, if it fits, the OPT.
     const bool truncated = size > limit;
     const bool echo_opt = has_opt && question_end + opt_size <= limit;
-    const uint16_t flags = 0x8080 | (question.flags & 0x0100) | (answer.rcode & 0x0F) |
+    const uint16_t flags = 0x8080 | (question.flags & 0x7900) | (answer.rcode & 0x0F) |
                            (truncated ? 0x0200 : 0);
 
     std::vector<uint8_t> packet;

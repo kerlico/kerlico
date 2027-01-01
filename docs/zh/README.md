@@ -7,7 +7,7 @@
 | 任务 | 参考文档 |
 | --- | --- |
 | 跟踪连接、选择出口或配置落地节点 | [系统架构](architecture.md) |
-| 连接路由器、配置 DNS 或查看管理 API | [服务端组件](architecture.md) |
+| 连接路由器、配置 DNS 或查看管理 API | [服务端组件](architecture.md#4-服务端组件) |
 | 分析性能热点或比较实测基线 | [优化指南](optimization.md) |
 | 修改模块、图表或发布版本 | [仓库规范](standards.md) |
 | 了解历史决策 | [协议分仓](adr/0001-one-repository-per-protocol.md) · [MP-BGP 与对等链路](adr/0002-layered-bgp-and-link-modules.md) · [双语文档](adr/0003-bilingual-documentation.md) |

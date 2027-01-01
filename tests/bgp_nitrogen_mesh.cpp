@@ -468,6 +468,47 @@ void run_mesh_cycle() {
         assert((*delivered_a)[7] == static_cast<uint8_t>(orig_hlim - 1));
         std::span<const uint8_t> sp_a(*delivered_a);
         assert(ip_stack::trim_and_extract_ips(sp_a, rx_src, rx_dst));
+
+        // Hot-reload BGP networks and prefix filters across A -> B -> C without resetting sessions.
+        {
+            const auto pfx_hot = *bgp::parse_strict_cidr("10.99.0.0/16");
+            json hot_a = cfg_a;
+            hot_a["bgp"]["networks"].push_back("10.99.0.0/16");
+            for (auto& nb : hot_a["bgp"]["neighbors"]) {
+                nb["allowOutPrefixes"].push_back("10.99.0.0/16");
+            }
+            json hot_b = cfg_b;
+            for (auto& nb : hot_b["bgp"]["neighbors"]) {
+                nb["allowInPrefixes"].push_back("10.99.0.0/16");
+                nb["allowOutPrefixes"].push_back("10.99.0.0/16");
+            }
+            json hot_c = cfg_c;
+            for (auto& nb : hot_c["bgp"]["neighbors"]) {
+                nb["allowInPrefixes"].push_back("10.99.0.0/16");
+            }
+
+            auto rc_res = server_c.reload(hot_c.dump());
+            assert(rc_res.ok && !rc_res.requires_restart);
+            auto rb_res = server_b.reload(hot_b.dump());
+            assert(rb_res.ok && !rb_res.requires_restart);
+            auto ra_res = server_a.reload(hot_a.dump());
+            assert(ra_res.ok && !ra_res.requires_restart);
+
+            assert(wait_until([&] {
+                if (!routes_c->has_prefix(pfx_hot)) return false;
+                const auto rib_c = server_c.overlay_router()->engine()->loc_rib_snapshot();
+                return has_rib_egress(rib_c, pfx_hot, "from-shanghai");
+            }));
+
+            // Verify existing BGP sessions stayed Established with zero Cease/reset notifications.
+            for (const auto& nb : server_a.overlay_router()->engine()->neighbor_snapshots()) {
+                assert(nb.fsm_state == bgp::BgpFsmState::Established);
+                assert(nb.notifications_sent == 0);
+            }
+            const std::string st_a = server_a.status_json("bgp");
+            assert(st_a.find("10.99.0.0/16") != std::string::npos);
+            assert(st_a.find("\"established\"") != std::string::npos);
+        }
         assert(rx_src == ip_c_v6 && rx_dst == ip_a_v6);
 
         // Stopping B leaves only the direct Nitrogen backup.

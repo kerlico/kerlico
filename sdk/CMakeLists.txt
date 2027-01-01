@@ -105,12 +105,14 @@ add_library(kerlico-server STATIC
   ${K}/server/forward/udp.cpp
   ${K}/server/forward/workers.cpp
   ${K}/server/api.cpp
+  ${K}/server/api/client.cpp
   ${K}/server/api/connection.cpp
   ${K}/server/api/http2.cpp
   ${K}/server/api/rpc.cpp
+  ${K}/server/keygen.cpp
   ${K}/server/server.cpp
   ${K}/server/server_default.cpp)
-target_link_libraries(kerlico-server PUBLIC kerlico-module kerlico-bgp PRIVATE kerlico-lshpack)
+target_link_libraries(kerlico-server PUBLIC kerlico-module kerlico-bgp PRIVATE kerlico-lshpack kerlico-crypto)
 
 if(KERLICO_SDK_TESTS)
   kerlico_add_test(core SOURCES ${K}/core/tests/domain.cpp LIBS kerlico-core)

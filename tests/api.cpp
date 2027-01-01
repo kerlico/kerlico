@@ -43,6 +43,7 @@ void test_api_shutdown() {
     assert(got_settings == sizeof(settings));
     assert(settings[3] == 4);
     api.stop();
+    assert(api.bound_port() == 0);
     const ssize_t eof_rc = ::recv(fd, settings, 1, 0);
     assert(eof_rc == 0);
     ::close(fd);
@@ -67,20 +68,25 @@ uint16_t free_port() {
 }
 
 uint16_t start_echo() {
-    uint16_t port = free_port();
-    std::thread([port]() {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        int yes = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(port);
-        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
-            ::listen(fd, 16) < 0) {
-            ::close(fd);
-            return;
-        }
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    int yes = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    const int bind_rc = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    assert(bind_rc == 0);
+    const int listen_rc = ::listen(fd, 16);
+    assert(listen_rc == 0);
+    sockaddr_in bound{};
+    socklen_t len = sizeof(bound);
+    const int name_rc = ::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len);
+    assert(name_rc == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+    assert(port != 0);
+    std::thread([fd]() {
         for (;;) {
             int c = ::accept(fd, nullptr, nullptr);
             if (c < 0) break;

@@ -930,8 +930,6 @@ bool KernelRouteSync::ensure_underlay_reserved_locked(const ip_stack::IpAddr& ep
         return false;
     }
 
-    cached_underlay_paths_[ep] = *path;
-
     OwnedRouteKey host_key;
     host_key.table = table_;
     host_key.prefix = ip_stack::IpCidr{ep, ep.is_v4() ? 32 : 128};
@@ -944,6 +942,7 @@ bool KernelRouteSync::ensure_underlay_reserved_locked(const ip_stack::IpAddr& ep
         reason = "failed to reserve underlay host route for " + ep.to_string() + ": " + add_err;
         return false;
     }
+    cached_underlay_paths_[ep] = *path;
     owned_underlay_by_ep_[ep] = host_key;
     return true;
 }

@@ -26,13 +26,26 @@ bool WorkerReaper::spawn(std::function<void()> fn) {
     reap_finished();
     std::lock_guard<std::mutex> lock(mutex_);
     if (shutdown_) return false;
-    auto entry = std::make_shared<Entry>();
-    entry->thread = std::thread([entry, task = std::move(fn)]() mutable {
-        task();
-        entry->done.store(true, std::memory_order_release);
-    });
-    workers_.push_back(std::move(entry));
-    return true;
+    try {
+        auto entry = std::make_shared<Entry>();
+        workers_.push_back(entry);
+        try {
+            entry->thread = std::thread([entry, task = std::move(fn)]() mutable {
+                try {
+                    task();
+                } catch (...) {
+                    // Mark failed worker finished so reap_finished() and join_all() remain healthy.
+                }
+                entry->done.store(true, std::memory_order_release);
+            });
+        } catch (...) {
+            workers_.pop_back();
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void WorkerReaper::reap_finished() {
@@ -340,9 +353,11 @@ private:
     bool finish_on_destroy_{false};
 };
 
-void UserSpaceStack::StackCore::reclaim_tcp_slot_locked() {
+void UserSpaceStack::StackCore::reclaim_tcp_slot_locked(std::optional<uint64_t> peer_id) {
     auto oldest_tw = tcp_conns.end();
     std::chrono::steady_clock::time_point oldest_tw_at{};
+    auto oldest_peer_tw = tcp_conns.end();
+    std::chrono::steady_clock::time_point oldest_peer_tw_at{};
     for (auto it = tcp_conns.begin(); it != tcp_conns.end();) {
         if (it->second->is_closed_state()) {
             auto next_it = std::next(it);
@@ -356,8 +371,20 @@ void UserSpaceStack::StackCore::reclaim_tcp_slot_locked() {
                 oldest_tw = it;
                 oldest_tw_at = tw_at;
             }
+            if (peer_id.has_value() && it->first.peer_id == *peer_id &&
+                (oldest_peer_tw == tcp_conns.end() || tw_at < oldest_peer_tw_at)) {
+                oldest_peer_tw = it;
+                oldest_peer_tw_at = tw_at;
+            }
         }
         ++it;
+    }
+    if (peer_id.has_value() && oldest_peer_tw != tcp_conns.end()) {
+        auto cit = tcp_count_by_peer.find(*peer_id);
+        if (cit != tcp_count_by_peer.end() && cit->second >= kMaxPerPeerTcpConns) {
+            erase_tcp_locked(oldest_peer_tw);
+            return;
+        }
     }
     if (tcp_conns.size() >= kMaxTotalTcpConns && oldest_tw != tcp_conns.end()) {
         erase_tcp_locked(oldest_tw);
@@ -508,17 +535,20 @@ void UserSpaceStack::StackCore::receive_udp(
                     expired_flows.push_back(it->second);
                     core->erase_udp_locked(it);
                 }
-                if (core->udp_flows.size() >= kMaxTotalUdpFlows) {
+                auto peer_it = core->udp_count_by_peer.find(peer_id);
+                size_t peer_udp = (peer_it == core->udp_count_by_peer.end()) ? 0 : peer_it->second;
+                if (core->udp_flows.size() >= kMaxTotalUdpFlows ||
+                    peer_udp >= kMaxPerPeerUdpFlows) {
                     core->reclaim_udp_slot_locked(expired_flows);
+                    peer_it = core->udp_count_by_peer.find(peer_id);
+                    peer_udp = (peer_it == core->udp_count_by_peer.end()) ? 0 : peer_it->second;
                 }
-                if (core->udp_flows.size() < kMaxTotalUdpFlows) {
-                    size_t peer_udp = core->udp_count_by_peer[peer_id];
-                    if (peer_udp < kMaxPerPeerUdpFlows) {
-                        flow = std::make_shared<UdpFlow>(core, tuple);
-                        core->udp_flows[tuple] = flow;
-                        core->udp_count_by_peer[peer_id] = peer_udp + 1;
-                        new_stream = std::make_shared<UdpFlowStream>(flow, false);
-                    }
+                if (core->udp_flows.size() < kMaxTotalUdpFlows &&
+                    peer_udp < kMaxPerPeerUdpFlows) {
+                    flow = std::make_shared<UdpFlow>(core, tuple);
+                    core->udp_flows[tuple] = flow;
+                    core->udp_count_by_peer[peer_id] = peer_udp + 1;
+                    new_stream = std::make_shared<UdpFlowStream>(flow, false);
                 }
             }
         }
@@ -545,7 +575,8 @@ void UserSpaceStack::StackCore::receive_tcp(
     const FlowTuple tuple{peer_id, ip.src, seg->src_port, ip.dst, seg->dst_port};
     std::shared_ptr<TcpConn> conn;
     std::vector<uint8_t> immediate_pkt;
-    const bool is_pure_syn = ((seg->flags & (kTcpSyn | kTcpAck | kTcpRst)) == kTcpSyn);
+    const bool is_pure_syn =
+        ((seg->flags & (kTcpSyn | kTcpFin | kTcpAck | kTcpRst)) == kTcpSyn);
 
     {
         std::lock_guard<std::mutex> lock(core->mutex);
@@ -562,12 +593,18 @@ void UserSpaceStack::StackCore::receive_tcp(
         }
         if (!conn) {
             if (is_pure_syn && core->accepts_passive_flows()) {
-                if (core->tcp_conns.size() >= kMaxTotalTcpConns) {
-                    core->reclaim_tcp_slot_locked();
+                auto peer_it = core->tcp_count_by_peer.find(peer_id);
+                size_t peer_tcp = (peer_it == core->tcp_count_by_peer.end()) ? 0 : peer_it->second;
+                if (core->tcp_conns.size() >= kMaxTotalTcpConns ||
+                    peer_tcp >= kMaxPerPeerTcpConns) {
+                    core->reclaim_tcp_slot_locked(peer_id);
+                    peer_it = core->tcp_count_by_peer.find(peer_id);
+                    peer_tcp = (peer_it == core->tcp_count_by_peer.end()) ? 0 : peer_it->second;
                 }
-                if (core->tcp_conns.size() >= kMaxTotalTcpConns) return;
-                size_t peer_tcp = core->tcp_count_by_peer[peer_id];
-                if (peer_tcp >= kMaxPerPeerTcpConns) return;
+                if (core->tcp_conns.size() >= kMaxTotalTcpConns ||
+                    peer_tcp >= kMaxPerPeerTcpConns) {
+                    return;
+                }
                 conn = TcpConn::create_server(core, tuple, *seg, immediate_pkt);
                 core->tcp_conns[tuple] = conn;
                 core->tcp_count_by_peer[peer_id] = peer_tcp + 1;
@@ -645,9 +682,9 @@ bool UserSpaceStack::consume_if_tracked(uint64_t peer_id, const uint8_t* data, s
             if (it == core->tcp_conns.end()) {
                 // A forwarded connection may retire before the peer's final
                 // reset arrives. Only that tuple's resets belong to the stack
-                // during the existing reuse delay. Other traffic goes to TUN.
+                // during the tuple reuse delay. Other traffic goes to TUN.
                 const auto flags = ip->l4[13];
-                if (peer_id != 0 || (flags != kTcpRst && flags != (kTcpRst | kTcpAck))) {
+                if (peer_id != 0 || (flags & kTcpRst) == 0 || (flags & kTcpSyn) != 0) {
                     return false;
                 }
                 core->prune_recent_client_tcp_locked(std::chrono::steady_clock::now());

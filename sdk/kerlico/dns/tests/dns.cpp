@@ -1,4 +1,5 @@
 #include "kerlico/dns/dns.hpp"
+#include "kerlico/dns/wire.hpp"
 #include "kerlico/module/module.cpp"
 
 #include <arpa/inet.h>
@@ -235,6 +236,9 @@ int main() {
                              error).has_value());
     assert(!DnsConfig::parse(R"({ "listen": "127.0.0.1", "port": 0 })", error).has_value());
     assert(!DnsConfig::parse(R"({ "queryStrategy": "Invalid" })", error).has_value());
+    assert(!DnsConfig::parse(R"({ "servers": [ { "address": 12345 } ] })", error).has_value());
+    assert(!DnsConfig::parse(R"({ "servers": [ { "address": "1.1.1.1", "outbound": false } ] })",
+                             error).has_value());
 
     // 2. Malformed compression pointer loop rejection.
     {
@@ -592,6 +596,26 @@ int main() {
         assert(modjson::u16(json{{"port", -42}}, "port", 443) == 443);
         assert(modjson::u16(json{{"port", "-1"}}, "port", 443) == 443);
         assert(modjson::u16(json{{"port", 8080}}, "port", 443) == 8080);
+        assert(modjson::u16(json{{"port", 8080}}, nullptr, 443) == 443);
+        assert(modjson::str(json{{"k", "v"}}, nullptr, "k") == "v");
+        assert(!modjson::has_str(json{{"k", "v"}}, nullptr));
+        assert(modjson::boolean(json{{"k", true}}, nullptr, false) == false);
+        assert(modjson::str_list(json{{"k", "a,b"}}, nullptr, "k").size() == 2);
+        assert(modjson::setting(Settings{{"alt", "ok"}}, nullptr, "alt") == "ok");
+
+        assert(!modjson::split_host_port("bad]host:443", host, port));
+        assert(!modjson::split_host_port("bad[host:443", host, port));
+        assert(!modjson::split_host_port("bad host:443", host, port));
+        assert(!modjson::split_host_port(std::string("example.com\0evil:443", 20), host, port));
+        expect_pem_throw(std::string("/tmp/kerlico-nul\0path.pem", 25));
+
+        ModuleRegistry reg;
+        ProtocolModule unnamed{};
+        ProtocolModule named{};
+        named.name = "named";
+        reg.add(unnamed);
+        reg.add(named);
+        assert(reg.names() == std::vector<std::string>{"named"});
     }
 
     // 9. RFC 1035 wire name limits (>253B, embedded '\0' / '.', ptr < 12, ancount = 65535).
@@ -884,6 +908,77 @@ int main() {
         }
         listener.stop();
         for (int s : fds) ::close(s);
+    }
+
+    // 14. Compression pointer targets must finish before the referencing pointer;
+    //     non-QUERY opcodes return NOTIMP without allocating FakeDNS; embedded NUL
+    //     IP strings are rejected; occupied UDP-only ports block DnsListener::start.
+    {
+        // At offset 18, pointer 0xC0 0x0E targets offset 14 (byte 0x04 inside the first
+        // label), which would otherwise step across offset 18 into byte 19 (0x0E -> 14 B).
+        const uint8_t escape_query[] = {
+            0x44, 0x55, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            5, 'a', 4, 'b', 'c', 'd', 0xC0, 0x0E,
+            0x00, 0x01, 0x00, 0x01,
+            'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 'x', 0x00, 0x00, 0x01, 0x00, 0x01
+        };
+        assert(!dns_wire::parse_question(escape_query, sizeof(escape_query)).has_value());
+
+        std::vector<uint8_t> escape_resp(escape_query, escape_query + sizeof(escape_query));
+        escape_resp[2] = 0x81;
+        escape_resp[3] = 0x80;
+        assert(!dns_wire::parse_response(escape_resp.data(), escape_resp.size(), 0x4455,
+                                         "any.test", dns_wire::kTypeA).has_value());
+
+        // Embedded NUL bytes must never truncate via inet_pton into valid IP literals.
+        assert(dns_wire::ip_literal_family(std::string("1.1.1.1\0.1", 10)) == 0);
+        assert(dns_wire::ip_literal_family(std::string("::1\0evil", 8)) == 0);
+        assert(!FakeDnsPool::is_in_fake_pool(std::string("198.18.0.1\0x", 12)));
+        assert(!FakeDnsPool::is_in_fake_pool(std::string("fc00::1\0x", 9)));
+
+        auto fcfg = DnsConfig::parse(R"({ "fakedns": true })", error);
+        assert(fcfg.has_value());
+        auto fres = std::make_shared<DnsResolver>(*fcfg);
+        const std::string allocated = fres->fake_pool().allocate_v4("nul-check.fake.test");
+        assert(!fres->restore_fake_ip(allocated + std::string("\0extra", 6)).has_value());
+
+        DnsListener flistener(fres);
+        assert(flistener.start("127.0.0.1", 0));
+        const uint16_t fport = flistener.bound_udp_port();
+        assert(!dns_wire::native_exchange(std::string("127.0.0.1\0x", 11), fport, Transport::Udp,
+                                          escape_query, 12, 100).has_value());
+
+        // Non-QUERY OPCODE (OPCODE = 4, NOTIFY) returns RCODE = 4 (NOTIMP), preserves
+        // OPCODE, and leaves the listener's FakeDNS pool untouched.
+        auto notify_q = dns_wire::build_query(0x6677, "notify-only.fake.test",
+                                              dns_wire::kTypeA, false);
+        assert(notify_q.has_value());
+        (*notify_q)[2] = static_cast<uint8_t>(((*notify_q)[2] & ~0x78u) | 0x20u);  // OPCODE = 4
+        auto notify_r = dns_wire::native_exchange("127.0.0.1", fport, Transport::Udp,
+                                                  notify_q->data(), notify_q->size());
+        assert(notify_r.has_value() && notify_r->size() >= 12);
+        const uint16_t rflags =
+            static_cast<uint16_t>((uint16_t((*notify_r)[2]) << 8) | (*notify_r)[3]);
+        assert(((rflags >> 11) & 0x0Fu) == 4);
+        assert((rflags & 0x0Fu) == 4);
+        assert((*notify_r)[6] == 0 && (*notify_r)[7] == 0);
+        assert(!fres->restore_fake_ip("198.18.0.2").has_value());
+        flistener.stop();
+
+        // An active UDP-only socket must prevent DnsListener::start on that port on both
+        // macOS and Linux (where SO_REUSEADDR on UDP would otherwise shadow it).
+        int occupied_udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(occupied_udp >= 0);
+        sockaddr_in uaddr{};
+        uaddr.sin_family = AF_INET;
+        uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        uaddr.sin_port = 0;
+        socklen_t ulen = sizeof(uaddr);
+        assert(::bind(occupied_udp, reinterpret_cast<sockaddr*>(&uaddr), ulen) == 0);
+        assert(::getsockname(occupied_udp, reinterpret_cast<sockaddr*>(&uaddr), &ulen) == 0);
+        DnsListener blocked(fres);
+        assert(!blocked.start("127.0.0.1", ntohs(uaddr.sin_port)));
+        ::close(occupied_udp);
     }
 
     std::printf("dns tests ok\n");

@@ -570,12 +570,19 @@ bool Parser::parse_link_addresses(const json& item, LinkConfig& link) {
                 return false;
             }
         }
-        if (link.p2p->enable_ipv6 && link.p2p->bind_port_v6 != 0) {
+        const uint16_t eff_port_v6 =
+            link.p2p->bind_port_v6 != 0 ? link.p2p->bind_port_v6 : link.p2p->bind_port;
+        if (link.p2p->enable_ipv6 && eff_port_v6 != 0) {
+            bool v4_loopback = false;
+            if (auto b4_lit = parse_normalized_ip_literal(link.p2p->bind_address, false);
+                b4_lit.has_value() && b4_lit->family == 4) {
+                v4_loopback = (ntohl(b4_lit->v4.s_addr) >> 24) == 127u;
+            }
             const std::string eff_v6 =
                 !link.p2p->bind_address_v6.empty()
                     ? link.p2p->bind_address_v6
-                    : (link.p2p->bind_address == "127.0.0.1" ? "::1" : "::");
-            auto b6 = make_canonical_bind(eff_v6, link.p2p->bind_port_v6);
+                    : (v4_loopback ? "::1" : "::");
+            auto b6 = make_canonical_bind(eff_v6, eff_port_v6);
             if (!b6.has_value() || !bind_tracker.add_tcp(*b6, "link " + name, error)) {
                 if (error.empty()) error = "link " + name + " has bad p2p bindAddressV6";
                 return false;

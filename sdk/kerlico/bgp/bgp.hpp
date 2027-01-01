@@ -309,6 +309,15 @@ public:
 
     size_t local_path_id_count() const;
 
+    /// Hot-reloads BGP networks, route maps, and neighbor policies/memberships
+    /// without resetting unchanged Established sessions. Sets `requires_restart`
+    /// and returns false without mutating live state if immutable identity
+    /// fields (ASN, router ID, TUN settings, listen socket) changed.
+    bool reload_config(const RouterConfig& next,
+                       const std::map<std::string, std::shared_ptr<PeerLink>>& links,
+                       bool& requires_restart,
+                       std::string& error);
+
     std::vector<NeighborStatusSnapshot> neighbor_snapshots() const;
     std::vector<LocRibEntrySnapshot> loc_rib_snapshot() const;
 
@@ -403,6 +412,7 @@ private:
     std::map<ip_stack::IpCidr, std::vector<std::string>, IpCidrLess> ecmp_links_rib_;
     std::map<std::pair<std::string, uint32_t>, uint32_t> local_path_ids_;
     uint32_t next_local_path_id_{2};
+    bool local_path_id_wrapped_{false};
     std::vector<PendingChannelReset> pending_channel_resets_;
     bool routing_dirty_{false};
 };
@@ -433,6 +443,14 @@ public:
 
     bool start(std::string& error);
     void stop();
+
+    /// Hot-reloads BGP networks, route maps, neighbors, and peer link attachments
+    /// without disturbing unchanged PeerLinks or Established BGP sessions.
+    bool reload(const RouterConfig& next,
+                const std::map<std::string, std::shared_ptr<PeerLink>>& next_links,
+                const std::vector<ip_stack::IpAddr>& protected_endpoints,
+                bool& requires_restart,
+                std::string& error);
 
     bool set_protected_endpoints(const std::vector<ip_stack::IpAddr>& endpoints);
 

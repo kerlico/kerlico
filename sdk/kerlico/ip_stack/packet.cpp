@@ -14,7 +14,7 @@ bool is_icmp_echo_addr_allowed(const IpAddr& src_ip, const IpAddr& dst_ip) {
         if ((s >> 24) == 0 || (s & 0xF0000000u) == 0xE0000000u || s == 0xFFFFFFFFu) {
             return false;
         }
-        if (d == 0 || (d & 0xF0000000u) == 0xE0000000u || d == 0xFFFFFFFFu) {
+        if ((d >> 24) == 0 || (d & 0xF0000000u) == 0xE0000000u || d == 0xFFFFFFFFu) {
             return false;
         }
         return true;
@@ -76,7 +76,10 @@ uint32_t ones_complement_add(const uint8_t* data, size_t len, uint32_t sum) {
     if constexpr (std::endian::native == std::endian::little) {
         acc = ((acc & 0xFFULL) << 8) | ((acc >> 8) & 0xFFULL);
     }
-    return sum + static_cast<uint32_t>(acc);
+    uint64_t total = static_cast<uint64_t>(sum) + acc;
+    total = (total & 0xFFFFFFFFULL) + (total >> 32);
+    total = (total & 0xFFFFFFFFULL) + (total >> 32);
+    return static_cast<uint32_t>(total);
 }
 
 uint16_t fold_and_complement(uint32_t sum) {
@@ -147,11 +150,15 @@ std::vector<uint8_t> build_tcp_ip_packet_raw(const IpAddr& src_ip, uint16_t src_
                                              const uint8_t* opt_data, size_t opt_len,
                                              const uint8_t* payload, size_t payload_len,
                                              uint16_t ip_id) {
+    if (!src_ip.valid() || src_ip.family != dst_ip.family) return {};
     const size_t ip_hdr_len = src_ip.is_v4() ? 20 : 40;
     const size_t actual_opt_len = (opt_data != nullptr) ? opt_len : 0;
+    if (actual_opt_len > 40) return {};
     const size_t padded_opts = (actual_opt_len + 3) & ~size_t(3);
     const size_t tcp_hdr_len = 20 + padded_opts;
     const size_t actual_payload_len = (payload != nullptr) ? payload_len : 0;
+    const size_t max_l4_len = src_ip.is_v4() ? (65535u - 20u) : 65535u;
+    if (actual_payload_len > max_l4_len - tcp_hdr_len) return {};
     const size_t tcp_total = tcp_hdr_len + actual_payload_len;
 
     std::vector<uint8_t> pkt;
@@ -200,7 +207,10 @@ std::vector<uint8_t> build_tcp_ip_packet_raw(const IpAddr& src_ip, uint16_t src_
 }
 
 std::optional<std::span<const uint8_t>> udp_payload(const ParsedIpPacket& ip) {
-    if (ip.l4 == nullptr || ip.l4_len < 8) return std::nullopt;
+    if (!ip.src.valid() || ip.src.family != ip.dst.family ||
+        ip.l4 == nullptr || ip.l4_len < 8) {
+        return std::nullopt;
+    }
     const uint16_t length = static_cast<uint16_t>((uint16_t(ip.l4[4]) << 8) | ip.l4[5]);
     const uint16_t checksum = static_cast<uint16_t>((uint16_t(ip.l4[6]) << 8) | ip.l4[7]);
     if (length < 8 || length > ip.l4_len) return std::nullopt;
@@ -251,11 +261,30 @@ std::optional<ParsedIpPacket> parse_ip_packet(const uint8_t* data, size_t len) {
         size_t total = 40 + static_cast<size_t>(pay_len);
         for (int ext = 0; ext < 6; ++ext) {
             if (next_hdr == 0 || next_hdr == 43 || next_hdr == 60) {
+                // RFC 8200 §4.1: Hop-by-Hop Options may appear only immediately after the IPv6 header.
+                if (next_hdr == 0 && offset != 40) return std::nullopt;
                 if (offset + 8 > total) return std::nullopt;
                 // RFC 8200 §4.4 / RFC 5095: reject Routing Headers with Segments Left > 0.
                 if (next_hdr == 43 && data[offset + 3] != 0) return std::nullopt;
                 size_t ext_len = (static_cast<size_t>(data[offset + 1]) + 1) * 8;
                 if (offset + ext_len > total) return std::nullopt;
+                if (next_hdr == 0 || next_hdr == 60) {
+                    // RFC 8200 §4.2: validate option TLVs and discard unrecognized non-00 options.
+                    size_t pos = offset + 2;
+                    const size_t ext_end = offset + ext_len;
+                    while (pos < ext_end) {
+                        const uint8_t opt = data[pos];
+                        if (opt == 0) {  // Pad1
+                            ++pos;
+                            continue;
+                        }
+                        if (pos + 2 > ext_end) return std::nullopt;
+                        const size_t opt_len = static_cast<size_t>(data[pos + 1]);
+                        if (pos + 2 + opt_len > ext_end) return std::nullopt;
+                        if (opt != 1 && (opt & 0xC0u) != 0x00u) return std::nullopt;
+                        pos += 2 + opt_len;
+                    }
+                }
                 next_hdr = data[offset];
                 offset += ext_len;
             } else {
@@ -278,7 +307,10 @@ std::optional<ParsedTcpSegment> parse_tcp_segment(const IpAddr& src_ip,
                                                   const IpAddr& dst_ip,
                                                   const uint8_t* l4,
                                                   size_t l4_len) {
-    if (l4 == nullptr || l4_len < 20) return std::nullopt;
+    if (!src_ip.valid() || src_ip.family != dst_ip.family ||
+        l4 == nullptr || l4_len < 20) {
+        return std::nullopt;
+    }
     size_t hdr_len = static_cast<size_t>(l4[12] >> 4) * 4;
     if (hdr_len < 20 || hdr_len > l4_len) return std::nullopt;
     if (pseudo_header_checksum(src_ip, dst_ip, kProtoTcp, l4, l4_len) != 0) {
@@ -375,8 +407,12 @@ std::vector<uint8_t> build_udp_ip_packet(const IpAddr& src_ip, uint16_t src_port
                                          const IpAddr& dst_ip, uint16_t dst_port,
                                          const uint8_t* payload, size_t payload_len,
                                          uint16_t ip_id) {
+    if (!src_ip.valid() || src_ip.family != dst_ip.family) return {};
+    if (payload == nullptr && payload_len > 0) return {};
     const size_t ip_hdr_len = src_ip.is_v4() ? 20 : 40;
-    const size_t actual_payload_len = (payload != nullptr) ? payload_len : 0;
+    const size_t actual_payload_len = payload_len;
+    const size_t max_l4_len = src_ip.is_v4() ? (65535u - 20u) : 65535u;
+    if (actual_payload_len > max_l4_len - 8u) return {};
     const size_t udp_len = 8 + actual_payload_len;
 
     std::vector<uint8_t> pkt;

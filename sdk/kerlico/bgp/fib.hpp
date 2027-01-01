@@ -47,7 +47,7 @@ struct FibRouteEntry {
 /// Compact flat-array binary prefix trie for lock-free IPv4 (/0..32) and IPv6 (/0..128) LPM.
 class PrefixTrie {
 public:
-    PrefixTrie() { nodes_.push_back(Node{}); }
+    PrefixTrie() { nodes_.resize(2); }
 
     void insert(const ip_stack::IpCidr& raw_cidr, int32_t entry_index);
     int32_t longest_prefix_match(const ip_stack::IpAddr& addr) const noexcept;
@@ -116,7 +116,7 @@ private:
 /// Computes a stable non-zero 32-bit flow hash:
 /// - Non-fragmented TCP/UDP: `(src, dst, proto, sport, dport)`
 /// - Fragmented IPv4 (`MF` or `offset != 0`) or IPv6 Fragment Header (`NextHdr == 44`):
-///   `(src, dst, proto, frag_id)` across ALL fragments (including the first fragment!)
+///   `(src, dst, proto, frag_id)` across ALL fragments (including the first fragment)
 /// - Bounded IPv6 extension-header walk (at most 6 extension headers).
 uint32_t compute_flow_hash(std::span<const uint8_t> pkt) noexcept;
 
@@ -209,7 +209,7 @@ private:
 
     bool consume_icmp_token() noexcept;
 
-    std::shared_ptr<const FibSnapshot> load_published_slow() const noexcept;
+    std::shared_ptr<const FibSnapshot> load_published_slow(uint64_t& out_gen) const noexcept;
 
     const uint64_t instance_id_;
     std::atomic<uint64_t> published_gen_{0};

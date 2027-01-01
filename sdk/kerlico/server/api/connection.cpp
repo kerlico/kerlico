@@ -3,6 +3,8 @@
 
 #include "lshpack.h"
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -35,6 +37,7 @@ constexpr auto kWriteTimeout = std::chrono::seconds(10);
 
 struct H2StreamState {
     GrpcMethod method{GrpcMethod::Unknown};
+    bool authorized{false};
     size_t header_bytes{0};
     size_t decoded_header_bytes{0};
     size_t empty_data_frames{0};
@@ -82,7 +85,7 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
     size_t no_progress_frames = 0;
     TimePoint conn_idle_deadline = SteadyClock::now() + kConnectionIdleTimeout;
 
-    auto flush_sending = [&](bool& made_progress) -> bool {
+    auto flush_sending = [&](bool& made_progress, bool& io_failed) -> bool {
         made_progress = false;
         std::vector<uint32_t> done_ids;
         size_t blocked_sending = 0;
@@ -98,6 +101,7 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
                 auto df = build_h2_frame(0, 0, sid, st.send_data.data() + st.sent_offset, chunk);
                 if (!write_all(fd, stop_fd, df.data(), df.size(),
                                SteadyClock::now() + kWriteTimeout)) {
+                    io_failed = true;
                     return false;
                 }
                 st.sent_offset += chunk;
@@ -112,6 +116,7 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
             if (st.sent_offset == st.send_data.size()) {
                 if (!send_grpc_headers(fd, stop_fd, enc, sid, /*initial=*/false, "0",
                                        SteadyClock::now() + kWriteTimeout)) {
+                    io_failed = true;
                     return false;
                 }
                 made_progress = true;
@@ -128,16 +133,29 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
         return blocked_sending <= kMaxBlockedSendingStreams;
     };
 
-    auto finish_request = [&](uint32_t sid) -> bool {
+    auto finish_request = [&](uint32_t sid, bool& io_failed) -> bool {
         auto it = streams.find(sid);
         if (it == streams.end() || it->second.sending) return false;
         H2StreamState& st = it->second;
 
-        auto reply = dispatch_unary(st.method, st.recv_data, stats_, on_add_, on_remove_);
+        if (!auth_token_.empty() && !st.authorized) {
+            if (!send_grpc_headers(fd, stop_fd, enc, sid, /*initial=*/true, "16",
+                                   SteadyClock::now() + kWriteTimeout)) {
+                io_failed = true;
+                return false;
+            }
+            streams.erase(it);
+            conn_idle_deadline = SteadyClock::now() + kConnectionIdleTimeout;
+            return true;
+        }
+
+        auto reply = dispatch_unary(st.method, st.recv_data, stats_, on_add_, on_remove_,
+                                    on_status_, on_reload_);
 
         if (std::strcmp(reply.status, "0") != 0) {
             if (!send_grpc_headers(fd, stop_fd, enc, sid, /*initial=*/true, reply.status,
                                    SteadyClock::now() + kWriteTimeout)) {
+                io_failed = true;
                 return false;
             }
             streams.erase(it);
@@ -146,6 +164,7 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
         }
         if (!send_grpc_headers(fd, stop_fd, enc, sid, /*initial=*/true, nullptr,
                                SteadyClock::now() + kWriteTimeout)) {
+            io_failed = true;
             return false;
         }
         st.sending = true;
@@ -155,9 +174,10 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
         st.deadline = std::min(st.hard_deadline,
                                SteadyClock::now() + kStreamZeroWindowTimeout);
         bool flushed_any = false;
-        return flush_sending(flushed_any);
+        return flush_sending(flushed_any, io_failed);
     };
 
+    bool saw_client_settings = false;
     bool send_goaway = false;
     uint32_t goaway_error = 0x01u;  // PROTOCOL_ERROR
 
@@ -186,10 +206,24 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
         send_goaway = true;
         goaway_error = 0x01u;
 
+        if (!saw_client_settings) {
+            if (frame.type != 4 || frame.stream_id != 0 || (frame.flags & 0x01) != 0) {
+                break;
+            }
+            saw_client_settings = true;
+        }
+
         if (frame.type == 4) {  // SETTINGS
-            if (frame.stream_id != 0 || (frame.payload.size() % 6) != 0) break;
+            if (frame.stream_id != 0) break;
+            if ((frame.payload.size() % 6) != 0) {
+                goaway_error = 0x06u;
+                break;
+            }
             if ((frame.flags & 0x01) != 0) {
-                if (!frame.payload.empty()) break;
+                if (!frame.payload.empty()) {
+                    goaway_error = 0x06u;
+                    break;
+                }
             } else {
                 bool bad_settings = false;
                 for (size_t off = 0; off < frame.payload.size(); off += 6) {
@@ -199,7 +233,12 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
                                    (uint32_t(frame.payload[off + 3]) << 16) |
                                    (uint32_t(frame.payload[off + 4]) << 8) |
                                    uint32_t(frame.payload[off + 5]);
-                    if (key == 4) {  // INITIAL_WINDOW_SIZE
+                    if (key == 2) {  // ENABLE_PUSH
+                        if (val > 1) {
+                            bad_settings = true;
+                            break;
+                        }
+                    } else if (key == 4) {  // INITIAL_WINDOW_SIZE
                         if (val > 0x7FFFFFFFu) {
                             bad_settings = true;
                             goaway_error = 0x03u;  // FLOW_CONTROL_ERROR
@@ -230,7 +269,9 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
                     send_goaway = false;
                     break;
                 }
-                if (!flush_sending(frame_made_progress)) {
+                bool io_failed = false;
+                if (!flush_sending(frame_made_progress, io_failed)) {
+                    send_goaway = !io_failed;
                     goaway_error = 0x0bu;
                     break;
                 }
@@ -265,21 +306,40 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
                     break;
                 }
                 conn_window += int64_t(inc);
-            } else if (auto it = streams.find(frame.stream_id); it != streams.end()) {
-                if (it->second.send_window > kMaxFlowControlWindow - int64_t(inc)) {
-                    goaway_error = 0x03u;
+            } else {
+                if (frame.stream_id > last_stream_id || (frame.stream_id % 2) == 0) {
                     break;
                 }
-                it->second.send_window += int64_t(inc);
+                if (auto it = streams.find(frame.stream_id); it != streams.end()) {
+                    if (it->second.send_window > kMaxFlowControlWindow - int64_t(inc)) {
+                        goaway_error = 0x03u;
+                        break;
+                    }
+                    it->second.send_window += int64_t(inc);
+                }
             }
-            if (!flush_sending(frame_made_progress)) {
+            bool io_failed = false;
+            if (!flush_sending(frame_made_progress, io_failed)) {
+                send_goaway = !io_failed;
                 goaway_error = 0x0bu;
                 break;
             }
         } else if (frame.type == 3) {  // RST_STREAM
-            if (frame.stream_id == 0 || frame.payload.size() != 4) break;
+            if (frame.stream_id == 0 || frame.stream_id > last_stream_id ||
+                (frame.stream_id % 2) == 0) {
+                break;
+            }
+            if (frame.payload.size() != 4) {
+                goaway_error = 0x06u;
+                break;
+            }
             streams.erase(frame.stream_id);
         } else if (frame.type == 7) {  // GOAWAY
+            if (frame.stream_id != 0) break;
+            if (frame.payload.size() < 8) {
+                goaway_error = 0x06u;
+                break;
+            }
             send_goaway = false;
             break;
         } else if (frame.type == 1) {  // HEADERS
@@ -358,6 +418,19 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
                     it->second.decoded_header_bytes += decoded_entry;
                     std::string_view name(lsxpack_header_get_name(&xhdr), xhdr.name_len);
                     std::string_view val(lsxpack_header_get_value(&xhdr), xhdr.val_len);
+                    if (!initial && !name.empty() && name[0] == ':') {
+                        hpack_ok = false;
+                        break;
+                    }
+                    if (initial && name == "authorization" && !auth_token_.empty()) {
+                        constexpr std::string_view kBearer = "Bearer ";
+                        if (val.size() == kBearer.size() + auth_token_.size() &&
+                            val.compare(0, kBearer.size(), kBearer) == 0 &&
+                            CRYPTO_memcmp(val.data() + kBearer.size(), auth_token_.data(),
+                                          auth_token_.size()) == 0) {
+                            it->second.authorized = true;
+                        }
+                    }
                     if (initial && name == ":path") {
                         if (val == "/kerlico.Stats/Get") {
                             it->second.method = GrpcMethod::StatsGet;
@@ -365,6 +438,10 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
                             it->second.method = GrpcMethod::UsersAdd;
                         } else if (val == "/kerlico.Users/Remove") {
                             it->second.method = GrpcMethod::UsersRemove;
+                        } else if (val == "/kerlico.Status/Get") {
+                            it->second.method = GrpcMethod::StatusGet;
+                        } else if (val == "/kerlico.Config/Reload") {
+                            it->second.method = GrpcMethod::ConfigReload;
                         } else {
                             it->second.method = GrpcMethod::Unknown;
                         }
@@ -375,7 +452,9 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
                 break;
             }
             if (end_stream) {
-                if (!finish_request(frame.stream_id)) {
+                bool io_failed = false;
+                if (!finish_request(frame.stream_id, io_failed)) {
+                    send_goaway = !io_failed;
                     goaway_error = 0x0bu;
                     break;
                 }
@@ -433,14 +512,20 @@ void GrpcApiServer::serve_connection(int fd, int stop_fd) {
                 }
             }
             if (end_stream) {
-                if (!finish_request(frame.stream_id)) {
+                bool io_failed = false;
+                if (!finish_request(frame.stream_id, io_failed)) {
+                    send_goaway = !io_failed;
                     goaway_error = 0x0bu;
                     break;
                 }
                 frame_made_progress = true;
             }
         } else if (frame.type == 2) {  // PRIORITY
-            if (frame.stream_id == 0 || frame.payload.size() != 5) break;
+            if (frame.stream_id == 0) break;
+            if (frame.payload.size() != 5) {
+                goaway_error = 0x06u;
+                break;
+            }
         } else if (frame.type == 5 || frame.type == 9) {  // PUSH_PROMISE or stray CONTINUATION
             break;
         }

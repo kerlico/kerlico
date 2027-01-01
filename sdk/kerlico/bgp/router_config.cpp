@@ -15,12 +15,12 @@ bool parse_common_neighbor_policy_json(
     const std::map<std::string, std::vector<RouteMapRule>>& route_maps,
     NeighborCfg& out,
     std::string& error) {
-    if (!j.contains("remoteAsn") || !j["remoteAsn"].is_number_unsigned()) {
+    if (!j.contains("remoteAsn")) {
         error = "neighbor requires unsigned 'remoteAsn'";
         return false;
     }
-    const uint64_t rasn = j["remoteAsn"].get<uint64_t>();
-    if (rasn == 0 || rasn > 0xFFFFFFFFULL) {
+    uint64_t rasn = 0;
+    if (!read_bgp_json_u64(j["remoteAsn"], 0xFFFFFFFFULL, rasn) || rasn == 0) {
         error = "neighbor 'remoteAsn' must be in 1..4294967295";
         return false;
     }
@@ -30,22 +30,31 @@ bool parse_common_neighbor_policy_json(
     const bool has_ht = j.contains("holdTimeSec");
     if (has_ka || has_ht) {
         out.timers_explicit = true;
+        uint64_t ka = 0;
+        uint64_t ht = 0;
         if (has_ka) {
-            if (!j["keepaliveSec"].is_number_unsigned() ||
-                j["keepaliveSec"].get<uint64_t>() > 65535) {
+            if (!read_bgp_json_u64(j["keepaliveSec"], 65535ULL, ka)) {
                 error = "invalid neighbor 'keepaliveSec'";
                 return false;
             }
-            out.keepalive_sec = static_cast<uint16_t>(j["keepaliveSec"].get<uint64_t>());
         }
         if (has_ht) {
-            if (!j["holdTimeSec"].is_number_unsigned() ||
-                j["holdTimeSec"].get<uint64_t>() > 65535) {
+            if (!read_bgp_json_u64(j["holdTimeSec"], 65535ULL, ht)) {
                 error = "invalid neighbor 'holdTimeSec'";
                 return false;
             }
-            out.hold_time_sec = static_cast<uint16_t>(j["holdTimeSec"].get<uint64_t>());
         }
+        if (has_ka && !has_ht) {
+            ht = 3ULL * ka;
+            if (ht > 65535ULL) {
+                error = "neighbor 'keepaliveSec' overflows 'holdTimeSec'";
+                return false;
+            }
+        } else if (!has_ka && has_ht) {
+            ka = ht / 3ULL;
+        }
+        out.keepalive_sec = static_cast<uint16_t>(ka);
+        out.hold_time_sec = static_cast<uint16_t>(ht);
     }
 
     if (!j.contains("allowInPrefixes") || !j["allowInPrefixes"].is_array()) {
@@ -69,25 +78,17 @@ bool parse_common_neighbor_policy_json(
     }
 
     if (j.contains("maxPrefixes")) {
-        if (!j["maxPrefixes"].is_number_unsigned()) {
+        uint64_t mp = 0;
+        if (!read_bgp_json_u64(j["maxPrefixes"], 0xFFFFFFFFULL, mp)) {
             error = "invalid 'maxPrefixes'";
-            return false;
-        }
-        const uint64_t mp = j["maxPrefixes"].get<uint64_t>();
-        if (mp > 0xFFFFFFFFULL) {
-            error = "'maxPrefixes' exceeds uint32 range";
             return false;
         }
         out.max_prefixes = static_cast<uint32_t>(mp);
     }
     if (j.contains("localPref")) {
-        if (!j["localPref"].is_number_unsigned()) {
+        uint64_t lp = 0;
+        if (!read_bgp_json_u64(j["localPref"], 0xFFFFFFFFULL, lp)) {
             error = "invalid 'localPref'";
-            return false;
-        }
-        const uint64_t lp = j["localPref"].get<uint64_t>();
-        if (lp > 0xFFFFFFFFULL) {
-            error = "'localPref' exceeds uint32 range";
             return false;
         }
         out.local_pref = static_cast<uint32_t>(lp);
@@ -135,12 +136,8 @@ bool parse_common_neighbor_policy_json(
         out.add_path = *ap;
     }
     if (j.contains("addPathMax")) {
-        if (!j["addPathMax"].is_number_unsigned()) {
-            error = "invalid 'addPathMax'";
-            return false;
-        }
-        const uint64_t apm = j["addPathMax"].get<uint64_t>();
-        if (apm < 1 || apm > 64) {
+        uint64_t apm = 0;
+        if (!read_bgp_json_u64(j["addPathMax"], 64ULL, apm) || apm < 1) {
             error = "'addPathMax' must be in 1..64";
             return false;
         }
@@ -180,11 +177,12 @@ bool parse_common_neighbor_policy_json(
         out.strict_rpf = j["strictRpf"].get<bool>();
     }
     if (j.contains("linkCostUs")) {
-        if (!j["linkCostUs"].is_number_unsigned()) {
+        uint64_t lc = 0;
+        if (!read_bgp_json_u64(j["linkCostUs"], UINT64_MAX, lc)) {
             error = "invalid 'linkCostUs'";
             return false;
         }
-        out.link_cost_us = j["linkCostUs"].get<uint64_t>();
+        out.link_cost_us = lc;
     }
     if (j.contains("nextHopV4")) {
         if (!j["nextHopV4"].is_string()) {
@@ -232,13 +230,9 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
     }
 
     RouterConfig cfg;
-    if (!j.contains("asn") || !j["asn"].is_number_unsigned()) {
-        error = "'bgp.asn' is required and must be an unsigned integer";
-        return std::nullopt;
-    }
-    const uint64_t asn64 = j["asn"].get<uint64_t>();
-    if (asn64 == 0 || asn64 > 0xFFFFFFFFULL) {
-        error = "'bgp.asn' out of range";
+    uint64_t asn64 = 0;
+    if (!j.contains("asn") || !read_bgp_json_u64(j["asn"], 0xFFFFFFFFULL, asn64) || asn64 == 0) {
+        error = "'bgp.asn' is required and must be a nonzero 32-bit unsigned integer";
         return std::nullopt;
     }
     cfg.asn = static_cast<uint32_t>(asn64);
@@ -255,12 +249,8 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
     cfg.router_id = *rid;
 
     if (j.contains("maxPaths")) {
-        if (!j["maxPaths"].is_number_unsigned()) {
-            error = "'bgp.maxPaths' must be an unsigned integer";
-            return std::nullopt;
-        }
-        const uint64_t mp = j["maxPaths"].get<uint64_t>();
-        if (mp < 1 || mp > 64) {
+        uint64_t mp = 0;
+        if (!read_bgp_json_u64(j["maxPaths"], 64ULL, mp) || mp < 1) {
             error = "'bgp.maxPaths' must be in 1..64";
             return std::nullopt;
         }
@@ -313,12 +303,8 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
             cfg.tun.name = jt["name"].get<std::string>();
         }
         if (jt.contains("mtu")) {
-            if (!jt["mtu"].is_number_unsigned()) {
-                error = "'bgp.tun.mtu' must be an integer";
-                return std::nullopt;
-            }
-            const uint64_t m = jt["mtu"].get<uint64_t>();
-            if (m < 1280 || m > 9000) {
+            uint64_t m = 0;
+            if (!read_bgp_json_u64(jt["mtu"], 9000ULL, m) || m < 1280) {
                 error = "'bgp.tun.mtu' must be in 1280..9000";
                 return std::nullopt;
             }
@@ -365,12 +351,12 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
         cfg.listen = j["listen"].get<std::string>();
     }
     if (j.contains("listenPort")) {
-        if (!j["listenPort"].is_number_unsigned() ||
-            j["listenPort"].get<uint64_t>() > 65535) {
+        uint64_t lp = 0;
+        if (!read_bgp_json_u64(j["listenPort"], 65535ULL, lp)) {
             error = "invalid 'bgp.listenPort'";
             return std::nullopt;
         }
-        cfg.listen_port = static_cast<uint16_t>(j["listenPort"].get<uint64_t>());
+        cfg.listen_port = static_cast<uint16_t>(lp);
     }
 
     static const std::set<std::string> kCommonNeighborKeys = {
@@ -434,13 +420,12 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
             ExternalNeighborConfig enc;
             enc.address = je["address"].get<std::string>();
             if (je.contains("port")) {
-                if (!je["port"].is_number_unsigned() ||
-                    je["port"].get<uint64_t>() == 0 ||
-                    je["port"].get<uint64_t>() > 65535) {
+                uint64_t ep = 0;
+                if (!read_bgp_json_u64(je["port"], 65535ULL, ep) || ep == 0) {
                     error = "external neighbor 'port' must be in 1..65535";
                     return std::nullopt;
                 }
-                enc.port = static_cast<uint16_t>(je["port"].get<uint64_t>());
+                enc.port = static_cast<uint16_t>(ep);
             }
             if (je.contains("passive")) {
                 if (!je["passive"].is_boolean()) {

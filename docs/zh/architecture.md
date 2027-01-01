@@ -208,7 +208,7 @@ FakeDNS 从 `198.18.0.0/15` 和 `fc00::/18` 分配地址。没有映射的虚拟
 
 ### 4.5 管理 API
 
-gRPC 服务通过使用 HPACK 的 HTTP/2 提供 `Users/Add`、`Users/Remove` 和 `Stats/Get`。服务不提供 TLS，建议绑定回环地址。API 不能修改节点、路由、DNS 或落地配置。 回调抛出异常时，服务器仅向当前请求返回 gRPC 状态码 `13`（内部错误），不传出异常文本。
+gRPC 服务通过使用 HPACK 的 HTTP/2 提供 `Users/Add`、`Users/Remove`、`Stats/Get`、`Status/Get` 和 `Config/Reload`。由于服务不提供 TLS，`api.listen` 仅允许绑定回环或物理内网地址（默认 `127.0.0.1`），默认排除虚拟覆盖网段（`bgp.tun.addresses` 与 `bgp.networks`），并拒绝通配符和公网地址；只有在 `api.allowCidrs` 中显式指定网段后才允许绑定或放行对应客户端源地址。默认不开启鉴权；如需额外保护，可按需配置 Bearer 鉴权（`0600` 权限的 `api.tokenFile` 或 `api.token`），以常量时间比对校验。`Status/Get` 返回不含凭证的运行态 JSON 快照，涵盖入站节点、对等链路、BGP 邻居、Loc-RIB 路由、内核路由同步失败、端口转发和流量统计。`Config/Reload` 与 `SIGHUP` 会先执行全量配置校验，再对 `Outbound`（DNS、落地、策略与节点规则）、入站用户与节点、`forwards`、`links` 以及 MP-BGP（`networks`、路由图、邻居策略与增删）执行差分热重载，保持未变更的连接、`PeerLink` 隧道和 `Established` BGP 会话不断流。涉及不可热改的基础字段（`api`、`p2pAssist`、`bgp.asn`、`bgp.routerId`、`bgp.tun`、`bgp.listen`）的变更会返回 `requiresRestart: true` 并保持当前运行状态不变。回调抛出异常时，服务器仅向当前请求返回 gRPC 状态码 `13`（内部错误），不传出异常文本。`kerlico-server` 二进制同时提供 `check --json`、`keygen`、`status --json` 和 `reload --json` 子命令。
 
 ```mermaid
 flowchart TB

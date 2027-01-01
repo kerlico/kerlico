@@ -5,6 +5,7 @@
 #include "kerlico/core/socket_tune.hpp"
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
 #include <unistd.h>
@@ -34,42 +35,62 @@ bool DnsListener::start(const std::string& address, uint16_t port) {
     auto& ss = bind_address.storage;
     const auto family = ss.ss_family;
 
-    udp_fd_ = ::socket(family, SOCK_DGRAM, 0);
-    tcp_fd_ = ::socket(family, SOCK_STREAM, 0);
-    if (udp_fd_ < 0 || tcp_fd_ < 0) {
-        stop();
-        return false;
-    }
-    int yes = 1;
-    ::setsockopt(udp_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    ::setsockopt(tcp_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    if (family == AF_INET6) {
-        ::setsockopt(udp_fd_, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
-        ::setsockopt(tcp_fd_, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
-    }
-
-    if (::bind(udp_fd_, bind_address.address(), bind_address.length) < 0) {
-        stop();
-        return false;
-    }
-    sockaddr_storage bound_udp{};
-    socklen_t blen = sizeof(bound_udp);
-    if (::getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&bound_udp), &blen) < 0) {
-        stop();
-        return false;
-    }
-    udp_port_ = ntohs(family == AF_INET
-                          ? reinterpret_cast<sockaddr_in*>(&bound_udp)->sin_port
-                          : reinterpret_cast<sockaddr_in6*>(&bound_udp)->sin6_port);
-    if (port == 0) {
-        if (family == AF_INET) {
-            reinterpret_cast<sockaddr_in*>(&ss)->sin_port = htons(udp_port_);
-        } else {
-            reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port = htons(udp_port_);
+    const int max_attempts = (port == 0) ? 8 : 1;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        if (port == 0) {
+            if (family == AF_INET) {
+                reinterpret_cast<sockaddr_in*>(&ss)->sin_port = 0;
+            } else {
+                reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port = 0;
+            }
         }
+        udp_fd_ = ::socket(family, SOCK_DGRAM, 0);
+        tcp_fd_ = ::socket(family, SOCK_STREAM, 0);
+        if (udp_fd_ < 0 || tcp_fd_ < 0 || !set_nonblocking_cloexec(udp_fd_) ||
+            !set_nonblocking_cloexec(tcp_fd_)) {
+            stop();
+            return false;
+        }
+        int yes = 1;
+        // Only TCP needs SO_REUSEADDR for TIME_WAIT; enabling it on UDP lets Linux
+        // bind a second unicast UDP socket over an active listener.
+        ::setsockopt(tcp_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        if (family == AF_INET6) {
+            ::setsockopt(udp_fd_, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
+            ::setsockopt(tcp_fd_, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
+        }
+
+        if (::bind(udp_fd_, bind_address.address(), bind_address.length) < 0) {
+            stop();
+            return false;
+        }
+        sockaddr_storage bound_udp{};
+        socklen_t blen = sizeof(bound_udp);
+        if (::getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&bound_udp), &blen) < 0) {
+            stop();
+            return false;
+        }
+        udp_port_ = ntohs(family == AF_INET
+                              ? reinterpret_cast<sockaddr_in*>(&bound_udp)->sin_port
+                              : reinterpret_cast<sockaddr_in6*>(&bound_udp)->sin6_port);
+        if (port == 0) {
+            if (family == AF_INET) {
+                reinterpret_cast<sockaddr_in*>(&ss)->sin_port = htons(udp_port_);
+            } else {
+                reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port = htons(udp_port_);
+            }
+        }
+        if (::bind(tcp_fd_, bind_address.address(), bind_address.length) < 0) {
+            const int err = errno;
+            stop();
+            if (port == 0 && err == EADDRINUSE && attempt + 1 < max_attempts) {
+                continue;
+            }
+            return false;
+        }
+        break;
     }
-    if (::bind(tcp_fd_, bind_address.address(), bind_address.length) < 0 ||
-        ::listen(tcp_fd_, 32) < 0 || !prepare_listener(tcp_fd_) || !stop_pipe_.open()) {
+    if (::listen(tcp_fd_, 32) < 0 || !prepare_listener(tcp_fd_) || !stop_pipe_.open()) {
         stop();
         return false;
     }
@@ -113,7 +134,9 @@ std::optional<std::vector<uint8_t>> DnsListener::answer_packet(
     if (!question) return std::nullopt;
 
     DnsResolver::ListenerAnswer answer;
-    if (question->qclass == dns_wire::kClassIn && !question->name.empty()) {
+    if ((question->flags & 0x7800) != 0) {
+        answer.rcode = 4;
+    } else if (question->qclass == dns_wire::kClassIn && !question->name.empty()) {
         try {
             answer = resolver_->resolve_for_listener(question->name, question->type);
         } catch (...) {

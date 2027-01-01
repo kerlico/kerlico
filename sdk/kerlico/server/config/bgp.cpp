@@ -262,6 +262,10 @@ bool parse_common_bgp_neighbor(
         return false;
     }
     if (!read_bool_opt("routeReflectorClient", out.route_reflector_client)) return false;
+    if (out.route_reflector_client && out.remote_asn != local_asn) {
+        error = label + " routeReflectorClient requires an iBGP neighbor (remoteAsn == asn)";
+        return false;
+    }
     if (obj.contains("addPath")) {
         if (!obj["addPath"].is_string()) {
             error = label + " has non-string addPath";

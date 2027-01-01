@@ -825,6 +825,47 @@ void Outbound::set_node_route(const std::string& node_tag, NodeRoute route) {
     routes_->nodes.insert_or_assign(node_tag, std::move(compiled));
 }
 
+void Outbound::replace_node_routes(std::map<std::string, NodeRoute> routes) {
+    std::unordered_map<std::string, std::shared_ptr<const CompiledRoute>,
+                       StringHash, std::equal_to<>> next_nodes;
+    next_nodes.reserve(routes.size());
+    for (auto& [tag, route] : routes) {
+        if (route.dns) attach_dns_hook(route.dns);
+        auto compiled = std::make_shared<CompiledRoute>();
+        compiled->rules = compile_rules_vector(route.rules);
+        compiled->source = std::move(route);
+        next_nodes.emplace(tag, std::move(compiled));
+    }
+    std::unique_lock lock(routes_->mutex);
+    routes_->nodes.swap(next_nodes);
+}
+
+void Outbound::replace_landings(std::vector<LandingEndpoint> endpoints,
+                                std::vector<LandingPolicy> policies,
+                                std::optional<std::string> default_policy) {
+    std::map<std::string, std::unique_ptr<LandingEndpoint>> next_eps;
+    for (auto& ep : endpoints) {
+        auto key = ep.name;
+        next_eps.emplace(std::move(key), std::make_unique<LandingEndpoint>(std::move(ep)));
+    }
+    std::map<std::string, LandingPolicy> next_policies;
+    for (auto& pol : policies) {
+        auto key = pol.name;
+        next_policies.emplace(std::move(key), std::move(pol));
+    }
+    std::map<std::string, std::unique_ptr<LandingEndpoint>> old_eps;
+    {
+        std::lock_guard<std::mutex> lock(landing_mutex_);
+        old_eps = std::move(endpoints_);
+        endpoints_ = std::move(next_eps);
+        policies_ = std::move(next_policies);
+        default_policy_ = std::move(default_policy);
+    }
+    // Destroy replaced endpoints outside `landing_mutex_`. In-flight dials copy
+    // `LandingEndpoint` by value in `resolve_landing_endpoints()`.
+    old_eps.clear();
+}
+
 std::optional<NodeRoute> Outbound::get_node_route(const std::string& node_tag) const {
     std::shared_lock lock(routes_->mutex);
     auto it = routes_->nodes.find(node_tag);

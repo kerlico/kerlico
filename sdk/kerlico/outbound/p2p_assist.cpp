@@ -1,4 +1,5 @@
 #include "kerlico/outbound/p2p_assist.hpp"
+#include "kerlico/outbound/p2p_internal.hpp"
 
 #include <openssl/base64.h>
 #include <openssl/crypto.h>
@@ -6,8 +7,10 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -92,7 +95,13 @@ bool split_p2p_endpoint_host_port(const std::string& text,
             return false;
         }
         host_part = text.substr(1, close_br - 1);
-        if (dns_wire::ip_literal_family(host_part) != 6) return false;
+        in6_addr a6{};
+        if (host_part.find('%') != std::string::npos ||
+            dns_wire::ip_literal_family(host_part) != 6 ||
+            ::inet_pton(AF_INET6, host_part.c_str(), &a6) != 1 ||
+            p2p_detail::is_v4_mapped_v6(a6.s6_addr)) {
+            return false;
+        }
         port_part = std::string_view(text.data() + close_br + 2, text.size() - close_br - 2);
     } else {
         const auto colon = text.rfind(':');
@@ -151,12 +160,14 @@ int classify_p2p_local_ip_candidate(const std::string& ip_literal,
     }
 
     in6_addr a6{};
-    if (::inet_pton(AF_INET6, ip_literal.c_str(), &a6) == 1) {
+    if (ip_literal.find('%') == std::string::npos &&
+        ::inet_pton(AF_INET6, ip_literal.c_str(), &a6) == 1) {
         for (const auto& ex_raw : excluded_ips) {
             const auto slash = ex_raw.find('/');
             const std::string ex = (slash == std::string::npos) ? ex_raw : ex_raw.substr(0, slash);
             in6_addr ex6{};
-            if (::inet_pton(AF_INET6, ex.c_str(), &ex6) == 1 &&
+            if (ex.find('%') == std::string::npos &&
+                ::inet_pton(AF_INET6, ex.c_str(), &ex6) == 1 &&
                 std::memcmp(ex6.s6_addr, a6.s6_addr, 16) == 0) {
                 return 0;
             }
@@ -172,9 +183,7 @@ int classify_p2p_local_ip_candidate(const std::string& ip_literal,
         if (prefix_zero && b[15] == 0) return 0;                       // ::
         if (prefix_zero && b[15] == 1) return allow_loopback ? 2 : 0;  // ::1
 
-        static constexpr uint8_t kV4MappedPrefix[12] = {
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
-        if (std::memcmp(b, kV4MappedPrefix, 12) == 0) return 0;        // ::ffff:0:0/96
+        if (p2p_detail::is_v4_mapped_v6(b)) return 0;                  // ::ffff:0:0/96
         if (b[0] == 0xFF) return 0;                                    // ff00::/8 multicast
         if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return 0;           // fe80::/10 link-local
         if (b[0] == 0xFC && b[1] == 0x00 && (b[2] & 0xC0) == 0x00) {   // fc00::/18 FakeDNS pool
@@ -191,11 +200,12 @@ int classify_p2p_local_ip_candidate(const std::string& ip_literal,
 bool load_p2p_secret_file(const std::string& path,
                           std::array<uint8_t, 32>& secret_out,
                           std::string& error) {
+    error.clear();
     if (path.empty()) {
         error = "p2p secretFile is empty";
         return false;
     }
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK
 #ifdef O_NOFOLLOW
                                       | O_NOFOLLOW
 #endif
@@ -217,33 +227,52 @@ bool load_p2p_secret_file(const std::string& path,
     }
 
     char raw[257]{};
-    const ssize_t n = ::read(fd, raw, 256);
+    size_t total = 0;
+    bool read_err = false;
+    while (total < sizeof(raw)) {
+        const ssize_t n = ::read(fd, raw + total, sizeof(raw) - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        read_err = true;
+        break;
+    }
     ::close(fd);
-    if (n <= 0) {
+    if (read_err || total == 0) {
         OPENSSL_cleanse(raw, sizeof(raw));
         error = "p2p secretFile read failed";
         return false;
     }
-
-    std::string trimmed;
-    trimmed.reserve(static_cast<size_t>(n));
-    for (ssize_t i = 0; i < n; ++i) {
-        const char c = raw[i];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        trimmed.push_back(c);
+    if (total > 256) {
+        OPENSSL_cleanse(raw, sizeof(raw));
+        error = "p2p secretFile must contain a 32-byte Base64 key";
+        return false;
     }
-    OPENSSL_cleanse(raw, sizeof(raw));
+
+    auto is_ascii_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    size_t begin = 0;
+    while (begin < total && is_ascii_ws(raw[begin])) ++begin;
+    size_t end = total;
+    while (end > begin && is_ascii_ws(raw[end - 1])) --end;
+    const std::string_view trimmed(raw + begin, end - begin);
 
     uint8_t decoded[48]{};
+    uint8_t reencoded[45]{};
     size_t decoded_len = 0;
     const bool ok = trimmed.size() == 44 && trimmed[43] == '=' &&
                     EVP_DecodeBase64(decoded, &decoded_len, sizeof(decoded),
                                      reinterpret_cast<const uint8_t*>(trimmed.data()),
                                      trimmed.size()) == 1 &&
-                    decoded_len == 32;
-    if (!trimmed.empty()) {
-        OPENSSL_cleanse(trimmed.data(), trimmed.size());
-    }
+                    decoded_len == 32 &&
+                    EVP_EncodeBlock(reencoded, decoded, 32) == 44 &&
+                    CRYPTO_memcmp(reencoded, trimmed.data(), 44) == 0;
+    OPENSSL_cleanse(raw, sizeof(raw));
+    OPENSSL_cleanse(reencoded, sizeof(reencoded));
     if (!ok) {
         OPENSSL_cleanse(decoded, sizeof(decoded));
         error = "p2p secretFile must contain a canonical 32-byte Base64 key";

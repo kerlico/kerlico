@@ -115,7 +115,9 @@ std::optional<Request> parse_request(GrpcMethod method, const std::vector<uint8_
         if (!field) return std::nullopt;
         if (field->number == 1) {
             result.tag_or_counter = field->text;
-        } else if (field->number == 2 && method != GrpcMethod::StatsGet) {
+        } else if (field->number == 2 &&
+                   (method == GrpcMethod::UsersAdd || method == GrpcMethod::UsersRemove ||
+                    method == GrpcMethod::ConfigReload)) {
             result.email = field->text;
         } else if (field->number == 3 && method == GrpcMethod::UsersAdd) {
             if (!parse_kv_entry(field->text, result.settings)) return std::nullopt;
@@ -123,7 +125,8 @@ std::optional<Request> parse_request(GrpcMethod method, const std::vector<uint8_
             return std::nullopt;
         }
     }
-    if (method != GrpcMethod::StatsGet && (result.tag_or_counter.empty() || result.email.empty())) {
+    if ((method == GrpcMethod::UsersAdd || method == GrpcMethod::UsersRemove) &&
+        (result.tag_or_counter.empty() || result.email.empty())) {
         return std::nullopt;
     }
     return result;
@@ -132,7 +135,8 @@ std::optional<Request> parse_request(GrpcMethod method, const std::vector<uint8_
 }  // namespace
 
 UnaryReply dispatch_unary(GrpcMethod method, const std::vector<uint8_t>& request,
-                          Stats& stats, const UserAddHandler& add, const UserRemoveHandler& remove) {
+                          Stats& stats, const UserAddHandler& add, const UserRemoveHandler& remove,
+                          const StatusHandler& status, const ConfigReloadHandler& reload) {
     if (method == GrpcMethod::Unknown) return {"12", {}};
     const auto parsed = parse_request(method, request);
     if (!parsed) return {"3", {}};
@@ -141,6 +145,33 @@ UnaryReply dispatch_unary(GrpcMethod method, const std::vector<uint8_t>& request
     if (method == GrpcMethod::StatsGet) {
         push_proto_bytes(reply, 1, reinterpret_cast<const uint8_t*>(name.data()), name.size());
         push_proto_varint(reply, 2, stats.get(name));
+    } else if (method == GrpcMethod::StatusGet) {
+        if (!status) return {"12", {}};
+        try {
+            std::string json_text = status(name);
+            push_proto_bytes(reply, 1, reinterpret_cast<const uint8_t*>(json_text.data()),
+                             json_text.size());
+        } catch (...) {
+            return {"13", {}};
+        }
+    } else if (method == GrpcMethod::ConfigReload) {
+        if (!reload) return {"12", {}};
+        try {
+            ReloadOutcome out = reload(parsed->tag_or_counter, parsed->email);
+            push_proto_varint(reply, 1, out.ok ? 1u : 0u);
+            push_proto_varint(reply, 2, out.requires_restart ? 1u : 0u);
+            if (!out.error.empty()) {
+                push_proto_bytes(reply, 3, reinterpret_cast<const uint8_t*>(out.error.data()),
+                                 out.error.size());
+            }
+            if (!out.summary_json.empty()) {
+                push_proto_bytes(reply, 4,
+                                 reinterpret_cast<const uint8_t*>(out.summary_json.data()),
+                                 out.summary_json.size());
+            }
+        } catch (...) {
+            return {"13", {}};
+        }
     } else {
         try {
             const bool accepted = method == GrpcMethod::UsersAdd

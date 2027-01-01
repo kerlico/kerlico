@@ -212,6 +212,283 @@ bool BgpEngine::attach_peer_link(const std::string& link_name,
     return true;
 }
 
+bool BgpEngine::reload_config(const RouterConfig& next,
+                              const std::map<std::string, std::shared_ptr<PeerLink>>& links,
+                              bool& requires_restart,
+                              std::string& error) {
+    requires_restart = false;
+    error.clear();
+
+    std::vector<PendingChannelReset> resets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (next.asn != config_.asn || next.router_id != config_.router_id ||
+            next.tun.enabled != config_.tun.enabled || next.tun.mtu != config_.tun.mtu ||
+            next.tun.addresses != config_.tun.addresses ||
+            next.forward_client_enabled != config_.forward_client_enabled ||
+            next.listen != config_.listen || next.listen_port != config_.listen_port ||
+            (!next.tun.name.empty() && !config_.tun.name.empty() &&
+             next.tun.name != config_.tun.name)) {
+            requires_restart = true;
+            error = "changing bgp.asn, routerId, tun, or listen requires restart";
+            return false;
+        }
+
+        // Verify all link neighbors have live PeerLink instances before mutating.
+        for (const auto& lnc : next.neighbors) {
+            auto lit = links.find(lnc.link);
+            if (lit == links.end() || !lit->second) {
+                error = "missing PeerLink for BGP neighbor '" + lnc.link + "'";
+                return false;
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+
+        // Index desired link and external neighbors.
+        std::map<std::string, const LinkNeighborConfig*> next_link_map;
+        for (const auto& lnc : next.neighbors) {
+            next_link_map[lnc.link] = &lnc;
+        }
+        std::map<std::string, std::pair<ip_stack::IpAddr, const ExternalNeighborConfig*>>
+            next_ext_map;
+        for (const auto& enc : next.external_neighbors) {
+            auto ip = ip_stack::IpAddr::parse(enc.address);
+            if (!ip.has_value()) continue;
+            const std::string id = "ext:" + ip->to_string() + ":" + std::to_string(enc.port);
+            next_ext_map.emplace(id, std::make_pair(*ip, &enc));
+        }
+
+        // Update existing sessions or tear down removed ones.
+        std::vector<std::unique_ptr<NeighborSession>> kept;
+        kept.reserve(next.neighbors.size() + next.external_neighbors.size());
+        std::set<std::string> seen_links;
+        std::set<std::string> seen_exts;
+
+        auto erase_neighbor_path_ids = [&](const std::string& neighbor_id) {
+            for (auto pit = local_path_ids_.begin(); pit != local_path_ids_.end();) {
+                if (pit->first.first == neighbor_id) {
+                    pit = local_path_ids_.erase(pit);
+                } else {
+                    ++pit;
+                }
+            }
+        };
+
+        for (auto& sess : sessions_) {
+            if (sess->is_link) {
+                auto it = next_link_map.find(sess->link_name);
+                if (it == next_link_map.end()) {
+                    if (sess->state != BgpFsmState::Idle) {
+                        send_notification_and_reset(*sess, BgpErrorCode::Cease, 6, {}, now);
+                    }
+                    teardown_session(*sess, false, now);
+                    if (sess->link_retired) {
+                        sess->link_retired->store(true, std::memory_order_release);
+                    }
+                    erase_neighbor_path_ids(sess->id);
+                    continue;
+                }
+                const LinkNeighborConfig& lnc = *it->second;
+                seen_links.insert(lnc.link);
+                const auto& new_link = links.at(lnc.link);
+                const bool open_changed =
+                    sess->remote_asn != lnc.remote_asn ||
+                    sess->local_role != lnc.local_role ||
+                    sess->strict_role != lnc.strict_role ||
+                    sess->cfg_add_path != lnc.add_path ||
+                    sess->cfg_keepalive_sec != lnc.keepalive_sec ||
+                    sess->cfg_hold_time_sec != lnc.hold_time_sec ||
+                    sess->link.get() != new_link.get();
+
+                sess->remote_asn = lnc.remote_asn;
+                sess->cfg_keepalive_sec = lnc.keepalive_sec;
+                sess->cfg_hold_time_sec = lnc.hold_time_sec;
+                sess->allow_in_prefixes = lnc.allow_in_prefixes;
+                sess->allow_out_prefixes = lnc.allow_out_prefixes;
+                sess->max_prefixes = lnc.max_prefixes;
+                sess->local_pref = lnc.local_pref;
+                sess->local_pref_explicit = lnc.local_pref_explicit;
+                sess->local_role = lnc.local_role;
+                sess->strict_role = lnc.strict_role;
+                sess->route_reflector_client = lnc.route_reflector_client;
+                sess->cfg_add_path = lnc.add_path;
+                sess->add_path_max = lnc.add_path_max;
+                sess->import_policy = lnc.import_policy;
+                sess->export_policy = lnc.export_policy;
+                sess->aigp = lnc.aigp;
+                sess->telemetry_routing = lnc.telemetry_routing;
+                sess->strict_rpf = lnc.strict_rpf;
+                sess->link_cost_us = lnc.link_cost_us;
+                sess->next_hop_v4 = lnc.next_hop_v4;
+                sess->next_hop_v6 = lnc.next_hop_v6;
+
+                if (sess->link.get() != new_link.get()) {
+                    if (sess->link_retired) {
+                        sess->link_retired->store(true, std::memory_order_release);
+                    }
+                    sess->link_retired = std::make_shared<std::atomic<bool>>(false);
+                    sess->link = new_link;
+                    sess->latest_metrics = sess->link->metrics();
+                }
+                if (sess->link) {
+                    sess->link->set_telemetry_enabled(sess->aigp && sess->telemetry_routing);
+                }
+                if (open_changed && sess->state != BgpFsmState::Idle) {
+                    send_notification_and_reset(*sess, BgpErrorCode::Cease, 6, {}, now);
+                    teardown_session(*sess, true, now);
+                }
+                kept.push_back(std::move(sess));
+            } else {
+                auto it = next_ext_map.find(sess->id);
+                if (it == next_ext_map.end()) {
+                    if (sess->state != BgpFsmState::Idle) {
+                        send_notification_and_reset(*sess, BgpErrorCode::Cease, 6, {}, now);
+                    }
+                    teardown_session(*sess, true, now);
+                    erase_neighbor_path_ids(sess->id);
+                    continue;
+                }
+                const ExternalNeighborConfig& enc = *it->second.second;
+                seen_exts.insert(sess->id);
+                const bool open_changed =
+                    sess->remote_asn != enc.remote_asn ||
+                    sess->ext_passive != enc.passive ||
+                    sess->local_role != enc.local_role ||
+                    sess->strict_role != enc.strict_role ||
+                    sess->cfg_add_path != enc.add_path ||
+                    sess->cfg_keepalive_sec != enc.keepalive_sec ||
+                    sess->cfg_hold_time_sec != enc.hold_time_sec;
+
+                sess->ext_passive = enc.passive;
+                sess->remote_asn = enc.remote_asn;
+                sess->cfg_keepalive_sec = enc.keepalive_sec;
+                sess->cfg_hold_time_sec = enc.hold_time_sec;
+                sess->allow_in_prefixes = enc.allow_in_prefixes;
+                sess->allow_out_prefixes = enc.allow_out_prefixes;
+                sess->max_prefixes = enc.max_prefixes;
+                sess->local_pref = enc.local_pref;
+                sess->local_pref_explicit = enc.local_pref_explicit;
+                sess->local_role = enc.local_role;
+                sess->strict_role = enc.strict_role;
+                sess->route_reflector_client = enc.route_reflector_client;
+                sess->cfg_add_path = enc.add_path;
+                sess->add_path_max = enc.add_path_max;
+                sess->import_policy = enc.import_policy;
+                sess->export_policy = enc.export_policy;
+                sess->aigp = enc.aigp;
+                sess->telemetry_routing = enc.telemetry_routing;
+                sess->strict_rpf = enc.strict_rpf;
+                sess->link_cost_us = enc.link_cost_us;
+                sess->next_hop_v4 = enc.next_hop_v4;
+                sess->next_hop_v6 = enc.next_hop_v6;
+
+                if (open_changed && sess->state != BgpFsmState::Idle) {
+                    send_notification_and_reset(*sess, BgpErrorCode::Cease, 6, {}, now);
+                    teardown_session(*sess, true, now);
+                }
+                kept.push_back(std::move(sess));
+            }
+        }
+
+        // Create newly added link neighbors.
+        for (const auto& lnc : next.neighbors) {
+            if (seen_links.count(lnc.link) != 0) continue;
+            auto s = std::make_unique<NeighborSession>();
+            s->id = "link:" + lnc.link;
+            s->sort_key = "0:" + lnc.link;
+            s->is_link = true;
+            s->link_name = lnc.link;
+            s->remote_asn = lnc.remote_asn;
+            s->cfg_keepalive_sec = lnc.keepalive_sec;
+            s->cfg_hold_time_sec = lnc.hold_time_sec;
+            s->allow_in_prefixes = lnc.allow_in_prefixes;
+            s->allow_out_prefixes = lnc.allow_out_prefixes;
+            s->max_prefixes = lnc.max_prefixes;
+            s->local_pref = lnc.local_pref;
+            s->local_pref_explicit = lnc.local_pref_explicit;
+            s->local_role = lnc.local_role;
+            s->strict_role = lnc.strict_role;
+            s->route_reflector_client = lnc.route_reflector_client;
+            s->cfg_add_path = lnc.add_path;
+            s->add_path_max = lnc.add_path_max;
+            s->import_policy = lnc.import_policy;
+            s->export_policy = lnc.export_policy;
+            s->aigp = lnc.aigp;
+            s->telemetry_routing = lnc.telemetry_routing;
+            s->strict_rpf = lnc.strict_rpf;
+            s->link_cost_us = lnc.link_cost_us;
+            s->next_hop_v4 = lnc.next_hop_v4;
+            s->next_hop_v6 = lnc.next_hop_v6;
+            s->link_retired = std::make_shared<std::atomic<bool>>(false);
+            s->link = links.at(lnc.link);
+            s->latest_metrics = s->link->metrics();
+            s->link->set_telemetry_enabled(s->aigp && s->telemetry_routing);
+            kept.push_back(std::move(s));
+        }
+
+        // Create newly added external neighbors.
+        for (const auto& enc : next.external_neighbors) {
+            auto ip = ip_stack::IpAddr::parse(enc.address);
+            if (!ip.has_value()) continue;
+            const std::string id = "ext:" + ip->to_string() + ":" + std::to_string(enc.port);
+            if (seen_exts.count(id) != 0) continue;
+            auto s = std::make_unique<NeighborSession>();
+            s->id = id;
+            s->sort_key = "1:" + ip->to_string();
+            s->is_link = false;
+            s->ext_peer_ip = *ip;
+            s->ext_port = enc.port;
+            s->ext_passive = enc.passive;
+            s->remote_asn = enc.remote_asn;
+            s->cfg_keepalive_sec = enc.keepalive_sec;
+            s->cfg_hold_time_sec = enc.hold_time_sec;
+            s->allow_in_prefixes = enc.allow_in_prefixes;
+            s->allow_out_prefixes = enc.allow_out_prefixes;
+            s->max_prefixes = enc.max_prefixes;
+            s->local_pref = enc.local_pref;
+            s->local_pref_explicit = enc.local_pref_explicit;
+            s->local_role = enc.local_role;
+            s->strict_role = enc.strict_role;
+            s->route_reflector_client = enc.route_reflector_client;
+            s->cfg_add_path = enc.add_path;
+            s->add_path_max = enc.add_path_max;
+            s->import_policy = enc.import_policy;
+            s->export_policy = enc.export_policy;
+            s->aigp = enc.aigp;
+            s->telemetry_routing = enc.telemetry_routing;
+            s->strict_rpf = enc.strict_rpf;
+            s->link_cost_us = enc.link_cost_us;
+            s->next_hop_v4 = enc.next_hop_v4;
+            s->next_hop_v6 = enc.next_hop_v6;
+            kept.push_back(std::move(s));
+        }
+
+        sessions_ = std::move(kept);
+        link_sessions_.clear();
+        for (auto& sess : sessions_) {
+            if (sess->is_link) {
+                link_sessions_[sess->link_name] = sess.get();
+            }
+        }
+
+        config_.networks = next.networks;
+        config_.max_paths = next.max_paths;
+        config_.route_maps = next.route_maps;
+        config_.neighbors = next.neighbors;
+        config_.external_neighbors = next.external_neighbors;
+
+        recompute_routing_locked();
+        sync_all_exports_locked();
+        routing_dirty_ = true;
+        resets.swap(pending_channel_resets_);
+    }
+
+    execute_pending_channel_resets(resets);
+    wake_loop();
+    return true;
+}
+
 bool BgpEngine::setup_tcp_listener(std::string& error) {
     if (!config_.listen.has_value()) return true;
     auto bind_ip = ip_stack::IpAddr::parse(*config_.listen);

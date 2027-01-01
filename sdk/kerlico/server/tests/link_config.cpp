@@ -87,7 +87,7 @@ int main() {
               },
               {
                 "link": "to-east",
-                "remoteAsn": 4200000003,
+                "remoteAsn": 4200000002,
                 "allowInPrefixes": [
                   { "prefix": "10.3.0.0/16", "maxLength": 24 },
                   { "prefix": "fd00:3::/48", "maxLength": 64 }

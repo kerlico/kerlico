@@ -105,12 +105,15 @@ bool prepare_listener(int fd) noexcept {
 
 int accept_client(int listener, const StopPipe& stop, sockaddr* peer, socklen_t* len) noexcept {
     while (stop.wait_readable(listener) == 1) {
-        socklen_t size = len ? *len : 0;
+        const bool want_peer = (peer != nullptr && len != nullptr);
+        socklen_t size = want_peer ? *len : 0;
 #ifdef __linux__
         // Linux does not inherit O_NONBLOCK from the listener.
-        int client = ::accept4(listener, peer, len ? &size : nullptr, SOCK_CLOEXEC);
+        int client = ::accept4(listener, want_peer ? peer : nullptr,
+                               want_peer ? &size : nullptr, SOCK_CLOEXEC);
 #else
-        int client = ::accept(listener, peer, len ? &size : nullptr);
+        int client = ::accept(listener, want_peer ? peer : nullptr,
+                              want_peer ? &size : nullptr);
 #endif
         if (client >= 0) {
 #ifndef __linux__
@@ -122,7 +125,7 @@ int accept_client(int listener, const StopPipe& stop, sockaddr* peer, socklen_t*
                 continue;
             }
 #endif
-            if (len) *len = size;
+            if (want_peer) *len = size;
             return client;
         }
         switch (errno) {

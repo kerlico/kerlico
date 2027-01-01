@@ -8,7 +8,7 @@ int main() {
     alignas(8) unsigned char input[65];
     for (std::size_t i = 0; i < sizeof(input); ++i) input[i] = static_cast<unsigned char>(i);
 
-    // Original seed-zero results for the byte sequence 0 through 64.
+    // Reference seed-zero results for the byte sequence 0 through 64.
     assert(XXH32(input, sizeof(input), 0) == 0xa4da78a4U);
     assert(XXH64(input, sizeof(input), 0) == 0xc31eb63b2ae4465bULL);
 

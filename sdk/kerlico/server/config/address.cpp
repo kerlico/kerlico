@@ -6,7 +6,10 @@ namespace kerlico::config_detail {
 
 std::optional<ParsedIpLiteral> parse_normalized_ip_literal(std::string_view raw,
                                                            bool allow_brackets) {
-    if (raw.empty()) return std::nullopt;
+    if (raw.empty() || raw.find('\0') != std::string_view::npos ||
+        raw.find('%') != std::string_view::npos) {
+        return std::nullopt;
+    }
     bool had_brackets = false;
     if (raw.front() == '[' || raw.back() == ']') {
         if (!allow_brackets || raw.size() < 4 || raw.front() != '[' || raw.back() != ']') {
@@ -59,16 +62,16 @@ std::optional<ParsedIpLiteral> parse_normalized_ip_literal(std::string_view raw,
 }
 
 bool validate_host_or_peer_ip(std::string& host_or_ip, bool allow_loopback) {
-    if (host_or_ip.empty()) return false;
+    if (host_or_ip.empty() || host_or_ip.find('\0') != std::string::npos) return false;
     const bool has_bracket =
         host_or_ip.find('[') != std::string::npos || host_or_ip.find(']') != std::string::npos;
     if (auto ip = parse_normalized_ip_literal(host_or_ip, /*allow_brackets=*/true)) {
         if (has_bracket && ip->was_v4_mapped) return false;
         if (!ip->is_valid_peer_ip(allow_loopback)) return false;
-        if (ip->was_v4_mapped) host_or_ip = ip->canonical;
+        if (ip->was_v4_mapped || has_bracket) host_or_ip = ip->canonical;
         return true;
     }
-    return !has_bracket;
+    return !has_bracket && host_or_ip.find(':') == std::string::npos;
 }
 
 std::optional<CanonicalIpBind> make_canonical_bind(const std::string& ip, uint16_t port) {

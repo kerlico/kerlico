@@ -1,6 +1,7 @@
 #include "kerlico/server/port_forward.hpp"
 #include "kerlico/server/forward/common.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <utility>
 
@@ -108,7 +109,19 @@ void PortForwardManager::resolve_rule_target_blocking(RuleState& rule,
     const int64_t done_ns = steady_now_ns();
     {
         std::lock_guard<std::mutex> lock(rule.dns_mu);
-        rule.cache_answer(res, done_ns);
+        if (!res.empty()) {
+            rule.cache_answer(res, done_ns);
+        } else if (done_ns < rule.cache_expires_ns &&
+                   (!rule.cached_v4.empty() || !rule.cached_v6.empty())) {
+            v4 = rule.cached_v4;
+            v6 = rule.cached_v6;
+            return;
+        } else if (rule.cached_v4.empty() && rule.cached_v6.empty()) {
+            rule.cache_answer({}, done_ns);
+        } else {
+            rule.cache_refresh_ns =
+                std::max(rule.cache_refresh_ns, done_ns + kDnsNegativeCacheNs);
+        }
     }
     v4 = std::move(res.v4);
     v6 = std::move(res.v6);
@@ -153,13 +166,17 @@ void PortForwardManager::schedule_async_dns_refresh(
             if (!res.empty()) {
                 r.cache_answer(std::move(res), done_ns);
                 released.swap(r.waiting_udp);
-            } else {
-                if (r.cached_v4.empty() && r.cached_v6.empty()) {
-                    r.cache_answer({}, done_ns);
-                } else {
-                    r.cache_refresh_ns = done_ns + kDnsNegativeCacheNs;
-                }
+            } else if (r.cached_v4.empty() && r.cached_v6.empty()) {
+                r.cache_answer({}, done_ns);
                 r.waiting_udp.clear();
+            } else {
+                r.cache_refresh_ns =
+                    std::max(r.cache_refresh_ns, done_ns + kDnsNegativeCacheNs);
+                if (done_ns < r.cache_expires_ns) {
+                    released.swap(r.waiting_udp);
+                } else {
+                    r.waiting_udp.clear();
+                }
             }
         }
 

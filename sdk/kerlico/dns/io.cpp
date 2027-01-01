@@ -12,6 +12,7 @@
 namespace kerlico::dns_detail {
 
 bool parse_address(const std::string& ip, uint16_t port, SocketAddress& out) {
+    if (ip.find('\0') != std::string::npos) return false;
     auto& ss = out.storage;
     auto& ss_len = out.length;
     in_addr a4{};
@@ -56,7 +57,7 @@ bool set_nonblocking_cloexec(int fd) noexcept {
     int flags = ::fcntl(fd, F_GETFL, 0);
     if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
     int fd_flags = ::fcntl(fd, F_GETFD, 0);
-    if (fd_flags >= 0) (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    if (fd_flags < 0 || ::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0) return false;
     return true;
 }
 

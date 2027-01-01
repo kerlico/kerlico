@@ -59,6 +59,12 @@ inline constexpr uint8_t kStatusWaitTimeout = 0x03;
 
 inline constexpr int64_t kEmfileBackoffMs = 50;
 
+inline bool is_v4_mapped_v6(const uint8_t bytes16[16]) noexcept {
+    static constexpr uint8_t kV4MappedPrefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+    return std::memcmp(bytes16, kV4MappedPrefix, 12) == 0;
+}
+
 struct WireIpEndpoint {
     uint8_t family{0};  // 4, 6, or 0
     std::array<uint8_t, 16> bytes{};
@@ -97,16 +103,13 @@ struct WireIpEndpoint {
             return out;
         }
         in6_addr a6{};
-        if (::inet_pton(AF_INET6, ip_text.c_str(), &a6) == 1) {
-            static constexpr uint8_t kV4MappedPrefix[12] = {
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
-            if (std::memcmp(a6.s6_addr, kV4MappedPrefix, 12) == 0) {
-                out.family = 4;
-                std::memcpy(out.bytes.data(), a6.s6_addr + 12, 4);
-            } else {
-                out.family = 6;
-                std::memcpy(out.bytes.data(), &a6, 16);
+        if (ip_text.find('%') == std::string::npos &&
+            ::inet_pton(AF_INET6, ip_text.c_str(), &a6) == 1) {
+            if (is_v4_mapped_v6(a6.s6_addr)) {
+                return out;
             }
+            out.family = 6;
+            std::memcpy(out.bytes.data(), &a6, 16);
             out.port = port;
         }
         return out;
@@ -122,9 +125,7 @@ struct WireIpEndpoint {
         } else if (ss.ss_family == AF_INET6) {
             const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
             // Unwrap IPv4-mapped IPv6 `::ffff:a.b.c.d` when accepted on a dual-stack `::` socket.
-            static constexpr uint8_t kV4MappedPrefix[12] = {
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
-            if (std::memcmp(sin6->sin6_addr.s6_addr, kV4MappedPrefix, 12) == 0) {
+            if (is_v4_mapped_v6(sin6->sin6_addr.s6_addr)) {
                 out.family = 4;
                 std::memcpy(out.bytes.data(), sin6->sin6_addr.s6_addr + 12, 4);
             } else {

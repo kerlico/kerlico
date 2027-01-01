@@ -224,12 +224,16 @@ public:
 
     // per-node routing registration
     void set_node_route(const std::string& node_tag, NodeRoute route);
+    void replace_node_routes(std::map<std::string, NodeRoute> routes);
     std::optional<NodeRoute> get_node_route(const std::string& node_tag) const;
 
     // landing registry
     void add_landing_endpoint(LandingEndpoint endpoint);
     void add_landing_policy(LandingPolicy policy);
     void set_default_landing_policy(const std::string& name);
+    void replace_landings(std::vector<LandingEndpoint> endpoints,
+                          std::vector<LandingPolicy> policies,
+                          std::optional<std::string> default_policy);
     // Resolves `landing` (default policy) or `landing:<name>`.
     // Returns nullopt when the name is unknown or the default is unset.
     std::optional<LandingSelection> resolve_landing(const std::optional<std::string>& name) const;

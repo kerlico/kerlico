@@ -4,6 +4,7 @@
 #include "kerlico/outbound/outbound.hpp"
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <fcntl.h>
 #include <optional>
@@ -259,7 +260,11 @@ private:
                     service(id, mask, hint);
                 } else {
                     char buf[128];
-                    while (::read(pipe_[0], buf, sizeof(buf)) > 0) {}
+                    for (;;) {
+                        const ssize_t r = ::read(pipe_[0], buf, sizeof(buf));
+                        if (r > 0 || (r < 0 && errno == EINTR)) continue;
+                        break;
+                    }
                     {
                         std::lock_guard lock(mu_);
                         work.swap(tasks_);

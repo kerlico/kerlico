@@ -7,6 +7,11 @@
 #include <cmath>
 #include <cstring>
 #include <sys/socket.h>
+#include <utility>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 namespace kerlico::ip_stack {
 
@@ -221,18 +226,15 @@ bool UserSpaceStack::TcpConn::can_coalesce_tail_locked() const {
 
 size_t UserSpaceStack::TcpConn::tx_segment_capacity_bytes_locked() const {
     const size_t eff_mss = effective_mss_locked();
-    size_t cap = 0;
-    if (can_coalesce_tail_locked()) {
-        cap += eff_mss - tx_unacked_.back().payload_len();
-    }
     if (tx_unacked_.size() < kMaxTxSegments) {
         const size_t free_segs = kMaxTxSegments - tx_unacked_.size();
-        const size_t seg_bytes = free_segs * static_cast<size_t>(peer_mss_);
-        cap = (seg_bytes >= kMaxSndBuffer || cap > kMaxSndBuffer - seg_bytes)
-                  ? kMaxSndBuffer
-                  : (cap + seg_bytes);
+        if (free_segs > kMaxSndBuffer / eff_mss) return kMaxSndBuffer;
+        return std::min<size_t>(kMaxSndBuffer, free_segs * eff_mss);
     }
-    return cap;
+    if (can_coalesce_tail_locked()) {
+        return eff_mss - tx_unacked_.back().payload_len();
+    }
+    return 0;
 }
 
 size_t UserSpaceStack::TcpConn::available_locked() const {
@@ -242,12 +244,12 @@ size_t UserSpaceStack::TcpConn::available_locked() const {
     if (seg_cap == 0) return 0;
     const size_t avail = std::min(limit - in_flight_bytes_, seg_cap);
     // With no outstanding ACK, allow a short advertised window or one persist byte.
-    if (avail < peer_mss_ && in_flight_bytes_) return 0;
+    if (avail < effective_mss_locked() && in_flight_bytes_) return 0;
     return std::min<size_t>(avail, kReactorReadQuantum);
 }
 
 void UserSpaceStack::TcpConn::refresh_locked() {
-    if (adopted_fd_ < 0 || refresh_pending_ || !core_->reactor) return;
+    if (adopted_fd_ < 0 || refresh_pending_ || core_->is_closed() || !core_->reactor) return;
     if (aborted_ || io_error_ || (write_eof_ && fin_queued_) ||
         (!watch_write_ && !rcv_buf_.empty()) || (!watch_read_ && available_locked())) {
         refresh_pending_ = true;
@@ -338,6 +340,17 @@ size_t UserSpaceStack::TcpConn::read(uint8_t* buffer, size_t capacity) {
     size_t n = 0;
     {
         std::unique_lock<std::mutex> lock(mutex_);
+        struct ParkedGuard {
+            TcpConn* self;
+            uint8_t* buf;
+            ~ParkedGuard() {
+                if (self->parked_ == buf) {
+                    self->parked_ = nullptr;
+                    self->parked_cap_ = 0;
+                    self->parked_n_ = 0;
+                }
+            }
+        } parked_guard{this, buffer};
         if (rcv_buf_.empty() && !parked_ && buffer && capacity) {
             parked_ = buffer;
             parked_cap_ = capacity;
@@ -349,6 +362,7 @@ size_t UserSpaceStack::TcpConn::read(uint8_t* buffer, size_t capacity) {
         });
         if (parked_ == buffer) {
             parked_ = nullptr;
+            parked_cap_ = 0;
             if (parked_n_) return std::exchange(parked_n_, 0);
         }
         size_t unread = unread_bytes_locked();
@@ -436,7 +450,7 @@ size_t UserSpaceStack::TcpConn::stage_locked(
 
         size_t budget = send_budget_locked() - in_flight_bytes_;
         size_t chunk = std::min({length - sent,
-                                 static_cast<size_t>(peer_mss_),
+                                 eff_mss,
                                  budget});
         if (tx_unacked_.size() >= kMaxTxSegments) {
             // Only coalescing into `tx_unacked_.back()` is permitted at the segment cap.

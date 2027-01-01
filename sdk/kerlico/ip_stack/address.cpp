@@ -2,10 +2,13 @@
 
 #include <arpa/inet.h>
 #include <cstring>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 namespace kerlico::ip_stack {
 
 std::optional<IpAddr> IpAddr::parse(const std::string& text) {
+    if (text.find('\0') != std::string::npos) return std::nullopt;
     IpAddr addr;
     in_addr v4{};
     if (::inet_pton(AF_INET, text.c_str(), &v4) == 1) {
@@ -92,6 +95,8 @@ std::optional<IpCidr> IpCidr::parse(const std::string& text) {
 
 bool IpCidr::contains(const IpAddr& addr) const {
     if (addr.family != network.family || !addr.valid()) return false;
+    const int max_prefix = network.is_v4() ? 32 : 128;
+    if (prefix < 0 || prefix > max_prefix) return false;
     int full_bytes = prefix / 8;
     int rem_bits = prefix % 8;
     if (full_bytes > 0 &&
@@ -100,8 +105,9 @@ bool IpCidr::contains(const IpAddr& addr) const {
     }
     if (rem_bits > 0) {
         uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - rem_bits));
-        if ((addr.bytes[static_cast<size_t>(full_bytes)] & mask) !=
-            network.bytes[static_cast<size_t>(full_bytes)]) {
+        if (((addr.bytes[static_cast<size_t>(full_bytes)] ^
+              network.bytes[static_cast<size_t>(full_bytes)]) &
+             mask) != 0) {
             return false;
         }
     }
