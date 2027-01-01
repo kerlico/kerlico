@@ -55,6 +55,7 @@ struct LinkConfig {
     std::string protocol;
     LinkMode mode{LinkMode::Dial};
     uint16_t port{};
+    uint16_t listen_port{};
     std::string address;
     std::string listen;
     std::optional<std::string> via;

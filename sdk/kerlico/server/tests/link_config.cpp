@@ -1047,6 +1047,113 @@ int main() {
         })"));
     }
 
+    // 10. Symmetric `both` link mode, default mode inference, and `listenPort`.
+    {
+        // Omitting `mode` infers `both` when both `listen` and `address` are present,
+        // `dial` when only `address` is present, and `listen` when only `listen` is present.
+        auto inferred = ok(R"({
+          "landings": {
+            "relay": { "protocol": "mock-landing", "address": "198.51.100.30", "port": 443 }
+          },
+          "inbounds": [],
+          "links": {
+            "a-both-same-port": {
+              "protocol": "p",
+              "listen": "0.0.0.0",
+              "address": "203.0.113.10",
+              "port": 4500,
+              "allowFrom": ["203.0.113.10"]
+            },
+            "b-both-split-port": {
+              "protocol": "p",
+              "mode": "both",
+              "listen": "127.0.0.1",
+              "listenPort": 14501,
+              "address": "127.0.0.1",
+              "port": 14502,
+              "via": "landing:relay"
+            },
+            "c-dial-inferred": {
+              "protocol": "p",
+              "address": "203.0.113.20",
+              "port": 4500
+            },
+            "d-listen-inferred": {
+              "protocol": "p",
+              "listen": "127.0.0.1",
+              "listenPort": 14503
+            }
+          }
+        })");
+        assert(inferred.has_value() && inferred->links.size() == 4);
+        assert(inferred->links[0].mode == LinkMode::Both);
+        assert(inferred->links[0].port == 4500 && inferred->links[0].listen_port == 4500);
+        assert(inferred->links[0].allow_from.size() == 1);
+        assert(inferred->links[1].mode == LinkMode::Both);
+        assert(inferred->links[1].listen == "127.0.0.1" && inferred->links[1].listen_port == 14501);
+        assert(inferred->links[1].address == "127.0.0.1" && inferred->links[1].port == 14502);
+        assert(inferred->links[1].via == std::optional<std::string>("landing:relay"));
+        assert(inferred->links[2].mode == LinkMode::Dial);
+        assert(inferred->links[2].port == 4500 && inferred->links[2].listen_port == 0);
+        assert(inferred->links[3].mode == LinkMode::Listen);
+        assert(inferred->links[3].port == 14503 && inferred->links[3].listen_port == 14503);
+
+        // Missing mode with neither `address` nor `listen` is rejected.
+        assert(rejected(R"({ "inbounds": [], "links": { "a": { "protocol": "p", "port": 4500 } } })"));
+        // P2P links reject `both` and require explicit `dial` or `listen`.
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "a": {
+              "protocol": "p",
+              "mode": "both",
+              "listen": "0.0.0.0",
+              "address": "203.0.113.10",
+              "port": 4500,
+              "p2p": { "assistAddress": "1.2.3.4", "assistPort": 19443, "secretFile": "/tmp/k", "rendezvousId": "00112233445566778899aabbccddeeff" }
+            }
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "a": {
+              "protocol": "p",
+              "address": "203.0.113.10",
+              "port": 4500,
+              "p2p": { "assistAddress": "1.2.3.4", "assistPort": 19443, "secretFile": "/tmp/k", "rendezvousId": "00112233445566778899aabbccddeeff" }
+            }
+          }
+        })"));
+        // `both` rejects self-dialing its own literal listen IP and port, and rejects bind collisions.
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "self": { "protocol": "p", "mode": "both", "listen": "127.0.0.1", "address": "127.0.0.1", "port": 4500 }
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "a": { "protocol": "p", "mode": "both", "listen": "0.0.0.0", "address": "203.0.113.10", "port": 4500 },
+            "b": { "protocol": "p", "mode": "listen", "listen": "127.0.0.1", "port": 4500 }
+          }
+        })"));
+        // `dial` rejects `listenPort`; `listen` rejects conflicting `port` and `listenPort`.
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "a": { "protocol": "p", "mode": "dial", "address": "1.1.1.1", "port": 4500, "listenPort": 4500 }
+          }
+        })"));
+        assert(rejected(R"({
+          "inbounds": [],
+          "links": {
+            "a": { "protocol": "p", "mode": "listen", "listen": "127.0.0.1", "port": 4500, "listenPort": 4501 }
+          }
+        })"));
+    }
+
     std::printf("server link and bgp config tests ok\n");
     return 0;
 }

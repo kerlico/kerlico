@@ -272,6 +272,8 @@ flowchart TB
 
 实现覆盖 BGP-4 和 MP-BGP（RFC 4271、4760）、能力协商和扩展消息（5492、8654）、四字节自治系统号（6793）、两个地址族的 IPv6 下一跳（8950）、UPDATE 错误处理（7606）、路由反射（4456）、AIGP（7311）、ADD-PATH（7911）、团体（1997、3765、8092）和角色（9234）。
 
+`links.<name>` 支持 `"both"`、`"dial"` 和 `"listen"` 三种连接模式。非 P2P 链路省略 `mode` 时，同时提供 `listen` 与 `address` 默认采用 `"both"`，仅提供 `address` 采用 `"dial"`，仅提供 `listen` 采用 `"listen"`。`"both"` 模式下两端同时在 `listen` 与 `listenPort`（默认等于 `port`）监听并向 `address` 和 `port` 主动拨号，入站可选配置 `allowFrom`，出站可选配置 `via`；双方并发发起 `OPEN` 时按确定性规则消解为单条全双工会话。显式指定 `"dial"` 与 `"listen"` 可固定由指定一方主动建连并维持保活与重连。启用 `p2p` 时必须显式指定 `"dial"` 或 `"listen"`。
+
 `links.<name>.reliability` 是可选配置，支持 `adaptive`、`fec`、`duplicate` 和 `off`。默认恢复窗口为 5 毫秒。`flushMs` 和 `jitterBufferMs` 均不得超过 `windowMs`。分片数量、复制阈值、顺序和载体选择见 [Nitrogen 设计](https://github.com/kerlico/nitrogen/blob/main/docs/zh/design.md)。
 
 可选的 `p2pAssist` 服务按 16 字节的 `rendezvousId` 配对已认证的对等方。启用时需设置 `listen`、`port` 和 `secretFile`（文件权限为 `0600`，保存经 Base64 编码的 32 字节密钥）。`dualStack` 允许 IPv6 通配监听器接收映射的 IPv4 地址。无需使用时保持关闭。

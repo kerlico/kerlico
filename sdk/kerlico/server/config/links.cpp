@@ -392,17 +392,17 @@ bool parse_reliability(const json& item, LinkConfig& link, std::string& error) {
 bool parse_allowed_sources(const json& item, LinkConfig& link, std::string& error) {
     const auto& name = link.name;
     if (item.contains("allowFrom")) {
-        if (link.mode != LinkMode::Listen) {
+        if (link.mode == LinkMode::Dial) {
             error = "dial link " + name + " cannot set allowFrom";
             return false;
         }
         if (!item["allowFrom"].is_array() || item["allowFrom"].empty()) {
-            error = "listen link " + name + " allowFrom must be a non-empty array";
+            error = "link " + name + " allowFrom must be a non-empty array";
             return false;
         }
         for (const auto& entry : item["allowFrom"]) {
             if (!entry.is_string() || entry.get<std::string>().empty()) {
-                error = "listen link " + name + " allowFrom entry must be a non-empty string";
+                error = "link " + name + " allowFrom entry must be a non-empty string";
                 return false;
             }
             const std::string raw = entry.get<std::string>();
@@ -410,7 +410,7 @@ bool parse_allowed_sources(const json& item, LinkConfig& link, std::string& erro
             if (slash == std::string::npos) {
                 auto ip = parse_normalized_ip_literal(raw, /*allow_brackets=*/false);
                 if (!ip.has_value() || !ip->is_valid_peer_ip(/*allow_loopback=*/true)) {
-                    error = "listen link " + name + " allowFrom has invalid IP " + raw;
+                    error = "link " + name + " allowFrom has invalid IP " + raw;
                     return false;
                 }
                 link.allow_from.push_back(ip->canonical +
@@ -421,14 +421,14 @@ bool parse_allowed_sources(const json& item, LinkConfig& link, std::string& erro
                 const std::string len_part = raw.substr(slash + 1);
                 auto ip = parse_normalized_ip_literal(ip_part, /*allow_brackets=*/false);
                 if (!ip.has_value()) {
-                    error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
+                    error = "link " + name + " allowFrom has invalid CIDR " + raw;
                     return false;
                 }
                 if (ip->was_v4_mapped) {
                     uint32_t plen = 0;
                     if (!bgp::parse_strict_u32_decimal(len_part, plen) ||
                         plen < 96u || plen > 128u) {
-                        error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
+                        error = "link " + name + " allowFrom has invalid CIDR " + raw;
                         return false;
                     }
                     norm_cidr = ip->canonical + "/" + std::to_string(plen - 96u);
@@ -439,7 +439,7 @@ bool parse_allowed_sources(const json& item, LinkConfig& link, std::string& erro
                     // Also allow `/0` if explicitly configured as `"0.0.0.0/0"` or `"::/0"`.
                     auto sc = bgp::parse_strict_cidr(norm_cidr, &why);
                     if (!sc.has_value() || sc->prefix != 0) {
-                        error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
+                        error = "link " + name + " allowFrom has invalid CIDR " + raw;
                         return false;
                     }
                     link.allow_from.push_back(sc->network.to_string() + "/" +
@@ -447,7 +447,7 @@ bool parse_allowed_sources(const json& item, LinkConfig& link, std::string& erro
                 } else {
                     if (ip->is_multicast_or_reserved() || ip->is_link_local() ||
                         ip->is_this_network_v4_nonzero()) {
-                        error = "listen link " + name + " allowFrom has invalid CIDR " + raw;
+                        error = "link " + name + " allowFrom has invalid CIDR " + raw;
                         return false;
                     }
                     const ip_stack::IpCidr canon = bgp::canonicalize_cidr(*cidr);
@@ -467,9 +467,25 @@ bool Parser::parse_link_addresses(const json& item, LinkConfig& link) {
     const bool p2p_active = link.p2p.has_value() && link.p2p->enabled;
 
     if (p2p_active) {
+        if (link.mode == LinkMode::Both) {
+            error = "p2p link " + name + " requires mode 'dial' or 'listen'";
+            return false;
+        }
         if (item.contains("via")) {
             error = "p2p link " + name + " cannot set via";
             return false;
+        }
+        if (item.contains("listenPort")) {
+            if (link.mode == LinkMode::Dial) {
+                error = "dial link " + name + " cannot set listenPort";
+                return false;
+            }
+            uint64_t lp = 0;
+            if (!read_u64_strict(item["listenPort"], lp) || lp > 65535) {
+                error = "link " + name + " has bad listenPort";
+                return false;
+            }
+            link.listen_port = static_cast<uint16_t>(lp);
         }
         if (item.contains("port")) {
             uint64_t lport = 0;
@@ -479,6 +495,14 @@ bool Parser::parse_link_addresses(const json& item, LinkConfig& link) {
                 return false;
             }
             link.port = static_cast<uint16_t>(lport);
+        }
+        if (link.mode == LinkMode::Listen) {
+            if (link.listen_port != 0 && link.port != 0 && link.listen_port != link.port) {
+                error = "listen link " + name + " has conflicting port and listenPort";
+                return false;
+            }
+            if (link.listen_port == 0) link.listen_port = link.port;
+            if (link.port == 0) link.port = link.listen_port;
         }
         if (link.mode == LinkMode::Dial) {
             if (item.contains("listen")) {
@@ -589,19 +613,51 @@ bool Parser::parse_link_addresses(const json& item, LinkConfig& link) {
             }
         }
     } else {
-        uint64_t lport = 0;
-        if (!item.contains("port") || !read_u64_strict(item["port"], lport) ||
-            lport == 0 || lport > 65535) {
-            error = "link " + name + " has bad port";
-            return false;
-        }
-        link.port = static_cast<uint16_t>(lport);
+        auto parse_via = [&]() -> bool {
+            if (!item.contains("via")) return true;
+            if (!item["via"].is_string()) {
+                error = "link " + name + " has non-string via";
+                return false;
+            }
+            const std::string via = item["via"].get<std::string>();
+            if (via == "landing") {
+                if (!config.default_landing_policy.has_value()) {
+                    error = "link " + name +
+                            " uses bare landing without defaultLandingPolicy";
+                    return false;
+                }
+            } else if (via.rfind("landing:", 0) == 0) {
+                const std::string target = via.substr(8);
+                if (target.empty() ||
+                    (endpoint_names.count(target) == 0 &&
+                     policy_names.count(target) == 0)) {
+                    error = "link " + name + " names unknown landing " + target;
+                    return false;
+                }
+            } else {
+                error = "link " + name + " has bad via " + via;
+                return false;
+            }
+            link.via = via;
+            return true;
+        };
 
         if (link.mode == LinkMode::Dial) {
             if (item.contains("listen")) {
                 error = "dial link " + name + " cannot set listen";
                 return false;
             }
+            if (item.contains("listenPort")) {
+                error = "dial link " + name + " cannot set listenPort";
+                return false;
+            }
+            uint64_t lport = 0;
+            if (!item.contains("port") || !read_u64_strict(item["port"], lport) ||
+                lport == 0 || lport > 65535) {
+                error = "link " + name + " has bad port";
+                return false;
+            }
+            link.port = static_cast<uint16_t>(lport);
             if (!item.contains("address") || !item["address"].is_string()) {
                 error = "dial link " + name + " needs address";
                 return false;
@@ -612,34 +668,8 @@ bool Parser::parse_link_addresses(const json& item, LinkConfig& link) {
                 return false;
             }
             link.address = std::move(daddr);
-
-            if (item.contains("via")) {
-                if (!item["via"].is_string()) {
-                    error = "link " + name + " has non-string via";
-                    return false;
-                }
-                const std::string via = item["via"].get<std::string>();
-                if (via == "landing") {
-                    if (!config.default_landing_policy.has_value()) {
-                        error = "link " + name +
-                                " uses bare landing without defaultLandingPolicy";
-                        return false;
-                    }
-                } else if (via.rfind("landing:", 0) == 0) {
-                    const std::string target = via.substr(8);
-                    if (target.empty() ||
-                        (endpoint_names.count(target) == 0 &&
-                         policy_names.count(target) == 0)) {
-                        error = "link " + name + " names unknown landing " + target;
-                        return false;
-                    }
-                } else {
-                    error = "link " + name + " has bad via " + via;
-                    return false;
-                }
-                link.via = via;
-            }
-        } else {
+            if (!parse_via()) return false;
+        } else if (link.mode == LinkMode::Listen) {
             if (item.contains("address")) {
                 error = "listen link " + name + " cannot set address";
                 return false;
@@ -648,12 +678,40 @@ bool Parser::parse_link_addresses(const json& item, LinkConfig& link) {
                 error = "listen link " + name + " cannot set via";
                 return false;
             }
+            uint64_t lport = 0;
+            const bool has_port = item.contains("port");
+            const bool has_lport = item.contains("listenPort");
+            if (!has_port && !has_lport) {
+                error = "link " + name + " has bad port";
+                return false;
+            }
+            if (has_port) {
+                if (!read_u64_strict(item["port"], lport) || lport == 0 || lport > 65535) {
+                    error = "link " + name + " has bad port";
+                    return false;
+                }
+                link.port = static_cast<uint16_t>(lport);
+            }
+            if (has_lport) {
+                uint64_t lp = 0;
+                if (!read_u64_strict(item["listenPort"], lp) || lp == 0 || lp > 65535) {
+                    error = "link " + name + " has bad listenPort";
+                    return false;
+                }
+                link.listen_port = static_cast<uint16_t>(lp);
+            }
+            if (has_port && has_lport && link.port != link.listen_port) {
+                error = "listen link " + name + " has conflicting port and listenPort";
+                return false;
+            }
+            if (!has_lport) link.listen_port = link.port;
+            if (!has_port) link.port = link.listen_port;
             if (!item.contains("listen") || !item["listen"].is_string()) {
                 error = "listen link " + name + " needs listen";
                 return false;
             }
             const std::string raw_listen = item["listen"].get<std::string>();
-            auto bind = make_canonical_bind(raw_listen, link.port);
+            auto bind = make_canonical_bind(raw_listen, link.listen_port);
             if (!bind.has_value()) {
                 error = "listen link " + name + " has bad listen address " + raw_listen;
                 return false;
@@ -662,6 +720,59 @@ bool Parser::parse_link_addresses(const json& item, LinkConfig& link) {
             if (!bind_tracker.add_tcp(*bind, "listen link " + name, error)) {
                 return false;
             }
+        } else {
+            // LinkMode::Both: requires both dial target (`address` + `port`) and
+            // local listener (`listen` + `listenPort`, defaulting `listenPort` to `port`).
+            uint64_t dport = 0;
+            if (!item.contains("port") || !read_u64_strict(item["port"], dport) ||
+                dport == 0 || dport > 65535) {
+                error = "link " + name + " has bad port";
+                return false;
+            }
+            link.port = static_cast<uint16_t>(dport);
+            if (item.contains("listenPort")) {
+                uint64_t lp = 0;
+                if (!read_u64_strict(item["listenPort"], lp) || lp == 0 || lp > 65535) {
+                    error = "link " + name + " has bad listenPort";
+                    return false;
+                }
+                link.listen_port = static_cast<uint16_t>(lp);
+            } else {
+                link.listen_port = link.port;
+            }
+
+            if (!item.contains("address") || !item["address"].is_string()) {
+                error = "both link " + name + " needs address";
+                return false;
+            }
+            std::string daddr = item["address"].get<std::string>();
+            if (!validate_host_or_peer_ip(daddr, /*allow_loopback=*/true)) {
+                error = "both link " + name + " has bad address";
+                return false;
+            }
+            link.address = std::move(daddr);
+
+            if (!item.contains("listen") || !item["listen"].is_string()) {
+                error = "both link " + name + " needs listen";
+                return false;
+            }
+            const std::string raw_listen = item["listen"].get<std::string>();
+            auto bind = make_canonical_bind(raw_listen, link.listen_port);
+            if (!bind.has_value()) {
+                error = "both link " + name + " has bad listen address " + raw_listen;
+                return false;
+            }
+            link.listen = bind->canonical;
+            if (auto addr_lit = parse_normalized_ip_literal(link.address, /*allow_brackets=*/false);
+                addr_lit.has_value() && addr_lit->canonical == bind->canonical &&
+                link.port == link.listen_port) {
+                error = "link " + name + " cannot dial its own listen address and port";
+                return false;
+            }
+            if (!bind_tracker.add_tcp(*bind, "link " + name, error)) {
+                return false;
+            }
+            if (!parse_via()) return false;
         }
     }
     return true;
@@ -699,20 +810,6 @@ bool Parser::parse_links() {
             }
             link.protocol = item["protocol"].get<std::string>();
 
-            if (!item.contains("mode") || !item["mode"].is_string()) {
-                error = "link " + name + " needs a mode";
-                return false;
-            }
-            const std::string mode_str = item["mode"].get<std::string>();
-            if (mode_str == "dial") {
-                link.mode = LinkMode::Dial;
-            } else if (mode_str == "listen") {
-                link.mode = LinkMode::Listen;
-            } else {
-                error = "link " + name + " has bad mode " + mode_str;
-                return false;
-            }
-
             json parsed_settings = json::object();
             if (item.contains("settings")) {
                 if (!item["settings"].is_object()) {
@@ -723,8 +820,46 @@ bool Parser::parse_links() {
                 link.settings_json = parsed_settings.dump();
             }
 
-            if (!parse_p2p(item, link, parsed_settings, error) ||
-                !parse_link_addresses(item, link) ||
+            if (!parse_p2p(item, link, parsed_settings, error)) {
+                return false;
+            }
+            const bool p2p_active = link.p2p.has_value() && link.p2p->enabled;
+
+            if (item.contains("mode")) {
+                if (!item["mode"].is_string()) {
+                    error = "link " + name + " has bad mode";
+                    return false;
+                }
+                const std::string mode_str = item["mode"].get<std::string>();
+                if (mode_str == "dial") {
+                    link.mode = LinkMode::Dial;
+                } else if (mode_str == "listen") {
+                    link.mode = LinkMode::Listen;
+                } else if (mode_str == "both") {
+                    link.mode = LinkMode::Both;
+                } else {
+                    error = "link " + name + " has bad mode " + mode_str;
+                    return false;
+                }
+            } else if (p2p_active) {
+                error = "p2p link " + name + " requires explicit mode 'dial' or 'listen'";
+                return false;
+            } else {
+                const bool has_addr = item.contains("address");
+                const bool has_listen = item.contains("listen");
+                if (has_addr && has_listen) {
+                    link.mode = LinkMode::Both;
+                } else if (has_addr) {
+                    link.mode = LinkMode::Dial;
+                } else if (has_listen) {
+                    link.mode = LinkMode::Listen;
+                } else {
+                    error = "link " + name + " needs a mode or address/listen";
+                    return false;
+                }
+            }
+
+            if (!parse_link_addresses(item, link) ||
                 !parse_stream_options(item, link, error) ||
                 !parse_reliability(item, link, error) ||
                 !parse_allowed_sources(item, link, error)) {

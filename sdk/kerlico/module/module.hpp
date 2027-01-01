@@ -70,6 +70,13 @@ struct LandingSpec {
 enum class LinkMode : uint8_t {
     Dial = 0,
     Listen = 1,
+    Both = 2,
+};
+
+enum class LinkActiveRole : uint8_t {
+    None = 0,
+    Dialer = 1,
+    Listener = 2,
 };
 
 enum class LinkHealthState : uint8_t {
@@ -101,6 +108,7 @@ struct LinkReliabilityConfig {
 
 struct LinkMetrics {
     LinkHealthState state{LinkHealthState::Down};
+    LinkActiveRole active_role{LinkActiveRole::None};
     bool control_up{false};
     bool data_ready{false};
     bool congested{false};
@@ -178,6 +186,7 @@ struct LinkSpec {
     std::string address;
     std::string listen;
     uint16_t port{};
+    uint16_t listen_port{};
     std::optional<std::string> via;
     uint8_t streams{0};
     bool streams_explicit{false};

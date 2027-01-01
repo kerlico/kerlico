@@ -110,6 +110,7 @@ LinkSpec make_link_spec_from_config(const LinkConfig& link) {
     spec.address = link.address;
     spec.listen = link.listen;
     spec.port = link.port;
+    spec.listen_port = link.listen_port;
     spec.via = link.via;
     spec.streams = link.streams;
     spec.streams_explicit = link.streams_explicit;
@@ -634,7 +635,7 @@ bool Server::start(const ServerConfig& config, std::string& error) {
                 };
             }
             p2p_coordinators_[link.name] = std::move(coord);
-        } else if (spec.mode == LinkMode::Dial) {
+        } else if (spec.mode == LinkMode::Dial || spec.mode == LinkMode::Both) {
             if (link.via.has_value()) {
                 const std::string via_ref = *link.via;
                 spec.via_endpoints = outbound_.list_landing_endpoints(via_ref);
@@ -671,7 +672,8 @@ bool Server::start(const ServerConfig& config, std::string& error) {
     if (bgp_cfg.has_value()) {
         std::vector<std::string> hosts;
         for (const auto& link : config.links) {
-            if (link.mode == LinkMode::Dial && !link.via.has_value() && !link.address.empty()) {
+            if ((link.mode == LinkMode::Dial || link.mode == LinkMode::Both) &&
+                !link.via.has_value() && !link.address.empty()) {
                 hosts.push_back(link.address);
             }
             if (link.p2p.has_value() && link.p2p->enabled) {
@@ -946,9 +948,28 @@ bool forward_config_equal(const ForwardConfig& a, const ForwardConfig& b) noexce
     return true;
 }
 
+const char* link_mode_str(LinkMode mode) noexcept {
+    switch (mode) {
+        case LinkMode::Listen: return "listen";
+        case LinkMode::Both: return "both";
+        case LinkMode::Dial:
+        default: return "dial";
+    }
+}
+
+const char* link_active_role_str(LinkActiveRole role) noexcept {
+    switch (role) {
+        case LinkActiveRole::Dialer: return "dialer";
+        case LinkActiveRole::Listener: return "listener";
+        case LinkActiveRole::None:
+        default: return "none";
+    }
+}
+
 bool link_config_equal(const LinkConfig& a, const LinkConfig& b) noexcept {
     if (a.name != b.name || a.protocol != b.protocol || a.mode != b.mode ||
-        a.port != b.port || a.address != b.address || a.listen != b.listen ||
+        a.port != b.port || a.listen_port != b.listen_port ||
+        a.address != b.address || a.listen != b.listen ||
         a.via != b.via || a.streams != b.streams ||
         a.streams_explicit != b.streams_explicit || a.mtu != b.mtu ||
         a.probe_interval_ms != b.probe_interval_ms ||
@@ -1085,11 +1106,12 @@ std::string Server::status_json(const std::string& section) const {
             l["name"] = name;
             if (auto cit = link_configs_.find(name); cit != link_configs_.end()) {
                 l["protocol"] = cit->second.protocol;
-                l["mode"] = cit->second.mode == LinkMode::Listen ? "listen" : "dial";
+                l["mode"] = link_mode_str(cit->second.mode);
             }
             if (link) {
                 const LinkMetrics m = link->metrics();
                 l["state"] = link_health_str(m.state);
+                l["activeRole"] = link_active_role_str(m.active_role);
                 l["controlUp"] = m.control_up;
                 l["dataReady"] = m.data_ready;
                 l["congested"] = m.congested;
@@ -1461,7 +1483,7 @@ ReloadOutcome Server::reload(const std::string& config_text) {
                 };
             }
             new_coords[link.name] = std::move(coord);
-        } else if (spec.mode == LinkMode::Dial) {
+        } else if (spec.mode == LinkMode::Dial || spec.mode == LinkMode::Both) {
             if (link.via.has_value()) {
                 const std::string via_ref = *link.via;
                 spec.via_endpoints = outbound_.list_landing_endpoints(via_ref);
@@ -1501,7 +1523,8 @@ ReloadOutcome Server::reload(const std::string& config_text) {
     if (overlay_router_ && next_bgp_cfg.has_value()) {
         std::vector<std::string> hosts;
         for (const auto& link : next.links) {
-            if (link.mode == LinkMode::Dial && !link.via.has_value() && !link.address.empty()) {
+            if ((link.mode == LinkMode::Dial || link.mode == LinkMode::Both) &&
+                !link.via.has_value() && !link.address.empty()) {
                 hosts.push_back(link.address);
             }
             if (link.p2p.has_value() && link.p2p->enabled && !link.p2p->assist_address.empty()) {

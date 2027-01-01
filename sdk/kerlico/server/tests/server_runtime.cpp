@@ -1035,6 +1035,113 @@ void test_server_start_stop_ordering() {
     assert(events == expected);
 }
 
+void test_server_both_link_mode_and_status() {
+    auto pipe = std::make_shared<LoopPipeState>();
+    std::vector<LinkSpec> seen_specs;
+
+    ProtocolModule mock_mod;
+    mock_mod.name = "mock";
+    mock_mod.aliases = {"mock"};
+    mock_mod.validate_link = [](const LinkSpec&, LinkDefaults* defs, std::string&) {
+        if (defs) defs->streams = 2;
+        return true;
+    };
+    mock_mod.make_link = [&](const LinkSpec& spec, Stats&, std::string&) -> std::unique_ptr<PeerLink> {
+        seen_specs.push_back(spec);
+        return std::make_unique<LoopPeerLink>(pipe, /*side_a=*/true);
+    };
+
+    ModuleRegistry reg;
+    reg.add(mock_mod);
+    Server server(reg);
+
+    bgp::OverlayRouter::Options opts;
+    opts.custom_tun = std::make_shared<bgp::MemoryTunDevice>("tun-both", 1360);
+    opts.custom_route_backend = std::make_shared<bgp::MockRouteBackend>();
+    server.set_overlay_options(std::move(opts));
+
+    const std::string cfg1 = R"({
+      "inbounds": [],
+      "links": {
+        "peer-a": {
+          "protocol": "mock",
+          "listen": "127.0.0.1",
+          "listenPort": 14601,
+          "address": "127.0.0.1",
+          "port": 14602,
+          "allowFrom": ["127.0.0.1"]
+        }
+      },
+      "bgp": {
+        "asn": 65111,
+        "routerId": "10.11.0.1",
+        "tun": { "enabled": true, "addresses": ["10.11.0.1/32"], "mtu": 1360 },
+        "networks": ["10.11.0.1/32"],
+        "neighbors": [
+          {
+            "link": "peer-a",
+            "remoteAsn": 65112,
+            "allowInPrefixes": ["10.12.0.0/16"],
+            "allowOutPrefixes": ["10.11.0.1/32"]
+          }
+        ]
+      }
+    })";
+
+    std::string err;
+    assert(server.run(cfg1, err) && err.empty());
+    assert(seen_specs.size() == 1);
+    assert(seen_specs[0].mode == LinkMode::Both);
+    assert(seen_specs[0].listen == "127.0.0.1" && seen_specs[0].listen_port == 14601);
+    assert(seen_specs[0].address == "127.0.0.1" && seen_specs[0].port == 14602);
+    assert(static_cast<bool>(seen_specs[0].dial));
+
+    const auto status = json::parse(server.status_json("links"));
+    assert(status.contains("links") && status["links"].size() == 1);
+    assert(status["links"][0]["mode"] == "both");
+    assert(status["links"][0]["activeRole"] == "none");
+
+    // Identical reload keeps the running link untouched.
+    auto same_reload = server.reload(cfg1);
+    assert(same_reload.ok && !same_reload.requires_restart);
+    assert(seen_specs.size() == 1);
+
+    // Changing `listenPort` recreates the link with the updated bind port.
+    const std::string cfg2 = R"({
+      "inbounds": [],
+      "links": {
+        "peer-a": {
+          "protocol": "mock",
+          "listen": "127.0.0.1",
+          "listenPort": 14603,
+          "address": "127.0.0.1",
+          "port": 14602,
+          "allowFrom": ["127.0.0.1"]
+        }
+      },
+      "bgp": {
+        "asn": 65111,
+        "routerId": "10.11.0.1",
+        "tun": { "enabled": true, "addresses": ["10.11.0.1/32"], "mtu": 1360 },
+        "networks": ["10.11.0.1/32"],
+        "neighbors": [
+          {
+            "link": "peer-a",
+            "remoteAsn": 65112,
+            "allowInPrefixes": ["10.12.0.0/16"],
+            "allowOutPrefixes": ["10.11.0.1/32"]
+          }
+        ]
+      }
+    })";
+    auto port_reload = server.reload(cfg2);
+    assert(port_reload.ok && !port_reload.requires_restart);
+    assert(seen_specs.size() == 2);
+    assert(seen_specs[1].listen_port == 14603);
+
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1042,6 +1149,7 @@ int main() {
     test_grpc_api_hardening();
     test_port_forward_async_dns_and_shutdown_race();
     test_server_start_stop_ordering();
+    test_server_both_link_mode_and_status();
     std::printf("server runtime tests ok\n");
     return 0;
 }
