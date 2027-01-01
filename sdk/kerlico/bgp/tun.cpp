@@ -254,16 +254,18 @@ public:
 
     void set_packet_sink(PacketSinkFn sink) override {
         std::deque<std::vector<uint8_t>> pending;
+        auto wrapped = sink ? std::make_shared<const PacketSinkFn>(std::move(sink)) : nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            sink_ = sink;
-            if (sink_ && !rx_queue_.empty()) {
+            sink_ptr_ = wrapped;
+            sink_gen_.fetch_add(1, std::memory_order_release);
+            if (wrapped && !rx_queue_.empty()) {
                 pending.swap(rx_queue_);
             }
         }
-        if (sink) {
+        if (wrapped) {
             for (const auto& pkt : pending) {
-                sink(pkt);
+                (*wrapped)(pkt);
             }
         }
     }
@@ -281,7 +283,8 @@ public:
         stop_pipe_.reset();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            sink_ = {};
+            sink_ptr_.reset();
+            sink_gen_.fetch_add(1, std::memory_order_release);
         }
         while ((io_state_.load(std::memory_order_acquire) & ~kStoppingBit) != 0) {
             std::this_thread::yield();
@@ -313,6 +316,8 @@ private:
     void rx_loop() {
         const size_t buf_cap = static_cast<size_t>(mtu_) + 64;
         std::vector<uint8_t> buf(buf_cap);
+        std::shared_ptr<const PacketSinkFn> local_sink;
+        uint64_t local_sink_gen = 0;
 
         while (!stopped_.load(std::memory_order_acquire)) {
             const int w = stop_pipe_.wait_readable(fd_, -1);
@@ -343,18 +348,24 @@ private:
                 }
                 if (payload_len < 20) continue;
 
-                PacketSinkFn sink;
-                {
+                const uint64_t cur_gen = sink_gen_.load(std::memory_order_acquire);
+                if (cur_gen != local_sink_gen) {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    sink = sink_;
-                    if (!sink) {
+                    local_sink = sink_ptr_;
+                    local_sink_gen = sink_gen_.load(std::memory_order_relaxed);
+                }
+                if (!local_sink) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (!sink_ptr_) {
                         if (rx_queue_.size() < MemoryTunDevice::kMaxQueuedPackets) {
                             rx_queue_.emplace_back(payload, payload + payload_len);
                         }
                         continue;
                     }
+                    local_sink = sink_ptr_;
+                    local_sink_gen = sink_gen_.load(std::memory_order_relaxed);
                 }
-                sink(std::span<const uint8_t>(payload, payload_len));
+                (*local_sink)(std::span<const uint8_t>(payload, payload_len));
             }
         }
     }
@@ -369,7 +380,8 @@ private:
     CompactThread rx_thread_;
 
     mutable std::mutex mutex_;
-    PacketSinkFn sink_;
+    std::atomic<uint64_t> sink_gen_{0};
+    std::shared_ptr<const PacketSinkFn> sink_ptr_;
     std::deque<std::vector<uint8_t>> rx_queue_;
 };
 
@@ -573,6 +585,12 @@ bool configure_linux_tun(const std::string& ifname, const TunConfig& cfg, std::s
         ::close(s4);
         return false;
     }
+
+    // Raise Linux TUN txqueuelen from default 500 to absorb high-BDP TCP bursts.
+    std::memset(&ifr, 0, sizeof(ifr));
+    std::strncpy(ifr.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+    ifr.ifr_qlen = 4096;
+    (void)::ioctl(s4, SIOCSIFTXQLEN, &ifr);
 
     std::memset(&ifr, 0, sizeof(ifr));
     std::strncpy(ifr.ifr_name, ifname.c_str(), IFNAMSIZ - 1);

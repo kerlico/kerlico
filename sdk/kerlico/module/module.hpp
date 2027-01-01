@@ -175,6 +175,9 @@ public:
     virtual void set_state_callback(StateCallbackFn on_state) = 0;
     virtual BgpByteChannel& bgp_channel() = 0;
     virtual LinkMetrics metrics() const = 0;
+    /// Lightweight hot-path liveness/congestion queries avoiding full LinkMetrics snapshot locks.
+    virtual bool fast_data_ready() const noexcept { return metrics().data_ready; }
+    virtual bool fast_congested() const noexcept { return metrics().congested; }
     virtual void set_telemetry_enabled(bool enabled) { (void)enabled; }
     virtual void stop() = 0;
 };

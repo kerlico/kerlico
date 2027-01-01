@@ -183,12 +183,12 @@ private:
     bool emit_egress(const FibSnapshot& snap,
                      const FibRouteEntry& route,
                      std::span<const uint8_t> orig_validated_pkt,
-                     std::vector<uint8_t>&& working_pkt,
+                     std::span<const uint8_t> working_pkt,
                      const ip_stack::IpAddr& src_ip,
                      const ip_stack::IpAddr& dst_ip);
 
     bool fragment_and_emit_ipv4(const FibRouteEntry& route,
-                                const std::vector<uint8_t>& pkt,
+                                std::span<const uint8_t> pkt,
                                 uint16_t egress_mtu,
                                 const std::function<bool(std::span<const uint8_t>)>& send_fn);
 

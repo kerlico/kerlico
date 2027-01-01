@@ -149,29 +149,19 @@ uint64_t compute_ecmp_leg_seed(std::string_view name) noexcept {
 }
 
 PeerLink* select_live_ecmp_peer_link(const FibRouteEntry& route, uint32_t flow_hash) noexcept {
-    auto query_leg_state = [](const std::shared_ptr<PeerLink>& link,
-                              const std::shared_ptr<std::atomic<bool>>& retired,
-                              bool& congested_out) noexcept -> bool {
-        congested_out = false;
+    auto is_leg_live = [](const std::shared_ptr<PeerLink>& link,
+                          const std::shared_ptr<std::atomic<bool>>& retired) noexcept -> bool {
         if (!link) return false;
         if (retired && retired->load(std::memory_order_acquire)) return false;
-        const LinkMetrics m = link->metrics();
-        if (!m.data_ready) return false;
-        congested_out = m.congested;
-        return true;
+        return link->fast_data_ready();
     };
 
     if (route.ecmp_legs.size() <= 1) {
-        bool congested = false;
         if (!route.ecmp_legs.empty()) {
             const auto& leg = route.ecmp_legs.front();
-            return query_leg_state(leg.peer_link, leg.link_retired, congested)
-                       ? leg.peer_link.get()
-                       : nullptr;
+            return is_leg_live(leg.peer_link, leg.link_retired) ? leg.peer_link.get() : nullptr;
         }
-        return query_leg_state(route.peer_link, route.link_retired, congested)
-                   ? route.peer_link.get()
-                   : nullptr;
+        return is_leg_live(route.peer_link, route.link_retired) ? route.peer_link.get() : nullptr;
     }
 
     const uint64_t mixed_flow = static_cast<uint64_t>(flow_hash) * 0x9E3779B97F4A7C15ULL;
@@ -181,8 +171,8 @@ PeerLink* select_live_ecmp_peer_link(const FibRouteEntry& route, uint32_t flow_h
     uint64_t best_any_score = 0;
 
     for (const auto& leg : route.ecmp_legs) {
-        bool congested = false;
-        if (!query_leg_state(leg.peer_link, leg.link_retired, congested)) continue;
+        if (!is_leg_live(leg.peer_link, leg.link_retired)) continue;
+        const bool congested = leg.peer_link->fast_congested();
         const uint64_t score = avalanche64(mixed_flow ^ leg.hash_seed);
         if (best_any_live == nullptr || score > best_any_score) {
             best_any_live = leg.peer_link.get();
@@ -775,46 +765,56 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
         return;
     }
 
-    // Copy packet bytes into owned storage before mutating or handing to asynchronous queues.
-    std::vector<uint8_t> owned(pkt.begin(), pkt.end());
-    if (is_transit) {
-        if (version == 4) {
-            decrement_ipv4_ttl_rfc1624(owned.data());
-        } else {
-            owned[7] = static_cast<uint8_t>(owned[7] - 1u);
-        }
+    if (!is_transit) {
+        (void)emit_egress(snap, *route, pkt, pkt, src_ip, dst_ip);
+        return;
     }
 
-    (void)emit_egress(snap, *route, pkt, std::move(owned), src_ip, dst_ip);
+    // Transit packets decrement TTL / Hop Limit on a stack scratch buffer for standard MTUs,
+    // avoiding per-packet heap allocations on the forwarding hot path.
+    alignas(8) uint8_t stack_buf[2048];
+    std::vector<uint8_t> jumbo_owned;
+    uint8_t* mut_ptr = stack_buf;
+    if (pkt.size() <= sizeof(stack_buf)) {
+        std::memcpy(stack_buf, pkt.data(), pkt.size());
+    } else {
+        jumbo_owned.assign(pkt.begin(), pkt.end());
+        mut_ptr = jumbo_owned.data();
+    }
+    if (version == 4) {
+        decrement_ipv4_ttl_rfc1624(mut_ptr);
+    } else {
+        mut_ptr[7] = static_cast<uint8_t>(mut_ptr[7] - 1u);
+    }
+    (void)emit_egress(snap, *route, pkt, std::span<const uint8_t>(mut_ptr, pkt.size()),
+                      src_ip, dst_ip);
 }
 
 bool FibRouter::emit_egress(const FibSnapshot& snap,
                             const FibRouteEntry& route,
                             std::span<const uint8_t> orig_validated_pkt,
-                            std::vector<uint8_t>&& working_pkt,
+                            std::span<const uint8_t> working_pkt,
                             const ip_stack::IpAddr& src_ip,
                             const ip_stack::IpAddr& dst_ip) {
     (void)orig_validated_pkt;
     uint16_t egress_mtu = 1360;
-    std::function<bool(std::span<const uint8_t>)> send_one;
+    PeerLink* peer_link_raw = nullptr;
+    uint32_t peer_flow_hash = 0;
+    std::shared_ptr<TunDevice> tun;
+    HostGatewaySinkFn gw_sink;
     std::atomic<uint64_t>* ok_counter = nullptr;
 
     if (route.disposition == FibDisposition::PeerLink) {
-        const uint32_t pkt_flow_hash = compute_flow_hash(working_pkt);
-        PeerLink* link_raw = select_live_ecmp_peer_link(route, pkt_flow_hash);
-        if (link_raw == nullptr) {
+        peer_flow_hash = compute_flow_hash(working_pkt);
+        peer_link_raw = select_live_ecmp_peer_link(route, peer_flow_hash);
+        if (peer_link_raw == nullptr) {
             link_unavailable_drops_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        egress_mtu = link_raw->effective_mtu();
+        egress_mtu = peer_link_raw->effective_mtu();
         if (egress_mtu == 0) egress_mtu = 1360;
-        send_one = [link_raw](std::span<const uint8_t> frame) {
-            const uint32_t fh = compute_flow_hash(frame);
-            return link_raw->send_ip_packet(frame, fh);
-        };
         ok_counter = &forwarded_to_peer_;
     } else if (route.disposition == FibDisposition::LocalTun) {
-        std::shared_ptr<TunDevice> tun;
         {
             SpinLockGuard guard(device_latch_);
             tun = tun_device_;
@@ -825,13 +825,8 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
         }
         egress_mtu = tun->mtu();
         if (egress_mtu == 0) egress_mtu = 1360;
-        send_one = [tun](std::span<const uint8_t> frame) {
-            return tun->write_packet(frame);
-        };
         ok_counter = &delivered_to_tun_;
     } else if (route.disposition == FibDisposition::HostGateway) {
-        HostGatewaySinkFn gw_sink;
-        std::shared_ptr<TunDevice> tun;
         {
             SpinLockGuard guard(device_latch_);
             gw_sink = host_gateway_sink_;
@@ -840,16 +835,9 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
         if (gw_sink) {
             egress_mtu = tun ? tun->mtu() : 1500;
             if (egress_mtu == 0) egress_mtu = 1500;
-            const auto gw = route.gateway;
-            send_one = [gw_sink, gw](std::span<const uint8_t> frame) {
-                return gw_sink(frame, gw);
-            };
         } else if (tun) {
             egress_mtu = tun->mtu();
             if (egress_mtu == 0) egress_mtu = 1360;
-            send_one = [tun](std::span<const uint8_t> frame) {
-                return tun->write_packet(frame);
-            };
         } else {
             fib_drops_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -861,7 +849,15 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
     }
 
     if (working_pkt.size() <= egress_mtu) {
-        if (send_one(working_pkt)) {
+        bool sent = false;
+        if (peer_link_raw != nullptr) {
+            sent = peer_link_raw->send_ip_packet(working_pkt, peer_flow_hash);
+        } else if (gw_sink) {
+            sent = gw_sink(working_pkt, route.gateway);
+        } else if (tun) {
+            sent = tun->write_packet(working_pkt);
+        }
+        if (sent) {
             ok_counter->fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -885,6 +881,23 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
         return false;
     }
 
+    std::function<bool(std::span<const uint8_t>)> send_one;
+    if (peer_link_raw != nullptr) {
+        send_one = [peer_link_raw](std::span<const uint8_t> frame) {
+            const uint32_t fh = compute_flow_hash(frame);
+            return peer_link_raw->send_ip_packet(frame, fh);
+        };
+    } else if (gw_sink) {
+        const auto gw = route.gateway;
+        send_one = [gw_sink, gw](std::span<const uint8_t> frame) {
+            return gw_sink(frame, gw);
+        };
+    } else {
+        send_one = [tun](std::span<const uint8_t> frame) {
+            return tun->write_packet(frame);
+        };
+    }
+
     if (fragment_and_emit_ipv4(route, working_pkt, egress_mtu, send_one)) {
         ok_counter->fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -895,7 +908,7 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
 
 bool FibRouter::fragment_and_emit_ipv4(
     const FibRouteEntry& route,
-    const std::vector<uint8_t>& pkt,
+    std::span<const uint8_t> pkt,
     uint16_t egress_mtu,
     const std::function<bool(std::span<const uint8_t>)>& send_fn) {
     (void)route;
