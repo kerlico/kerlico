@@ -639,7 +639,7 @@ macOS arm64 路径不含 Linux `io_uring` 的 `PBUF_RING` 或 eBPF `SOCKHASH`。
 
 实现见 `protocols/wireguard/src/faketcp.cpp`、`protocols/wireguard/src/peer_link.cpp`、`sdk/kerlico/bgp/fib.cpp`、`sdk/kerlico/bgp/transit_pep.cpp` 和 `sdk/kerlico/ip_stack/tcp.cpp`。
 
-1. **零拷贝 Linux `SOCK_RAW(IPPROTO_TCP)` Fake-TCP 载体（`transport: "faketcp"`）。** `WgPeerLink` 在完成模拟 `SYN` / `SYN|ACK` / `ACK` 三次握手（`WS = 7`）后，将 WireGuard 类型 1–4 数据报封装为 RFC 9293 TCP 报文（`PSH|ACK`），具备无锁单调 `seq`/`ack` 推进、经典 cBPF `SO_ATTACH_FILTER` 端口隔离、零外层 TCP 重传以及 `PeerLinkTxWave` 原地 `sendmmsg(32)` 批量封装。基于标准用户态 `SOCK_RAW` 可直接运行在 Linux `5.14` 至 `7.1` 内核上而无需 DKMS 或 eBPF，配合 `nftables` `priority raw` 的 `notrack` 与出站内核 `RST` 丢弃规则消除 `nf_conntrack` 开销与乱序误判。
+1. **零拷贝 Linux `SOCK_RAW(IPPROTO_TCP)` Fake-TCP 载体（`transport: "faketcp"`）。** `WgPeerLink` 在完成模拟 `SYN` / `SYN|ACK` / `ACK` 三次握手（`MSS`、`WS = 12`、`SACK-Permitted`，`dial` 模式使用随机临时源端口）后，将 WireGuard 类型 1–4 数据报封装为 RFC 9293 TCP 报文（`ACK` 标志、动态缩放接收窗口与周期性纯 `ACK` 窗口更新），具备无锁单调 `seq`/`ack` 推进、经典 cBPF `SO_ATTACH_FILTER` 端口隔离、零外层 TCP 重传以及 `PeerLinkTxWave` 原地 `sendmmsg(32)` 批量封装。基于标准用户态 `SOCK_RAW` 可直接运行在 Linux `5.14` 至 `7.1` 内核上而无需 DKMS 或 eBPF，配合 `nftables` `priority raw` 的 `notrack` 与出站内核 `RST` 丢弃规则消除 `nf_conntrack` 开销与乱序误判。
 2. **混合传输边界转换（Fake-TCP/UDP WireGuard ↔ Nitrogen TCP）。** `FibRouter` 在转发路径上对 TCP `SYN` 与 `SYN|ACK` 报文的 MSS 选项执行原地裁剪（按 RFC 1624 增量更新校验和）以匹配出接口 MTU（IPv4 `1408 B` / IPv6 `1388 B` Fake-TCP 与 `4000 B` Nitrogen TCP），彻底消除 PMTUD 黑洞。`TransitTcpPep` 支持 `onlyOnTransportMismatch: true`（比对出入链路 `PeerLink::is_datagram_transport()`），使同类型 WireGuard 跳点保持直接 L3 转发，仅在数据报与流式传输边界处启用 `44 KiB` 突发限幅与 `4` 段 / `2 ms` 延迟 ACK 合并的分段转换。
 
 在 `bwg-lax`（Linux `5.14`）`<-> contabo-fr <-> rfc-hk` 上的跨洋 Fake-TCP 与混合传输隔离实测（8 s TCP、`initcwnd 32`、Linux `bbr + fq`）：
