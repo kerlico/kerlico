@@ -27,6 +27,10 @@ struct OwnedRouteKey {
     std::string interface_name;
     std::optional<ip_stack::IpAddr> gateway;
     uint32_t priority{0};
+    // Optional kernel TCP metrics applied on `RTM_NEWROUTE` for overlay routes
+    // (excluded from ownership identity equality/ordering).
+    uint32_t initcwnd{0};
+    uint32_t initrwnd{0};
 
     bool operator==(const OwnedRouteKey& o) const {
         return table == o.table && prefix == o.prefix &&
@@ -162,6 +166,10 @@ public:
     KernelRouteSync(const KernelRouteSync&) = delete;
     KernelRouteSync& operator=(const KernelRouteSync&) = delete;
 
+    /// Configures optional Linux `RTA_METRICS` (`RTAX_INITCWND` / `RTAX_INITRWND`)
+    /// applied when installing overlay TUN routes.
+    void set_overlay_route_metrics(uint32_t initcwnd, uint32_t initrwnd);
+
     /// Replaces the set of protected underlay endpoints (direct dial targets, landing servers,
     /// bootstrap DNS servers, external BGP peers) and immediately re-reconciles active routes.
     bool set_protected_endpoints(const std::vector<ip_stack::IpAddr>& endpoints);
@@ -200,6 +208,8 @@ private:
     const uint32_t table_;
     const uint32_t overlay_priority_;
     const uint32_t underlay_priority_;
+    uint32_t overlay_initcwnd_{0};
+    uint32_t overlay_initrwnd_{0};
 
     mutable std::mutex mutex_;
     State state_{State::Running};

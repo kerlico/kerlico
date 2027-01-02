@@ -321,16 +321,16 @@ bool parse_reliability(const json& item, LinkConfig& link, std::string& error) {
         }
         if (jr.contains("windowMs")) {
             uint64_t wm = 0;
-            if (!read_u64_strict(jr["windowMs"], wm) || wm < 1 || wm > 50) {
-                error = "link " + name + " reliability windowMs must be in 1..50";
+            if (!read_u64_strict(jr["windowMs"], wm) || wm < 1 || wm > 200) {
+                error = "link " + name + " reliability windowMs must be in 1..200";
                 return false;
             }
             rcfg.window_ms = static_cast<uint32_t>(wm);
         }
         if (jr.contains("flushMs")) {
             uint64_t fm = 0;
-            if (!read_u64_strict(jr["flushMs"], fm) || fm < 1 || fm > 25) {
-                error = "link " + name + " reliability flushMs must be in 1..25";
+            if (!read_u64_strict(jr["flushMs"], fm) || fm < 1 || fm > 50) {
+                error = "link " + name + " reliability flushMs must be in 1..50";
                 return false;
             }
             rcfg.flush_ms = static_cast<uint32_t>(fm);

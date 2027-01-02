@@ -347,6 +347,23 @@ public:
         auto conn = conn_;
         conn->abort(true);
     }
+    size_t try_read_nonblock(uint8_t* buffer, size_t capacity,
+                             bool& eof_out, bool& err_out) override {
+        auto conn = conn_;
+        return conn->try_read_nonblock(buffer, capacity, eof_out, err_out);
+    }
+    size_t try_write_nonblock(const uint8_t* data, size_t length, bool& err_out) override {
+        auto conn = conn_;
+        return conn->try_write_nonblock(data, length, err_out);
+    }
+    void set_event_callback(std::function<void()> cb) override {
+        auto conn = conn_;
+        conn->set_event_callback(std::move(cb));
+    }
+    void set_idle_timeout_sec(uint32_t sec) override {
+        auto conn = conn_;
+        conn->set_idle_timeout_sec(sec);
+    }
 
 private:
     std::shared_ptr<TcpConn> conn_;
@@ -441,17 +458,26 @@ void UserSpaceStack::StackCore::deliver_tcp(const std::shared_ptr<TcpConn>& conn
                                             const ParsedTcpSegment& seg) {
     std::vector<std::vector<uint8_t>> out_pkts;
     bool became_established = false;
-    conn->on_segment(seg, out_pkts, became_established);
+    std::function<void()> event_cb;
+    std::function<void(bool)> connect_cb;
+    bool connect_ok = false;
+    conn->on_segment(seg, out_pkts, became_established, &event_cb, &connect_cb, &connect_ok);
     if (conn->is_closed_state()) {
         erase_tcp_if_same(tuple, conn.get());
     }
     for (auto& pkt : out_pkts) {
         send_packet(tuple.peer_id, std::move(pkt));
     }
+    if (connect_cb) {
+        connect_cb(connect_ok);
+    }
     if (became_established && accepts_passive_flows()) {
         auto new_stream = std::make_shared<TcpFlowStream>(conn, false);
         Destination dest{tuple.dst_ip.to_string(), tuple.dst_port, Transport::Tcp};
         dispatch_new_flow(tuple.peer_id, std::move(dest), std::move(new_stream));
+    }
+    if (event_cb) {
+        event_cb();
     }
 }
 
@@ -754,14 +780,21 @@ void UserSpaceStack::tick_at(std::chrono::steady_clock::time_point now) {
 
     std::vector<std::pair<FlowTuple, const TcpConn*>> dead_tcp;
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> out_pkts;
+    std::vector<std::function<void()>> event_cbs;
+    std::vector<std::pair<std::function<void(bool)>, bool>> connect_cbs;
     for (auto& [key, conn] : tcp_list) {
         std::vector<std::vector<uint8_t>> pkts;
-        if (conn->on_tick(now, pkts)) {
+        std::function<void()> ecb;
+        std::function<void(bool)> ccb;
+        bool cok = false;
+        if (conn->on_tick(now, pkts, &ecb, &ccb, &cok)) {
             dead_tcp.emplace_back(key, conn.get());
         }
         for (auto& p : pkts) {
             out_pkts.emplace_back(key.peer_id, std::move(p));
         }
+        if (ccb) connect_cbs.emplace_back(std::move(ccb), cok);
+        if (ecb) event_cbs.push_back(std::move(ecb));
     }
 
     std::vector<std::pair<FlowTuple, const UdpFlow*>> dead_udp;
@@ -789,6 +822,12 @@ void UserSpaceStack::tick_at(std::chrono::steady_clock::time_point now) {
 
     for (auto& [pid, pkt] : out_pkts) {
         core->send_packet(pid, std::move(pkt));
+    }
+    for (auto& [ccb, ok] : connect_cbs) {
+        ccb(ok);
+    }
+    for (auto& ecb : event_cbs) {
+        ecb();
     }
 }
 
@@ -893,6 +932,51 @@ std::shared_ptr<TunnelStream> UserSpaceStack::dial_tcp(const IpAddr& local_ip,
         return nullptr;
     }
     return std::make_shared<TcpFlowStream>(conn, true);
+}
+
+std::shared_ptr<TunnelStream> UserSpaceStack::open_tcp_client_exact(
+    const IpAddr& local_ip,
+    uint16_t local_port,
+    const IpAddr& target_ip,
+    uint16_t target_port,
+    std::function<void(bool connected)> on_connect,
+    uint32_t idle_timeout_sec) {
+    auto core = core_;
+    if (core->is_closed() || !local_ip.valid() || local_ip.family != target_ip.family ||
+        local_port == 0 || target_port == 0) {
+        return nullptr;
+    }
+
+    const FlowTuple tuple{0, target_ip, target_port, local_ip, local_port};
+    std::shared_ptr<TcpConn> conn;
+    std::vector<uint8_t> syn_pkt;
+    {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        if (core->is_closed()) return nullptr;
+        auto existing = core->tcp_conns.find(tuple);
+        if (existing != core->tcp_conns.end()) {
+            if (!existing->second->is_closed_or_timewait()) {
+                return nullptr;
+            }
+            core->erase_tcp_locked(existing);
+        }
+        if (core->tcp_conns.size() >= kMaxTotalTcpConns) {
+            core->reclaim_tcp_slot_locked();
+        }
+        if (core->tcp_conns.size() >= kMaxTotalTcpConns) return nullptr;
+        conn = TcpConn::create_client(core, tuple, syn_pkt);
+        conn->set_idle_timeout_sec(idle_timeout_sec);
+        if (on_connect) {
+            conn->set_connect_callback(std::move(on_connect));
+        }
+        core->tcp_conns[tuple] = conn;
+        ++core->tcp_count_by_peer[0];
+    }
+
+    if (!syn_pkt.empty()) {
+        core->send_packet(0, std::move(syn_pkt));
+    }
+    return std::make_shared<TcpFlowStream>(conn, false);
 }
 
 std::shared_ptr<TunnelStream> UserSpaceStack::open_udp(const IpAddr& local_ip,

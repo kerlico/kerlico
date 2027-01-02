@@ -224,6 +224,8 @@ bool BgpEngine::reload_config(const RouterConfig& next,
         std::lock_guard<std::mutex> lock(mutex_);
         if (next.asn != config_.asn || next.router_id != config_.router_id ||
             next.tun.enabled != config_.tun.enabled || next.tun.mtu != config_.tun.mtu ||
+            next.tun.initcwnd != config_.tun.initcwnd ||
+            next.tun.initrwnd != config_.tun.initrwnd ||
             next.tun.addresses != config_.tun.addresses ||
             next.forward_client_enabled != config_.forward_client_enabled ||
             next.listen != config_.listen || next.listen_port != config_.listen_port ||

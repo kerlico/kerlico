@@ -1,4 +1,5 @@
 #include "kerlico/bgp/fib.hpp"
+#include "kerlico/bgp/transit_pep.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -661,6 +662,30 @@ void FibRouter::set_host_gateway_sink(HostGatewaySinkFn sink) {
     host_gateway_sink_ = std::move(sink);
 }
 
+void FibRouter::set_transit_pep(std::shared_ptr<TransitTcpPep> pep) {
+    SpinLockGuard guard(device_latch_);
+    transit_pep_ = std::move(pep);
+    has_transit_pep_.store(transit_pep_ != nullptr, std::memory_order_release);
+}
+
+bool FibRouter::emit_pep_packet(std::span<const uint8_t> pkt) {
+    if (pkt.size() < 20) return false;
+    std::span<const uint8_t> trimmed = pkt;
+    ip_stack::IpAddr src_ip{};
+    ip_stack::IpAddr dst_ip{};
+    if (!ip_stack::trim_and_extract_ips(trimmed, src_ip, dst_ip) ||
+        trimmed.size() != pkt.size()) {
+        return false;
+    }
+    auto snap = current_snapshot();
+    if (!snap) return false;
+    const FibRouteEntry* route = snap->lookup(dst_ip);
+    if (route == nullptr || route->disposition == FibDisposition::Drop) {
+        return false;
+    }
+    return emit_egress(*snap, *route, pkt, pkt, src_ip, dst_ip);
+}
+
 void FibRouter::on_peer_packet(const std::string& ingress_neighbor,
                                std::span<const uint8_t> pkt) {
     forward_internal(&ingress_neighbor, false, pkt);
@@ -807,9 +832,39 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
         return;
     }
 
-    // Transit packets decrement TTL / Hop Limit on a stack scratch buffer for standard MTUs,
+    // Optional transparent Split-TCP PEP for peer-to-peer transit TCP flows.
+    if (has_transit_pep_.load(std::memory_order_acquire) &&
+        ingress_neighbor != nullptr &&
+        route->disposition == FibDisposition::PeerLink &&
+        route->neighbor_name != *ingress_neighbor) {
+        std::shared_ptr<TransitTcpPep> pep;
+        {
+            SpinLockGuard guard(device_latch_);
+            pep = transit_pep_;
+        }
+        if (pep) {
+            uint16_t egress_mtu = 1360;
+            if (auto* pl = select_live_ecmp_peer_link(*route, compute_flow_hash(pkt))) {
+                const uint16_t m = pl->effective_mtu();
+                if (m > 0) egress_mtu = m;
+            }
+            uint16_t ingress_mtu = egress_mtu;
+            if (const FibRouteEntry* rev = snap.lookup(src_ip);
+                rev != nullptr && rev->disposition == FibDisposition::PeerLink) {
+                if (auto* rpl = select_live_ecmp_peer_link(*rev, compute_flow_hash(pkt))) {
+                    const uint16_t m = rpl->effective_mtu();
+                    if (m > 0) ingress_mtu = m;
+                }
+            }
+            if (pep->on_transit_packet(pkt, src_ip, dst_ip, ingress_mtu, egress_mtu)) {
+                return;
+            }
+        }
+    }
+
+    // Transit packets decrement TTL / Hop Limit on a stack scratch buffer for standard and jumbo MTUs,
     // avoiding per-packet heap allocations on the forwarding hot path.
-    alignas(8) uint8_t stack_buf[2048];
+    alignas(8) uint8_t stack_buf[9216];
     std::vector<uint8_t> jumbo_owned;
     uint8_t* mut_ptr = stack_buf;
     if (pkt.size() <= sizeof(stack_buf)) {

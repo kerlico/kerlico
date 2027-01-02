@@ -163,6 +163,9 @@ std::optional<bgp::RouterConfig> build_bgp_router_config(
     cfg.tun.enabled = src.tun.enabled;
     cfg.tun.name = src.tun.name;
     cfg.tun.mtu = src.tun.mtu;
+    cfg.tun.initcwnd = src.tun.initcwnd;
+    cfg.tun.initrwnd = src.tun.initrwnd;
+    cfg.transit_tcp_pep = src.transit_tcp_pep;
     for (const auto& addr_text : src.tun.addresses) {
         std::string why;
         auto parsed = bgp::parse_interface_cidr(addr_text, &why);
@@ -1302,6 +1305,7 @@ ReloadOutcome Server::reload(const std::string& config_text) {
         const auto& nb = *next.bgp;
         if (cb.asn != nb.asn || cb.router_id != nb.router_id ||
             cb.tun.enabled != nb.tun.enabled || cb.tun.mtu != nb.tun.mtu ||
+            cb.tun.initcwnd != nb.tun.initcwnd || cb.tun.initrwnd != nb.tun.initrwnd ||
             cb.tun.addresses != nb.tun.addresses ||
             cb.listen != nb.listen || cb.listen_port != nb.listen_port ||
             (!cb.tun.name.empty() && !nb.tun.name.empty() && cb.tun.name != nb.tun.name) ||

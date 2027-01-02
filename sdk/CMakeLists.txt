@@ -88,6 +88,7 @@ add_library(kerlico-bgp STATIC
   ${K}/bgp/wire.cpp
   ${K}/bgp/policy.cpp
   ${K}/bgp/rib.cpp
+  ${K}/bgp/transit_pep.cpp
   ${K}/bgp/overlay.cpp
   ${K}/bgp/bgp.cpp)
 target_link_libraries(kerlico-bgp PUBLIC kerlico-module kerlico-ipstack PRIVATE kerlico-crypto)

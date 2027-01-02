@@ -20,6 +20,8 @@
 
 namespace kerlico::bgp {
 
+class TransitTcpPep;
+
 enum class FibDisposition : uint8_t {
     Drop = 0,
     LocalTun = 1,
@@ -173,6 +175,11 @@ public:
 
     void set_tun_device(std::shared_ptr<TunDevice> tun);
     void set_host_gateway_sink(HostGatewaySinkFn sink);
+    void set_transit_pep(std::shared_ptr<TransitTcpPep> pep);
+
+    /// Emits a locally generated Split-TCP PEP packet directly to its FIB egress
+    /// without re-entering transit PEP interception.
+    bool emit_pep_packet(std::span<const uint8_t> pkt);
 
     /// Handles an inbound IPv4/IPv6 packet received from `ingress_neighbor` (`PeerLink`).
     void on_peer_packet(const std::string& ingress_neighbor, std::span<const uint8_t> pkt);
@@ -229,6 +236,8 @@ private:
     mutable std::atomic_flag device_latch_ = ATOMIC_FLAG_INIT;
     std::shared_ptr<TunDevice> tun_device_;
     HostGatewaySinkFn host_gateway_sink_;
+    std::atomic<bool> has_transit_pep_{false};
+    std::shared_ptr<TransitTcpPep> transit_pep_;
 
     std::atomic<uint16_t> next_ip_id_{1};
 

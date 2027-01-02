@@ -325,6 +325,9 @@ bool OverlayRouter::start(std::string& error) {
 
     if (route_backend_) {
         route_sync_ = std::make_shared<KernelRouteSync>(route_backend_, tun_->interface_name());
+        if (config_.tun.initcwnd > 0 || config_.tun.initrwnd > 0) {
+            route_sync_->set_overlay_route_metrics(config_.tun.initcwnd, config_.tun.initrwnd);
+        }
         std::vector<ip_stack::IpAddr> endpoints = options_.protected_endpoints;
         for (const auto& ext : config_.external_neighbors) {
             if (auto eip = ip_stack::IpAddr::parse(ext.address); eip.has_value()) {
@@ -332,6 +335,16 @@ bool OverlayRouter::start(std::string& error) {
             }
         }
         (void)route_sync_->set_protected_endpoints(endpoints);
+    }
+
+    if (config_.transit_tcp_pep.enabled) {
+        auto fib = fib_router_;
+        transit_pep_ = std::make_shared<TransitTcpPep>(
+            config_.transit_tcp_pep,
+            config_.tun.mtu,
+            [fib](std::span<const uint8_t> pkt) { (void)fib->emit_pep_packet(pkt); });
+        transit_pep_->start();
+        fib_router_->set_transit_pep(transit_pep_);
     }
 
     engine_ = std::make_shared<BgpEngine>(config_, fib_router_,
@@ -410,6 +423,12 @@ void OverlayRouter::stop() {
         engine_->stop();
     }
 
+    if (transit_pep_) {
+        fib_router_->set_transit_pep(nullptr);
+        transit_pep_->stop();
+        transit_pep_.reset();
+    }
+
     // The backend needs the live interface to identify the routes it owns.
     if (route_sync_) {
         route_sync_->stop_before_tun_close();
@@ -485,6 +504,18 @@ bool OverlayRouter::reload(const RouterConfig& next,
     config_.route_maps = next.route_maps;
     config_.neighbors = next.neighbors;
     config_.external_neighbors = next.external_neighbors;
+    config_.transit_tcp_pep = next.transit_tcp_pep;
+    if (transit_pep_) {
+        transit_pep_->update_config(next.transit_tcp_pep);
+    } else if (next.transit_tcp_pep.enabled) {
+        auto fib = fib_router_;
+        transit_pep_ = std::make_shared<TransitTcpPep>(
+            next.transit_tcp_pep,
+            config_.tun.mtu,
+            [fib](std::span<const uint8_t> pkt) { (void)fib->emit_pep_packet(pkt); });
+        transit_pep_->start();
+        fib_router_->set_transit_pep(transit_pep_);
+    }
     (void)set_protected_endpoints(protected_endpoints);
     return true;
 }

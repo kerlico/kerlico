@@ -7,6 +7,7 @@
 #include "kerlico/bgp/bgp_config.hpp"
 #include "kerlico/bgp/fib.hpp"
 #include "kerlico/bgp/route_sync.hpp"
+#include "kerlico/bgp/transit_pep.hpp"
 #include "kerlico/bgp/tun.hpp"
 #include "kerlico/core/socket_tune.hpp"
 #include "kerlico/ip_stack/ip_stack.hpp"
@@ -496,6 +497,10 @@ public:
     KernelRouteSync* route_sync() noexcept { return route_sync_.get(); }
     const KernelRouteSync* route_sync() const noexcept { return route_sync_.get(); }
 
+    TransitTcpPepStats transit_pep_stats() const noexcept {
+        return transit_pep_ ? transit_pep_->stats() : TransitTcpPepStats{};
+    }
+
     uint16_t bound_listen_port() const noexcept {
         return engine_ ? engine_->bound_listen_port() : 0;
     }
@@ -514,6 +519,7 @@ private:
     std::optional<ip_stack::IpAddr> local_v6_;
     std::shared_ptr<RouteBackend> route_backend_;
     std::shared_ptr<KernelRouteSync> route_sync_;
+    std::shared_ptr<TransitTcpPep> transit_pep_;
     std::shared_ptr<BgpEngine> engine_;
     std::shared_ptr<CallbackGate> callback_gate_;
     std::map<std::string, std::shared_ptr<PeerLink>> attached_links_;

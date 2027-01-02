@@ -683,20 +683,20 @@ public:
     }
 
     bool add_route(const OwnedRouteKey& route, RouteKind kind, std::string& error) override {
-        (void)kind;
         // Use NLM_F_REPLACE so leaked routes from a prior SIGKILL never lock out restart.
         return modify_route(RTM_NEWROUTE,
                             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-                            route, error);
+                            route, kind, error);
     }
 
     bool delete_route(const OwnedRouteKey& route, std::string& error) override {
-        return modify_route(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, route, error);
+        return modify_route(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK,
+                            route, RouteKind::OverlayPeer, error);
     }
 
 private:
     bool modify_route(uint16_t nlmsg_type, uint16_t nlmsg_flags,
-                      const OwnedRouteKey& route, std::string& error) {
+                      const OwnedRouteKey& route, RouteKind kind, std::string& error) {
         const ip_stack::IpCidr cidr = canonicalize_cidr(route.prefix);
         if (!cidr.network.valid()) {
             error = "invalid route prefix";
@@ -717,7 +717,7 @@ private:
         struct {
             nlmsghdr hdr;
             rtmsg rtm;
-            uint8_t attrs[256];
+            uint8_t attrs[384];
         } req{};
 
         const bool is_v4 = cidr.network.is_v4();
@@ -760,6 +760,27 @@ private:
         append_attr(RTA_OIF, &oif_u32, sizeof(oif_u32));
         if (route.priority > 0) {
             append_attr(RTA_PRIORITY, &route.priority, sizeof(route.priority));
+        }
+        if (nlmsg_type == RTM_NEWROUTE && kind == RouteKind::OverlayPeer &&
+            (route.initcwnd > 0 || route.initrwnd > 0)) {
+            uint8_t metrics_buf[64]{};
+            size_t mlen = 0;
+            auto append_metric = [&](uint16_t mtype, uint32_t mval) {
+                auto* mrta = reinterpret_cast<rtattr*>(metrics_buf + mlen);
+                mrta->rta_type = mtype;
+                mrta->rta_len = static_cast<uint16_t>(RTA_LENGTH(sizeof(mval)));
+                std::memcpy(RTA_DATA(mrta), &mval, sizeof(mval));
+                mlen += RTA_ALIGN(mrta->rta_len);
+            };
+#ifdef RTAX_INITCWND
+            if (route.initcwnd > 0) append_metric(RTAX_INITCWND, route.initcwnd);
+#endif
+#ifdef RTAX_INITRWND
+            if (route.initrwnd > 0) append_metric(RTAX_INITRWND, route.initrwnd);
+#endif
+            if (mlen > 0) {
+                append_attr(static_cast<uint16_t>(RTA_METRICS | NLA_F_NESTED), metrics_buf, mlen);
+            }
         }
 
         ssize_t sent = 0;
@@ -847,6 +868,12 @@ KernelRouteSync::KernelRouteSync(std::shared_ptr<RouteBackend> backend,
       table_(table),
       overlay_priority_(overlay_priority),
       underlay_priority_(underlay_priority) {}
+
+void KernelRouteSync::set_overlay_route_metrics(uint32_t initcwnd, uint32_t initrwnd) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    overlay_initcwnd_ = initcwnd;
+    overlay_initrwnd_ = initrwnd;
+}
 
 bool KernelRouteSync::set_protected_endpoints(const std::vector<ip_stack::IpAddr>& endpoints) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1034,6 +1061,8 @@ bool KernelRouteSync::reconcile_locked(const std::vector<DesiredOverlayRoute>& d
         key.interface_name = tun_interface_;
         key.gateway = std::nullopt;
         key.priority = overlay_priority_;
+        key.initcwnd = overlay_initcwnd_;
+        key.initrwnd = overlay_initrwnd_;
         approved_overlay.insert(std::move(key));
     }
 

@@ -120,6 +120,23 @@ public:
         (void)sink;
         return false;
     }
+    // Non-blocking TCP helpers used by zero-thread in-process bridges (e.g. TransitTcpPep).
+    virtual size_t try_read_nonblock(uint8_t* buffer, size_t capacity,
+                                     bool& eof_out, bool& err_out) {
+        (void)buffer;
+        (void)capacity;
+        eof_out = false;
+        err_out = true;
+        return 0;
+    }
+    virtual size_t try_write_nonblock(const uint8_t* data, size_t length, bool& err_out) {
+        (void)data;
+        (void)length;
+        err_out = true;
+        return 0;
+    }
+    virtual void set_event_callback(std::function<void()> cb) { (void)cb; }
+    virtual void set_idle_timeout_sec(uint32_t sec) { (void)sec; }
     // Signals graceful downlink completion (sends TCP FIN|ACK on TCP flows).
     virtual void finish_downlink() = 0;
     void close_write() override { finish_downlink(); }
@@ -205,6 +222,17 @@ public:
                                            const IpAddr& target_ip,
                                            uint16_t target_port,
                                            int connect_timeout_ms = 5000);
+
+    // Non-blocking active TCP open preserving an exact `(local_ip, local_port)` 4-tuple.
+    // `on_connect(true)` fires once the peer SYN|ACK completes the handshake;
+    // `on_connect(false)` fires on RST, SYN timeout, or abort.
+    std::shared_ptr<TunnelStream> open_tcp_client_exact(
+        const IpAddr& local_ip,
+        uint16_t local_port,
+        const IpAddr& target_ip,
+        uint16_t target_port,
+        std::function<void(bool connected)> on_connect,
+        uint32_t idle_timeout_sec = 300);
 
     std::shared_ptr<TunnelStream> open_udp(const IpAddr& local_ip,
                                            const IpAddr& target_ip,

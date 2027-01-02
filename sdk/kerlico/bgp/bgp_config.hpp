@@ -641,6 +641,24 @@ struct TunConfig {
     std::string name;
     std::vector<ip_stack::IpCidr> addresses;
     uint16_t mtu{1360};
+    uint32_t initcwnd{0};  // Optional Linux RTA_METRICS RTAX_INITCWND on overlay routes (0 = default)
+    uint32_t initrwnd{0};  // Optional Linux RTA_METRICS RTAX_INITRWND on overlay routes (0 = default)
+};
+
+/// Optional transparent transit Split-TCP PEP configuration (`bgp.transitTcpPep`).
+struct TransitTcpPepConfig {
+    bool enabled{false};
+    std::vector<PrefixRule> prefixes;
+    std::vector<uint16_t> exclude_ports{179};
+    uint32_t max_sessions{512};
+    uint32_t idle_timeout_sec{300};
+
+    bool operator==(const TransitTcpPepConfig& o) const {
+        return enabled == o.enabled && prefixes == o.prefixes &&
+               exclude_ports == o.exclude_ports && max_sessions == o.max_sessions &&
+               idle_timeout_sec == o.idle_timeout_sec;
+    }
+    bool operator!=(const TransitTcpPepConfig& o) const { return !(*this == o); }
 };
 
 enum class RouteMapAction : uint8_t {
@@ -1086,6 +1104,7 @@ struct RouterConfig {
     ip_stack::IpAddr router_id{};
     uint32_t max_paths{1};
     TunConfig tun{};
+    TransitTcpPepConfig transit_tcp_pep{};
     bool forward_client_enabled{false};
     std::vector<ip_stack::IpCidr> networks;
     std::map<std::string, std::vector<RouteMapRule>> route_maps;

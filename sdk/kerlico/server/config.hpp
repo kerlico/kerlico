@@ -82,6 +82,8 @@ struct BgpTunServerConfig {
     std::string name;
     std::vector<std::string> addresses;
     uint16_t mtu{1360};
+    uint32_t initcwnd{0};
+    uint32_t initrwnd{0};
 };
 
 struct BgpNeighborServerConfig {
@@ -141,6 +143,7 @@ struct BgpServerConfig {
     std::string router_id;
     uint32_t max_paths{1};
     BgpTunServerConfig tun;
+    bgp::TransitTcpPepConfig transit_tcp_pep;
     std::vector<std::string> networks;
     std::map<std::string, std::vector<bgp::RouteMapRule>> route_maps;
     std::vector<BgpNeighborServerConfig> neighbors;

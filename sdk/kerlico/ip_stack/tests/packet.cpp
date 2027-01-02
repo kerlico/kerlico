@@ -157,7 +157,7 @@ static void check_close_from_reply() {
     ::close(fd[1]);
 }
 
-// Verifies RFC 7323 window scaling (`WS = 7`, `8 MiB` buffer cap) on `dial_tcp`
+// Verifies RFC 7323 window scaling (`WS = 8`, `16 MiB` buffer cap) on `dial_tcp`
 // allows `> 1 MiB` of unacknowledged TCP data in flight without stalling at `64 KiB` / `256 KiB`.
 static void check_window_scaling_high_bdp() {
     const auto local_ip = *IpAddr::parse("10.10.0.1");
@@ -191,7 +191,7 @@ static void check_window_scaling_high_bdp() {
             const size_t pay_len = p.size() - ihl - tcp_hdr_len;
 
             if ((flags & 0x02u) && !(flags & 0x10u)) {
-                // Outbound SYN: verify WS=7 (Kind 3, Len 3, Shift 7) and SACK-Permitted (Kind 4, Len 2).
+                // Outbound SYN: verify WS=8 (Kind 3, Len 3, Shift 8) and SACK-Permitted (Kind 4, Len 2).
                 for (size_t pos = 20; pos < tcp_hdr_len;) {
                     const uint8_t kind = tcp[pos];
                     if (kind == 0) break;
@@ -200,7 +200,7 @@ static void check_window_scaling_high_bdp() {
                         continue;
                     }
                     const uint8_t olen = tcp[pos + 1];
-                    if (kind == 3 && olen == 3 && tcp[pos + 2] == 7) syn_has_ws7 = true;
+                    if (kind == 3 && olen == 3 && tcp[pos + 2] == 8) syn_has_ws7 = true;
                     if (kind == 4 && olen == 2) syn_has_sack_perm = true;
                     pos += olen;
                 }
@@ -1087,7 +1087,7 @@ static void check_dos_caps_window_update_udp_and_l3_guards() {
             got_total += stream->read(drain_buf.data() + got_total, 256 * 1024);
         }
         assert(!out_segs.empty());
-        assert((static_cast<size_t>(out_segs.back().window) << 7) >= 4 * 1024 * 1024);
+        assert((static_cast<size_t>(out_segs.back().window) << 8) >= 12 * 1024 * 1024);
 
         // Coalesce consecutive sub-MSS writes in `tx_unacked_`: 64 consecutive 1-byte writes
         // coalesce into a single 64-byte `TxSeg` on RTO retransmission, then get ACKed cleanly.
