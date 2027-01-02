@@ -31,8 +31,8 @@ inline constexpr uint32_t kInitialPersistMs = 500;
 inline constexpr uint32_t kMaxPersistMs = 5000;
 
 // Delayed ACK coalescing thresholds when congestion control is active (WAN PEP):
-// coalesce up to 8 full in-order segments or flush within 2 ms on tick.
-inline constexpr uint32_t kDelayedAckMaxSegs = 8;
+// coalesce up to 4 full in-order segments or flush within 2 ms on tick.
+inline constexpr uint32_t kDelayedAckMaxSegs = 4;
 inline constexpr int64_t kDelayedAckMaxMs = 2;
 
 inline uint16_t clamp_peer_mss(uint16_t peer_mss, uint16_t max_mss) {

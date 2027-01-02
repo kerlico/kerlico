@@ -961,7 +961,8 @@ void UserSpaceStack::TcpConn::cc_ensure_init_locked(Time now) {
     if (cc_inited_) return;
     cc_inited_ = true;
     const size_t eff_mss = effective_mss_locked();
-    cc_cwnd_ = std::clamp<size_t>(32u * eff_mss, 16u * eff_mss, kMaxSndBuffer);
+    const size_t init_cwnd = std::clamp<size_t>(44u * 1024u, 10u * eff_mss, 32u * eff_mss);
+    cc_cwnd_ = std::min<size_t>(init_cwnd, kMaxSndBuffer);
     cc_min_rtt_ms_ = has_rtt_ ? std::max(1.0, srtt_ms_) : 50.0;
     cc_min_rtt_stamp_ = now;
     cc_delivered_time_ = now;
@@ -980,9 +981,11 @@ void UserSpaceStack::TcpConn::cc_refill_pacing_locked(Time now) {
     cc_last_refill_ = now;
     if (dt <= 0.0) return;
     const size_t eff_mss = effective_mss_locked();
-    const double max_burst = std::max<double>(
-        static_cast<double>(32u * eff_mss),
-        std::min<double>(static_cast<double>(cc_cwnd_), cc_pacing_rate_bps_ * 0.010));
+    const double min_burst = std::max<double>(static_cast<double>(4u * eff_mss), 16384.0);
+    const double max_burst = std::clamp<double>(
+        cc_pacing_rate_bps_ * 0.004,
+        min_burst,
+        std::min<double>(static_cast<double>(cc_cwnd_), 65536.0));
     cc_pacing_tokens_ = std::min(max_burst, cc_pacing_tokens_ + dt * cc_pacing_rate_bps_);
 }
 
@@ -1056,16 +1059,17 @@ void UserSpaceStack::TcpConn::cc_on_ack_locked(Time now,
     const double min_rtt_sec = std::max(0.001, cc_min_rtt_ms_ / 1000.0);
     const double bdp = cc_btlbw_bps_ * min_rtt_sec;
     const double pacing_gain = cc_startup_ ? 2.89 : kProbeBwGains[cc_cycle_idx_];
-    const double target_cwnd = std::max(bdp * 2.0, static_cast<double>(32u * eff_mss));
+    const size_t min_cwnd = std::clamp<size_t>(44u * 1024u, 10u * eff_mss, 32u * eff_mss);
+    const double target_cwnd = std::max(bdp * 2.0, static_cast<double>(min_cwnd));
 
     if (cc_startup_) {
         const size_t grown = std::min<size_t>(kMaxSndBuffer, cc_cwnd_ + acked_bytes);
         cc_cwnd_ = std::clamp<size_t>(
             std::max<size_t>(grown, static_cast<size_t>(target_cwnd)),
-            32u * eff_mss, kMaxSndBuffer);
+            min_cwnd, kMaxSndBuffer);
     } else {
         cc_cwnd_ = std::clamp<size_t>(
-            static_cast<size_t>(target_cwnd), 32u * eff_mss, kMaxSndBuffer);
+            static_cast<size_t>(target_cwnd), min_cwnd, kMaxSndBuffer);
     }
 
     const double floor_rate = static_cast<double>(cc_cwnd_) / min_rtt_sec;
