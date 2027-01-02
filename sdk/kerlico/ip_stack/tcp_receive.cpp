@@ -127,6 +127,7 @@ void UserSpaceStack::TcpConn::on_segment(
     const size_t prev_unread = unread_bytes_locked();
     const bool prev_eof = peer_eof_;
     const size_t prev_inflight = in_flight_bytes_;
+    const size_t prev_sacked = sacked_bytes_;
     const uint32_t prev_peer_wnd = peer_wnd_;
 
     handle_ack_locked(seg, now, just_established, out_pkts);
@@ -137,6 +138,7 @@ void UserSpaceStack::TcpConn::on_segment(
                                       (peer_eof_ && !prev_eof) ||
                                       aborted_ || state_ == State::Closed;
         const bool writable_changed = (in_flight_bytes_ < prev_inflight) ||
+                                      (sacked_bytes_ > prev_sacked) ||
                                       (peer_wnd_ > prev_peer_wnd);
         if (readable_changed || writable_changed) {
             *out_event_cb = event_cb_;
@@ -237,6 +239,11 @@ void UserSpaceStack::TcpConn::handle_ack_locked(
     if (seq_gt(seg.ack, snd_una_)) {
         snd_una_ = seg.ack;
         bool sampled_rtt = false;
+        double rtt_sample_ms = 0.0;
+        size_t total_acked_bytes = 0;
+        bool has_cc_sample = false;
+        uint64_t cc_sample_delivered = 0;
+        Time cc_sample_time{};
         while (!tx_unacked_.empty()) {
             auto& front = tx_unacked_.front();
             uint32_t end_seq = front.seq + static_cast<uint32_t>(front.seq_len());
@@ -247,15 +254,35 @@ void UserSpaceStack::TcpConn::handle_ack_locked(
                     auto sample = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       now - front.sent_at)
                                       .count();
-                    update_rtt_locked(static_cast<double>(std::max<int64_t>(1, sample)));
+                    rtt_sample_ms = static_cast<double>(std::max<int64_t>(1, sample));
+                    update_rtt_locked(rtt_sample_ms);
                     sampled_rtt = true;
                 }
+                if (front.retries == 0) {
+                    has_cc_sample = true;
+                    cc_sample_delivered = front.delivered_at_send;
+                    cc_sample_time = front.delivered_time_at_send;
+                }
                 size_t plen = front.payload_len();
+                if (front.sacked) {
+                    sacked_bytes_ = (sacked_bytes_ >= plen) ? (sacked_bytes_ - plen) : 0;
+                }
+                total_acked_bytes += plen;
                 in_flight_bytes_ = (in_flight_bytes_ >= plen) ? (in_flight_bytes_ - plen) : 0;
                 tx_unacked_.pop_front();
             } else if (seq_gt(snd_una_, front.seq) && front.payload_len() > 0) {
                 size_t acked = static_cast<size_t>(snd_una_ - front.seq);
                 if (acked < front.payload_len()) {
+                    if (front.sacked) {
+                        const size_t old_plen = front.payload_len();
+                        sacked_bytes_ = (sacked_bytes_ >= old_plen) ? (sacked_bytes_ - old_plen) : 0;
+                    }
+                    if (front.retries == 0) {
+                        has_cc_sample = true;
+                        cc_sample_delivered = front.delivered_at_send;
+                        cc_sample_time = front.delivered_time_at_send;
+                    }
+                    total_acked_bytes += acked;
                     front.offset += acked;
                     front.seq = snd_una_;
                     front.sacked = false;
@@ -267,6 +294,13 @@ void UserSpaceStack::TcpConn::handle_ack_locked(
             } else {
                 break;
             }
+        }
+        if (tx_unacked_.empty()) {
+            sacked_bytes_ = 0;
+        }
+        if (cc_enabled() && total_acked_bytes > 0) {
+            cc_on_ack_locked(now, total_acked_bytes, has_cc_sample,
+                             cc_sample_delivered, cc_sample_time, rtt_sample_ms);
         }
         if (tx_unacked_.empty()) {
             zero_wnd_active_ = false;
@@ -288,7 +322,7 @@ void UserSpaceStack::TcpConn::handle_ack_locked(
                 // RFC 6582 / RFC 6675 Partial ACK: advance retransmission to remaining
                 // missing head and any newly exposed SACK holes.
                 dup_ack_count_ = 0;
-                retransmit_missing_locked(now, highest_sacked, /*max_burst=*/4,
+                retransmit_missing_locked(now, highest_sacked, /*max_burst=*/16,
                                           /*allow_retried_head=*/false, out_pkts);
             }
         } else {
@@ -323,10 +357,10 @@ void UserSpaceStack::TcpConn::handle_ack_locked(
         if (!in_fast_recovery_ && (dup_ack_count_ >= 3 || sack_proves_loss)) {
             in_fast_recovery_ = true;
             recover_seq_ = snd_nxt_;
-            retransmit_missing_locked(now, highest_sacked, /*max_burst=*/4,
+            retransmit_missing_locked(now, highest_sacked, /*max_burst=*/16,
                                       /*allow_retried_head=*/true, out_pkts);
         } else if (in_fast_recovery_ && (newly_sacked || is_pure_dup_ack)) {
-            retransmit_missing_locked(now, highest_sacked, /*max_burst=*/2,
+            retransmit_missing_locked(now, highest_sacked, /*max_burst=*/8,
                                       /*allow_retried_head=*/false, out_pkts);
         }
     }
@@ -504,6 +538,20 @@ void UserSpaceStack::TcpConn::insert_ooo_locked(uint32_t seg_seq, const uint8_t*
         ooo_bytes_ += keep;
         ooo_segs_.insert(ooo_segs_.begin() + static_cast<std::ptrdiff_t>(insert_at),
                          std::move(ooo));
+    } else if (last == first + 1 && seq_ge(in_left, ooo_segs_[first].seq)) {
+        // O(1) amortized fast path: append / extend tail of an existing contiguous OOO block
+        // instead of allocating and copying the entire block on every out-of-order segment.
+        auto& ex = ooo_segs_[first];
+        const uint32_t ex_right = ex.seq + static_cast<uint32_t>(ex.payload.size());
+        if (seq_gt(in_right, ex_right)) {
+            const size_t skip = static_cast<size_t>(ex_right - in_left);
+            const size_t add = keep - skip;
+            ex.payload.insert(ex.payload.end(), pay + skip, pay + keep);
+            ooo_bytes_ += add;
+            if (keep_fin) ex.has_fin = true;
+        } else if (in_right == ex_right && keep_fin) {
+            ex.has_fin = true;
+        }
     } else {
         const uint32_t merged_left =
             seq_lt(ooo_segs_[first].seq, in_left) ? ooo_segs_[first].seq : in_left;
@@ -656,6 +704,7 @@ uint32_t UserSpaceStack::TcpConn::apply_sack_blocks_locked(
             if (seq_ge(tx.seq, blk.left) && seq_le(tx_end, blk.right)) {
                 if (!tx.sacked) {
                     tx.sacked = true;
+                    sacked_bytes_ += plen;
                     if (newly_sacked) *newly_sacked = true;
                 }
                 break;

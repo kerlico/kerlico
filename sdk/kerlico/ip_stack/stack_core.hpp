@@ -108,6 +108,7 @@ struct UserSpaceStack::StackCore {
 
     std::atomic<uint16_t> mtu{1420};
     std::atomic<uint16_t> next_ip_id{1};
+    std::atomic<bool> congestion_control{false};
     std::atomic<bool> closed{false};
     const bool has_new_flow_handler{false};
 

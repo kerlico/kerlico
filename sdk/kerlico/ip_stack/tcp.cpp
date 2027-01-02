@@ -238,11 +238,11 @@ size_t UserSpaceStack::TcpConn::tx_segment_capacity_bytes_locked() const {
 }
 
 size_t UserSpaceStack::TcpConn::available_locked() const {
-    const size_t limit = send_budget_locked();
-    if (fin_queued_ || in_flight_bytes_ >= limit) return 0;
+    const size_t rem = send_remaining_locked();
+    if (fin_queued_ || rem == 0) return 0;
     const size_t seg_cap = tx_segment_capacity_bytes_locked();
     if (seg_cap == 0) return 0;
-    const size_t avail = std::min(limit - in_flight_bytes_, seg_cap);
+    const size_t avail = std::min(rem, seg_cap);
     // With no outstanding ACK, allow a short advertised window or one persist byte.
     if (avail < effective_mss_locked() && in_flight_bytes_) return 0;
     return std::min<size_t>(avail, kReactorReadQuantum);
@@ -526,12 +526,21 @@ size_t UserSpaceStack::TcpConn::stage_locked(
         persist_rto_ms_ = kInitialPersistMs;
     }
     const size_t eff_mss = effective_mss_locked();
-    while (sent < length && in_flight_bytes_ < send_budget_locked()) {
+    const bool use_cc = cc_enabled();
+    if (use_cc) {
+        cc_ensure_init_locked(now);
+        cc_refill_pacing_locked(now);
+    }
+    while (sent < length && send_remaining_locked() > 0) {
         if (max_packets > 0 && batch.size() >= max_packets) break;
+        if (use_cc && cc_pacing_tokens_ < static_cast<double>(eff_mss) && in_flight_bytes_ > 0) {
+            cc_pacing_throttled_ = true;
+            break;
+        }
         const bool coalesce = can_coalesce_tail_locked();
         if (!coalesce && tx_unacked_.size() >= kMaxTxSegments) break;
 
-        size_t budget = send_budget_locked() - in_flight_bytes_;
+        size_t budget = send_remaining_locked();
         size_t chunk = std::min({length - sent,
                                  eff_mss,
                                  budget});
@@ -544,6 +553,10 @@ size_t UserSpaceStack::TcpConn::stage_locked(
         const uint32_t wire_seq = snd_nxt_;
         snd_nxt_ += static_cast<uint32_t>(chunk);
         in_flight_bytes_ += chunk;
+        if (use_cc) {
+            cc_pacing_tokens_ = std::max(0.0, cc_pacing_tokens_ - static_cast<double>(chunk));
+            cc_pacing_throttled_ = false;
+        }
 
         batch.push_back({data + sent, wire_seq, rcv_nxt_, uint16_t(chunk),
                          advertise_rcv_window_locked()});
@@ -558,6 +571,8 @@ size_t UserSpaceStack::TcpConn::stage_locked(
             }
             tail.payload.insert(tail.payload.end(), data + sent, data + sent + chunk);
             tail.sent_at = now;
+            tail.delivered_at_send = cc_delivered_;
+            tail.delivered_time_at_send = (cc_delivered_ > 0) ? cc_delivered_time_ : now;
             tail.rto_ms = rto_ms_;
             tail.coalesced = true;
         } else {
@@ -566,6 +581,8 @@ size_t UserSpaceStack::TcpConn::stage_locked(
             seg.flags = kTcpPsh | kTcpAck;
             seg.payload.assign(data + sent, data + sent + chunk);
             seg.sent_at = now;
+            seg.delivered_at_send = cc_delivered_;
+            seg.delivered_time_at_send = (cc_delivered_ > 0) ? cc_delivered_time_ : now;
             seg.rto_ms = rto_ms_;
             seg.retries = 0;
             tx_unacked_.push_back(std::move(seg));
@@ -594,7 +611,7 @@ size_t UserSpaceStack::TcpConn::write(const uint8_t* data, size_t length) {
                     return true;
                 }
                 if (state_ != State::Established && state_ != State::CloseWait) return false;
-                return in_flight_bytes_ < send_budget_locked() &&
+                return send_remaining_locked() > 0 &&
                        tx_segment_capacity_bytes_locked() > 0;
             });
             if (aborted_ || fin_queued_ || state_ == State::Closed || core_->is_closed()) {
@@ -807,14 +824,32 @@ bool UserSpaceStack::TcpConn::on_tick(
             if (idx == 0) {
                 // RFC 2018 §5.1: clear SACK scoreboard on RTO in case peer reneged.
                 for (auto& s : tx_unacked_) s.sacked = false;
+                sacked_bytes_ = 0;
                 in_fast_recovery_ = false;
                 dup_ack_count_ = 0;
+                if (cc_enabled()) {
+                    cc_on_rto_locked(now);
+                }
             }
             ++seg.retries;
             seg.rto_ms = std::min<uint32_t>(seg.rto_ms * 2, kMaxRtoMs);
             seg.sent_at = now;
             out_pkts.push_back(build_data_packet_locked(seg));
-            if (++resent >= 8) break;
+            if (++resent >= 16) break;
+        }
+    }
+
+    // Wake paced writers once token-bucket pacing permits another burst.
+    if (cc_enabled() && cc_pacing_throttled_ && !fin_queued_ &&
+        (state_ == State::Established || state_ == State::CloseWait) &&
+        send_remaining_locked() > 0) {
+        cc_refill_pacing_locked(now);
+        if (cc_pacing_tokens_ >= static_cast<double>(effective_mss_locked())) {
+            cc_pacing_throttled_ = false;
+            if (out_event_cb && event_cb_) {
+                *out_event_cb = event_cb_;
+            }
+            write_cv_.notify_all();
         }
     }
     return false;
@@ -890,6 +925,152 @@ size_t UserSpaceStack::TcpConn::send_budget_locked() const {
     return std::min<size_t>(kMaxSndBuffer, wnd);
 }
 
+size_t UserSpaceStack::TcpConn::send_remaining_locked() const {
+    const size_t wnd_limit = send_budget_locked();
+    if (in_flight_bytes_ >= wnd_limit) return 0;
+    size_t rem = wnd_limit - in_flight_bytes_;
+    if (cc_enabled()) {
+        const size_t eff_cwnd =
+            cc_inited_ ? cc_cwnd_ : std::max<size_t>(32u * effective_mss_locked(), 32768u);
+        // RFC 6675 pipe excludes SACKed bytes already buffered at the receiver.
+        const size_t pipe =
+            (in_flight_bytes_ > sacked_bytes_) ? (in_flight_bytes_ - sacked_bytes_) : 0u;
+        if (pipe >= eff_cwnd) return 0;
+        rem = std::min(rem, eff_cwnd - pipe);
+    }
+    return rem;
+}
+
+void UserSpaceStack::TcpConn::cc_ensure_init_locked(Time now) {
+    if (cc_inited_) return;
+    cc_inited_ = true;
+    const size_t eff_mss = effective_mss_locked();
+    cc_cwnd_ = std::clamp<size_t>(32u * eff_mss, 16u * eff_mss, kMaxSndBuffer);
+    cc_min_rtt_ms_ = has_rtt_ ? std::max(1.0, srtt_ms_) : 50.0;
+    cc_min_rtt_stamp_ = now;
+    cc_delivered_time_ = now;
+    cc_cycle_stamp_ = now;
+    cc_last_refill_ = now;
+    cc_btlbw_ring_.fill(0.0);
+    const double init_bw = static_cast<double>(cc_cwnd_) / (cc_min_rtt_ms_ / 1000.0);
+    cc_btlbw_bps_ = init_bw;
+    cc_pacing_rate_bps_ = std::max(128.0 * 1024.0, init_bw * 2.89);
+    cc_pacing_tokens_ = static_cast<double>(cc_cwnd_);
+}
+
+void UserSpaceStack::TcpConn::cc_refill_pacing_locked(Time now) {
+    if (!cc_inited_) cc_ensure_init_locked(now);
+    const double dt = std::chrono::duration<double>(now - cc_last_refill_).count();
+    cc_last_refill_ = now;
+    if (dt <= 0.0) return;
+    const size_t eff_mss = effective_mss_locked();
+    const double max_burst = std::max<double>(
+        static_cast<double>(32u * eff_mss),
+        std::min<double>(static_cast<double>(cc_cwnd_), cc_pacing_rate_bps_ * 0.010));
+    cc_pacing_tokens_ = std::min(max_burst, cc_pacing_tokens_ + dt * cc_pacing_rate_bps_);
+}
+
+void UserSpaceStack::TcpConn::cc_on_ack_locked(Time now,
+                                               size_t acked_bytes,
+                                               bool has_sample,
+                                               uint64_t sample_delivered,
+                                               Time sample_time,
+                                               double rtt_sample_ms) {
+    if (acked_bytes == 0) return;
+    cc_ensure_init_locked(now);
+    const size_t eff_mss = effective_mss_locked();
+
+    cc_delivered_ += acked_bytes;
+    cc_delivered_time_ = now;
+
+    if (rtt_sample_ms >= 1.0) {
+        const bool min_expired = (now - cc_min_rtt_stamp_) >= std::chrono::seconds(10);
+        if (rtt_sample_ms <= cc_min_rtt_ms_ || min_expired) {
+            cc_min_rtt_ms_ = rtt_sample_ms;
+            cc_min_rtt_stamp_ = now;
+        }
+    }
+
+    bool round_advanced = false;
+    if (has_sample) {
+        if (sample_delivered > 0 && sample_delivered >= cc_next_round_delivered_) {
+            cc_next_round_delivered_ = cc_delivered_;
+            ++cc_round_;
+            round_advanced = true;
+            cc_btlbw_ring_[cc_round_ % cc_btlbw_ring_.size()] = 0.0;
+        } else if (cc_next_round_delivered_ == 0 && cc_delivered_ > 0) {
+            cc_next_round_delivered_ = cc_delivered_;
+        }
+        if (cc_delivered_ > sample_delivered) {
+            const double raw_dt = std::chrono::duration<double>(now - sample_time).count();
+            const double min_rtt_sec = std::max(0.001, cc_min_rtt_ms_ / 1000.0);
+            const double dt = std::max(raw_dt, min_rtt_sec * 0.5);
+            const double rate = static_cast<double>(cc_delivered_ - sample_delivered) / dt;
+            const size_t slot = static_cast<size_t>(cc_round_ % cc_btlbw_ring_.size());
+            if (rate > cc_btlbw_ring_[slot]) cc_btlbw_ring_[slot] = rate;
+            double best = 0.0;
+            for (double v : cc_btlbw_ring_) {
+                if (v > best) best = v;
+            }
+            if (best > 0.0) cc_btlbw_bps_ = best;
+        }
+    }
+
+    if (cc_startup_) {
+        if (round_advanced && cc_round_ >= 2) {
+            if (cc_btlbw_bps_ >= cc_full_bw_ * 1.25) {
+                cc_full_bw_ = cc_btlbw_bps_;
+                cc_full_bw_cnt_ = 0;
+            } else if (++cc_full_bw_cnt_ >= 3) {
+                cc_startup_ = false;
+                cc_cycle_idx_ = 0;
+                cc_cycle_stamp_ = now;
+            }
+        }
+    } else {
+        const auto cycle_dur = std::chrono::milliseconds(
+            std::max<int64_t>(5, static_cast<int64_t>(cc_min_rtt_ms_)));
+        if ((now - cc_cycle_stamp_) >= cycle_dur) {
+            cc_cycle_idx_ = (cc_cycle_idx_ + 1u) % 8u;
+            cc_cycle_stamp_ = now;
+        }
+    }
+
+    static constexpr double kProbeBwGains[8] = {1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    const double min_rtt_sec = std::max(0.001, cc_min_rtt_ms_ / 1000.0);
+    const double bdp = cc_btlbw_bps_ * min_rtt_sec;
+    const double pacing_gain = cc_startup_ ? 2.89 : kProbeBwGains[cc_cycle_idx_];
+    const double target_cwnd = std::max(bdp * 2.0, static_cast<double>(32u * eff_mss));
+
+    if (cc_startup_) {
+        const size_t grown = std::min<size_t>(kMaxSndBuffer, cc_cwnd_ + acked_bytes);
+        cc_cwnd_ = std::clamp<size_t>(
+            std::max<size_t>(grown, static_cast<size_t>(target_cwnd)),
+            32u * eff_mss, kMaxSndBuffer);
+    } else {
+        cc_cwnd_ = std::clamp<size_t>(
+            static_cast<size_t>(target_cwnd), 32u * eff_mss, kMaxSndBuffer);
+    }
+
+    const double floor_rate = static_cast<double>(cc_cwnd_) / min_rtt_sec;
+    cc_pacing_rate_bps_ = std::max(128.0 * 1024.0,
+                                   std::max(cc_btlbw_bps_ * pacing_gain,
+                                            cc_startup_ ? floor_rate * 2.0 : 0.0));
+}
+
+void UserSpaceStack::TcpConn::cc_on_rto_locked(Time now) {
+    cc_ensure_init_locked(now);
+    const size_t eff_mss = effective_mss_locked();
+    cc_startup_ = false;
+    cc_cycle_idx_ = 1;  // Drain phase (0.75x) after RTO.
+    cc_cycle_stamp_ = now;
+    cc_cwnd_ = std::max<size_t>(16u * eff_mss, cc_cwnd_ / 2u);
+    const double min_rtt_sec = std::max(0.001, cc_min_rtt_ms_ / 1000.0);
+    cc_pacing_rate_bps_ = std::max(128.0 * 1024.0,
+                                   static_cast<double>(cc_cwnd_) / min_rtt_sec * 0.75);
+    cc_pacing_tokens_ = std::min(cc_pacing_tokens_, static_cast<double>(8u * eff_mss));
+}
+
 void UserSpaceStack::TcpConn::clear_ooo_locked() {
     std::vector<OooSeg>().swap(ooo_segs_);
     ooo_bytes_ = 0;
@@ -902,6 +1083,7 @@ void UserSpaceStack::TcpConn::enter_timewait_locked(std::chrono::steady_clock::t
     clear_ooo_locked();
     std::deque<TxSeg>().swap(tx_unacked_);
     in_flight_bytes_ = 0;
+    sacked_bytes_ = 0;
     zero_wnd_active_ = false;
     if (rcv_buf_.empty()) {
         rcv_buf_.release();
@@ -917,6 +1099,7 @@ void UserSpaceStack::TcpConn::enter_closed_cleanly_locked(std::chrono::steady_cl
     clear_ooo_locked();
     std::deque<TxSeg>().swap(tx_unacked_);
     in_flight_bytes_ = 0;
+    sacked_bytes_ = 0;
     zero_wnd_active_ = false;
     if (rcv_buf_.empty()) {
         rcv_buf_.release();

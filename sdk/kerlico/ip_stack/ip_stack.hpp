@@ -193,6 +193,8 @@ public:
 
     void set_mtu(uint16_t mtu);
     uint16_t mtu() const;
+    void set_congestion_control(bool enabled);
+    bool congestion_control() const;
 
     // Borrows the decrypted packet for this call. Packet and new-flow
     // callbacks may run synchronously and may close the stack.

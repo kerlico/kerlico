@@ -618,3 +618,19 @@ macOS arm64 路径不含 Linux `io_uring` 的 `PBUF_RING` 或 eBPF `SOCKHASH`。
 | `rfc-hk -> contabo-fr`（`~240 ms`） | `P=1` / `P=4` | `138.4` / `297.8 Mbit/s`（首秒 `1.0` / `7.3`，RTT `627 ms`） | `145.9` / `325.2 Mbit/s`（首秒 `10.5` / `37.7`，RTT `254 ms`） | 4 流 `+9.2%`（超过 4 流裸公网 `304 Mbit/s`），首秒爬坡 `5.2–10.5x`，RTT `-59%` |
 | `bwg-lax -> contabo-fr -> rfc-hk`（两跳） | `P=1` / `P=4` | `45.9` / `181.8 Mbit/s`（首秒 `1.0` / `4.2`，RTT `451 / 761 ms`） | `128.6` / `196.5–218.5 Mbit/s`（首秒 `14.7` / `64.0`，RTT `150 / 172 ms`） | 单流 `2.80x`，首秒爬坡 `14.7–15.2x`，RTT `-67..-77%` |
 | `rfc-hk -> contabo-fr -> bwg-lax`（两跳） | `P=1` / `P=4` | `85.0` / `110.2 Mbit/s`（首秒 `1.0` / `4.2`，RTT `396 / 1257 ms`） | `173.5` / `184.1–266.2 Mbit/s`（首秒 `11.5` / `76.5`，RTT `255 / 223 ms`） | 单流 `2.04x`（达单跳裸公网 `176.9 Mbit/s` 的 `98%`），4 流 `1.67–2.42x`，首秒爬坡 `11.5–18.2x` |
+
+### 7.13 WireGuard UDP `PeerLink`、`O(1)` 乱序重组与 BBR 平滑限速 `TransitTcpPep`
+
+实现见 `protocols/wireguard/src/peer_link.cpp`、`protocols/wireguard/src/udp_io.cpp`、`sdk/kerlico/ip_stack/tcp.cpp`、`sdk/kerlico/ip_stack/tcp_receive.cpp` 和 `sdk/kerlico/bgp/transit_pep.cpp`。
+
+1. **标准 WireGuard UDP `PeerLink`（`recvmmsg` / `sendmmsg`、`16 MiB` 套接字缓冲）。** `WgPeerLink` 直接以标准类型 4 `Noise_IKpsk2` 传输数据报承载 L3 覆盖网络报文（`16 MiB` UDP 缓冲、每波 `64` 包 `recvmmsg`、`PeerLinkTxWave` 驱动的 `64 KiB` `TxBatch` `sendmmsg` 批量发送与锁外 AEAD 加密），带内 BGP 通道运行在隧道内链路本地 TCP 会话（`169.254.254.{1,2}:179`）上，常规换钥不引起 BGP 震荡。
+2. **`O(1)` 均摊乱序尾追加（`8 MiB` 上限）与 `UserSpaceStack` BBR 平滑限速。** 在有随机丢包的公网 UDP 链路上，单个丢包会形成数 MiB 的连续乱序窗口。将 `insert_ooo_locked` 的全缓冲重分配改为 `O(1)` 均摊尾追加，并将 `kMaxOooBytes` 扩至 `8 MiB`（`kMaxOooSegments = 512`），消除接收线程的二次方拷贝阻塞。在 `TransitTcpPep` 上启用 `UserSpaceStack::set_congestion_control(true)`，提供交付速率估算、RFC 6675 SACK `pipe` 扣减与令牌桶平滑发包（活跃期 `2 ms` 调度周期）。
+
+在 `bwg-lax <-> contabo-fr <-> rfc-hk` 上的跨洋 WireGuard UDP 隔离实测（`MTU 1420`、`initcwnd 32`、8 s TCP、Linux `bbr + fq`，170 万包 `txQdrops = 0`）：
+
+| 跨洋路径 | 负载 | 裸公网 | Nitrogen TCP `v2.2.3`（`MTU 4000`、`streams 8`、PEP） | WireGuard UDP `PeerLink`（`MTU 1420`、无 PEP） |
+|---|---|---|---|---|
+| `bwg-lax -> contabo-fr`（`~163 ms`） | `P=1` / `P=4` | `325.2` / `413.0 Mbit/s` | `201.6` / `371.8 Mbit/s`（RTT `707 / 295 ms`） | `268.8` / `374.4 Mbit/s`（首秒 `22.0` / `88.1`，RTT `163 / 205 ms`） |
+| `contabo-fr -> bwg-lax`（`~165 ms`） | `P=1` / `P=4` | — | `~288` / `404 Mbit/s` | `374.5` / `390.7 Mbit/s`（单流 `0` 重传，RTT `165 ms`） |
+| `rfc-hk -> contabo-fr`（`~251 ms`） | `P=1` / `P=4` | `176.9` / `304.1 Mbit/s` | `145.9` / `337.4 Mbit/s`（RTT `254 / 572 ms`） | `211.9` / `319.3 Mbit/s`（RTT `251 / 258 ms`） |
+| `contabo-fr -> rfc-hk`（`~252 ms`） | `P=1` / `P=4` | — | `~142` / `302 Mbit/s` | `151.4` / `197.8 Mbit/s`（单流 `0` 重传，4 流受轻度运营商 UDP 限速） |

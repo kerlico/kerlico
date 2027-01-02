@@ -441,6 +441,14 @@ uint16_t UserSpaceStack::mtu() const {
     return core_->mtu.load(std::memory_order_relaxed);
 }
 
+void UserSpaceStack::set_congestion_control(bool enabled) {
+    core_->congestion_control.store(enabled, std::memory_order_relaxed);
+}
+
+bool UserSpaceStack::congestion_control() const {
+    return core_->congestion_control.load(std::memory_order_relaxed);
+}
+
 size_t UserSpaceStack::active_tcp_count() const {
     auto core = core_;
     std::lock_guard<std::mutex> lock(core->mutex);
