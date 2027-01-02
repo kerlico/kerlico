@@ -73,6 +73,7 @@ bool extract_transit_tcp_meta(std::span<const uint8_t> pkt,
 TransitTcpPep::TransitTcpPep(TransitTcpPepConfig config, uint16_t initial_mtu, EmitPacketFn emit_fn)
     : emit_fn_(std::move(emit_fn)),
       enabled_(config.enabled),
+      only_on_transport_mismatch_(config.only_on_transport_mismatch),
       config_(std::move(config)) {
     const uint16_t mtu = (initial_mtu >= 1280 && initial_mtu <= 9000) ? initial_mtu : 1360;
     client_stack_ = std::make_unique<ip_stack::UserSpaceStack>(
@@ -130,6 +131,7 @@ void TransitTcpPep::stop() {
         }
         by_id_.clear();
         by_key_.clear();
+        active_sessions_.store(0, std::memory_order_release);
     }
     for (auto& sess : all) {
         sess->closed.store(true, std::memory_order_release);
@@ -155,6 +157,8 @@ void TransitTcpPep::update_config(TransitTcpPepConfig next) {
         std::lock_guard<std::mutex> lock(mu_);
         config_ = std::move(next);
         enabled_.store(config_.enabled, std::memory_order_release);
+        only_on_transport_mismatch_.store(config_.only_on_transport_mismatch,
+                                          std::memory_order_release);
     }
 }
 
@@ -183,7 +187,8 @@ bool TransitTcpPep::on_transit_packet(std::span<const uint8_t> pkt,
                                       const ip_stack::IpAddr& src_ip,
                                       const ip_stack::IpAddr& dst_ip,
                                       uint16_t ingress_mtu,
-                                      uint16_t egress_mtu) {
+                                      uint16_t egress_mtu,
+                                      bool transport_mismatch) {
     if (stopped_.load(std::memory_order_acquire)) return false;
 
     ParsedTransitTcpMeta meta{};
@@ -211,7 +216,9 @@ bool TransitTcpPep::on_transit_packet(std::span<const uint8_t> pkt,
             const bool pure_syn =
                 ((meta.flags & (kTcpSynFlag | kTcpAckFlag | kTcpRstFlag | kTcpFinFlag)) ==
                  kTcpSynFlag);
-            if (!pure_syn || !matches_policy_locked(src_ip, meta.src_port, dst_ip, meta.dst_port)) {
+            if (!pure_syn ||
+                (config_.only_on_transport_mismatch && !transport_mismatch) ||
+                !matches_policy_locked(src_ip, meta.src_port, dst_ip, meta.dst_port)) {
                 return false;
             }
             if (by_key_.size() >= config_.max_sessions) {
@@ -230,6 +237,7 @@ bool TransitTcpPep::on_transit_packet(std::span<const uint8_t> pkt,
             idle_sec = config_.idle_timeout_sec;
             by_key_.emplace(fwd_key, sess);
             by_id_.emplace(new_id, sess);
+            active_sessions_.store(by_id_.size(), std::memory_order_release);
             is_new_syn = true;
         }
     }
@@ -585,6 +593,7 @@ void TransitTcpPep::erase_session_by_id(uint64_t session_id) {
         by_key_.erase(kit);
     }
     by_id_.erase(it);
+    active_sessions_.store(by_id_.size(), std::memory_order_release);
 }
 
 void TransitTcpPep::tick_loop() {

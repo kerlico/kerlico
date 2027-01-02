@@ -322,6 +322,132 @@ bool should_suppress_icmp_error(std::span<const uint8_t> pkt,
     return false;
 }
 
+inline uint16_t rfc1624_update_u16(uint16_t hc, uint16_t old_val, uint16_t new_val) noexcept {
+    uint32_t sum = static_cast<uint32_t>(static_cast<uint16_t>(~hc)) +
+                   static_cast<uint32_t>(static_cast<uint16_t>(~old_val)) +
+                   static_cast<uint32_t>(new_val);
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return static_cast<uint16_t>(~sum & 0xFFFFu);
+}
+
+// Clamps the TCP MSS option (Kind 2, Len 4) on non-fragmented IPv4/IPv6 SYN and
+// SYN|ACK packets in place when the advertised MSS exceeds the egress path MTU,
+// updating the TCP checksum incrementally per RFC 1624. Returns true if modified.
+bool clamp_tcp_syn_mss_in_place(uint8_t* pkt, size_t pkt_len, uint16_t egress_mtu) noexcept {
+    if (pkt_len < 44 || egress_mtu < 68) return false;
+    const uint8_t ver = pkt[0] >> 4;
+    size_t l4_off = 0;
+    size_t overhead = 0;
+    if (ver == 4) {
+        const size_t ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
+        if (ihl < 20 || ihl + 24 > pkt_len) return false;
+        if (pkt[9] != kProtoTcp) return false;
+        if ((read_be16(pkt + 6) & 0x3FFFu) != 0) return false;  // Fragmented IPv4
+        l4_off = ihl;
+        overhead = ihl + 20;
+    } else if (ver == 6) {
+        if (pkt_len < 64) return false;
+        if (pkt[6] != kProtoTcp) return false;  // Plain IPv6 TCP header
+        l4_off = 40;
+        overhead = 60;
+    } else {
+        return false;
+    }
+
+    if (egress_mtu <= overhead + 68) return false;
+    const uint16_t max_mss = static_cast<uint16_t>(egress_mtu - overhead);
+
+    uint8_t* tcp = pkt + l4_off;
+    const uint8_t flags = tcp[13];
+    if ((flags & 0x02u) == 0 || (flags & 0x04u) != 0) return false;  // Require SYN, no RST
+
+    const size_t data_off = static_cast<size_t>((tcp[12] >> 4) & 0x0Fu) * 4;
+    if (data_off < 24 || l4_off + data_off > pkt_len) return false;
+
+    size_t opt_off = 20;
+    while (opt_off < data_off) {
+        const uint8_t kind = tcp[opt_off];
+        if (kind == 0) break;  // EOL
+        if (kind == 1) {       // NOP
+            ++opt_off;
+            continue;
+        }
+        if (opt_off + 1 >= data_off) break;
+        const uint8_t len = tcp[opt_off + 1];
+        if (len < 2 || opt_off + len > data_off) break;
+        if (kind == 2 && len == 4) {
+            const uint16_t old_mss = read_be16(tcp + opt_off + 2);
+            if (old_mss <= max_mss) return false;
+            uint16_t csum = read_be16(tcp + 16);
+            if ((opt_off & 1u) == 0) {
+                write_be16(tcp + opt_off + 2, max_mss);
+                csum = rfc1624_update_u16(csum, old_mss, max_mss);
+            } else {
+                // Odd option offset: `opt_off + 2` spans two 16-bit aligned words.
+                // Since `data_off` is a multiple of 4 and `opt_off + 4 <= data_off` with
+                // odd `opt_off`, `opt_off + 4 < data_off` is guaranteed.
+                const uint16_t old_w0 = read_be16(tcp + opt_off + 1);
+                const uint16_t old_w1 = read_be16(tcp + opt_off + 3);
+                write_be16(tcp + opt_off + 2, max_mss);
+                const uint16_t new_w0 = read_be16(tcp + opt_off + 1);
+                const uint16_t new_w1 = read_be16(tcp + opt_off + 3);
+                csum = rfc1624_update_u16(csum, old_w0, new_w0);
+                csum = rfc1624_update_u16(csum, old_w1, new_w1);
+            }
+            write_be16(tcp + 16, csum);
+            return true;
+        }
+        opt_off += len;
+    }
+    return false;
+}
+
+bool needs_tcp_syn_mss_clamp(std::span<const uint8_t> pkt, uint16_t egress_mtu) noexcept {
+    if (pkt.size() < 44 || egress_mtu < 68) return false;
+    const uint8_t ver = pkt[0] >> 4;
+    size_t l4_off = 0;
+    size_t overhead = 0;
+    if (ver == 4) {
+        const size_t ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
+        if (ihl < 20 || ihl + 24 > pkt.size() || pkt[9] != kProtoTcp) return false;
+        if ((read_be16(pkt.data() + 6) & 0x3FFFu) != 0) return false;
+        l4_off = ihl;
+        overhead = ihl + 20;
+    } else if (ver == 6) {
+        if (pkt.size() < 64 || pkt[6] != kProtoTcp) return false;
+        l4_off = 40;
+        overhead = 60;
+    } else {
+        return false;
+    }
+    if (egress_mtu <= overhead + 68) return false;
+    const uint8_t* tcp = pkt.data() + l4_off;
+    const uint8_t flags = tcp[13];
+    if ((flags & 0x02u) == 0 || (flags & 0x04u) != 0) return false;
+    const size_t data_off = static_cast<size_t>((tcp[12] >> 4) & 0x0Fu) * 4;
+    if (data_off < 24 || l4_off + data_off > pkt.size()) return false;
+    const uint16_t max_mss = static_cast<uint16_t>(egress_mtu - overhead);
+    size_t opt_off = 20;
+    while (opt_off < data_off) {
+        const uint8_t kind = tcp[opt_off];
+        if (kind == 0) break;
+        if (kind == 1) {
+            ++opt_off;
+            continue;
+        }
+        if (opt_off + 1 >= data_off) break;
+        const uint8_t len = tcp[opt_off + 1];
+        if (len < 2 || opt_off + len > data_off) break;
+        if (kind == 2 && len == 4) {
+            return read_be16(tcp + opt_off + 2) > max_mss;
+        }
+        opt_off += len;
+    }
+    return false;
+}
+
 }  // namespace
 
 void PrefixTrie::insert(const ip_stack::IpCidr& raw_cidr, int32_t entry_index) {
@@ -465,6 +591,12 @@ const FibRouteEntry* FibSnapshot::lookup(const ip_stack::IpAddr& dst) const noex
                                     : v6_trie_.longest_prefix_match(dst);
     if (idx < 0 || static_cast<size_t>(idx) >= entries_.size()) return nullptr;
     return &entries_[static_cast<size_t>(idx)];
+}
+
+const NeighborIngressPolicy* FibSnapshot::neighbor_ingress(
+    const std::string& neighbor_name) const noexcept {
+    const auto it = neighbor_ingress_.find(neighbor_name);
+    return (it != neighbor_ingress_.end()) ? &it->second : nullptr;
 }
 
 bool FibSnapshot::validate_ingress_source(const std::string& ingress_neighbor,
@@ -843,20 +975,35 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
             pep = transit_pep_;
         }
         if (pep) {
+            const uint32_t flow_hash = compute_flow_hash(pkt);
             uint16_t egress_mtu = 1360;
-            if (auto* pl = select_live_ecmp_peer_link(*route, compute_flow_hash(pkt))) {
+            bool egress_datagram = false;
+            if (auto* pl = select_live_ecmp_peer_link(*route, flow_hash)) {
                 const uint16_t m = pl->effective_mtu();
                 if (m > 0) egress_mtu = m;
+                egress_datagram = pl->is_datagram_transport();
             }
             uint16_t ingress_mtu = egress_mtu;
-            if (const FibRouteEntry* rev = snap.lookup(src_ip);
-                rev != nullptr && rev->disposition == FibDisposition::PeerLink) {
-                if (auto* rpl = select_live_ecmp_peer_link(*rev, compute_flow_hash(pkt))) {
+            bool ingress_datagram = egress_datagram;
+            if (const auto* in_pol = snap.neighbor_ingress(*ingress_neighbor);
+                in_pol != nullptr && in_pol->link_mtu > 0) {
+                ingress_mtu = in_pol->link_mtu;
+                ingress_datagram = in_pol->is_datagram_transport;
+            } else if (const FibRouteEntry* rev = snap.lookup(src_ip);
+                       rev != nullptr && rev->disposition == FibDisposition::PeerLink) {
+                if (auto* rpl = select_live_ecmp_peer_link(*rev, flow_hash)) {
                     const uint16_t m = rpl->effective_mtu();
                     if (m > 0) ingress_mtu = m;
+                    ingress_datagram = rpl->is_datagram_transport();
                 }
             }
-            if (pep->on_transit_packet(pkt, src_ip, dst_ip, ingress_mtu, egress_mtu)) {
+            const bool transport_mismatch = (ingress_datagram != egress_datagram);
+            const bool skip_fast =
+                pep->active_session_count() == 0 &&
+                (!pep->enabled() || (pep->only_on_transport_mismatch() && !transport_mismatch));
+            if (!skip_fast &&
+                pep->on_transit_packet(pkt, src_ip, dst_ip, ingress_mtu, egress_mtu,
+                                       transport_mismatch)) {
                 return;
             }
         }
@@ -941,13 +1088,31 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
     }
 
     if (working_pkt.size() <= egress_mtu) {
+        // Clamp TCP SYN / SYN|ACK MSS options to the egress path MTU so mixed-MTU
+        // links (e.g. 1408 B Fake-TCP WireGuard <-> 4000 B Nitrogen TCP) negotiate
+        // the bottleneck MSS during the handshake without PMTUD blackholes.
+        alignas(8) uint8_t mss_stack_buf[256];
+        std::vector<uint8_t> mss_heap_buf;
+        std::span<const uint8_t> emit_pkt = working_pkt;
+        if (needs_tcp_syn_mss_clamp(working_pkt, egress_mtu)) {
+            uint8_t* dst_buf = mss_stack_buf;
+            if (working_pkt.size() <= sizeof(mss_stack_buf)) {
+                std::memcpy(mss_stack_buf, working_pkt.data(), working_pkt.size());
+            } else {
+                mss_heap_buf.assign(working_pkt.begin(), working_pkt.end());
+                dst_buf = mss_heap_buf.data();
+            }
+            if (clamp_tcp_syn_mss_in_place(dst_buf, working_pkt.size(), egress_mtu)) {
+                emit_pkt = std::span<const uint8_t>(dst_buf, working_pkt.size());
+            }
+        }
         bool sent = false;
         if (peer_link_raw != nullptr) {
-            sent = peer_link_raw->send_ip_packet(working_pkt, peer_flow_hash);
+            sent = peer_link_raw->send_ip_packet(emit_pkt, peer_flow_hash);
         } else if (gw_sink) {
-            sent = gw_sink(working_pkt, route.gateway);
+            sent = gw_sink(emit_pkt, route.gateway);
         } else if (tun) {
-            sent = tun->write_packet(working_pkt);
+            sent = tun->write_packet(emit_pkt);
         }
         if (sent) {
             ok_counter->fetch_add(1, std::memory_order_relaxed);

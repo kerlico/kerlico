@@ -6,6 +6,7 @@
 #include "kerlico/bgp/route_sync.hpp"
 #include "kerlico/bgp/tun.hpp"
 #include "kerlico/ip_stack/ip_stack.hpp"
+#include "kerlico/ip_stack/packet.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -266,6 +267,14 @@ public:
         return mtu_;
     }
 
+    bool is_datagram_transport() const noexcept override {
+        return datagram_transport_.load(std::memory_order_acquire);
+    }
+
+    void set_datagram_transport(bool is_datagram) {
+        datagram_transport_.store(is_datagram, std::memory_order_release);
+    }
+
     void set_effective_mtu(uint16_t new_mtu) {
         std::lock_guard<std::mutex> lock(mutex_);
         mtu_ = new_mtu;
@@ -356,6 +365,7 @@ private:
     StateCallbackFn state_cb_;
     std::atomic<bool> stopped_{false};
     std::atomic<bool> telemetry_enabled_{false};
+    std::atomic<bool> datagram_transport_{false};
     std::atomic<uint32_t> last_flow_hash_{0};
     std::vector<uint32_t> flow_hashes_;
 };
@@ -4306,6 +4316,236 @@ void test_transit_tcp_pep_and_route_metrics() {
     router_b.stop();
 }
 
+void test_mixed_transport_mss_clamping_and_selective_pep() {
+    // 1. Direct FibRouter inline TCP SYN / SYN|ACK MSS clamping (IPv4 even & odd option offset, IPv6).
+    {
+        auto pipe = std::make_shared<DuplexPipeState>();
+        auto egress_link = std::make_shared<MockPeerLink>(pipe, true, /*mtu=*/1408);
+        std::vector<std::vector<uint8_t>> captured;
+        pipe->b_pkt_sink = [&](std::span<const uint8_t> pkt) {
+            captured.emplace_back(pkt.begin(), pkt.end());
+        };
+
+        auto snap = std::make_shared<FibSnapshot>();
+        FibRouteEntry r4;
+        r4.disposition = FibDisposition::PeerLink;
+        r4.prefix = must_cidr("10.210.0.0/16");
+        r4.neighbor_name = "egress";
+        r4.peer_link = egress_link;
+        snap->add_route(r4);
+
+        FibRouteEntry r6;
+        r6.disposition = FibDisposition::PeerLink;
+        r6.prefix = must_cidr("fd00:210::/48");
+        r6.neighbor_name = "egress";
+        r6.peer_link = egress_link;
+        snap->add_route(r6);
+
+        FibRouter fib;
+        fib.publish_snapshot(snap);
+
+        // IPv4 SYN with even MSS option offset (MSS 3960 -> clamped to 1368).
+        const std::vector<uint8_t> opts_even = {2, 4, 0x0F, 0x78, 1, 3, 3, 8};
+        auto syn4_even = ip_stack::build_tcp_ip_packet(
+            must_ip("10.210.1.1"), 40001, must_ip("10.210.2.1"), 443,
+            100, 0, ip_stack::kTcpSyn, 65535, opts_even, nullptr, 0);
+        fib.on_tun_packet(syn4_even);
+        assert(captured.size() == 1);
+        auto ip0 = ip_stack::parse_ip_packet(captured[0].data(), captured[0].size());
+        assert(ip0.has_value());
+        auto parsed0 = ip_stack::parse_tcp_segment(ip0->src, ip0->dst, ip0->l4, ip0->l4_len);
+        assert(parsed0.has_value() && parsed0->mss.has_value() && *parsed0->mss == 1368);
+
+        // IPv4 SYN|ACK with odd MSS option offset (leading NOP + MSS 3960 + NOP + SACK-OK -> 1368).
+        const std::vector<uint8_t> opts_odd = {1, 2, 4, 0x0F, 0x78, 1, 4, 2};
+        auto synack4_odd = ip_stack::build_tcp_ip_packet(
+            must_ip("10.210.1.1"), 443, must_ip("10.210.2.1"), 40001,
+            200, 101, ip_stack::kTcpSyn | ip_stack::kTcpAck, 65535, opts_odd, nullptr, 0);
+        fib.on_tun_packet(synack4_odd);
+        assert(captured.size() == 2);
+        auto ip1 = ip_stack::parse_ip_packet(captured[1].data(), captured[1].size());
+        assert(ip1.has_value());
+        auto parsed1 = ip_stack::parse_tcp_segment(ip1->src, ip1->dst, ip1->l4, ip1->l4_len);
+        assert(parsed1.has_value() && parsed1->mss.has_value() && *parsed1->mss == 1368);
+
+        // IPv6 SYN with MSS 3940 -> clamped to 1408 - 60 = 1348.
+        auto syn6 = ip_stack::build_tcp_ip_packet(
+            must_ip("fd00:210::1"), 40002, must_ip("fd00:210::2"), 443,
+            300, 0, ip_stack::kTcpSyn, 65535, opts_even, nullptr, 0);
+        fib.on_tun_packet(syn6);
+        assert(captured.size() == 3);
+        auto ip2 = ip_stack::parse_ip_packet(captured[2].data(), captured[2].size());
+        assert(ip2.has_value());
+        auto parsed2 = ip_stack::parse_tcp_segment(ip2->src, ip2->dst, ip2->l4, ip2->l4_len);
+        assert(parsed2.has_value() && parsed2->mss.has_value() && *parsed2->mss == 1348);
+
+        egress_link->stop();
+    }
+
+    // 2. TransitTcpPep `onlyOnTransportMismatch`: skip same-transport (datagram <-> datagram),
+    //    intercept mixed-transport (datagram 1408 <-> stream 4000).
+    {
+        auto pipe_ah = std::make_shared<DuplexPipeState>();
+        auto pipe_hb = std::make_shared<DuplexPipeState>();
+        auto a_to_hub = std::make_shared<MockPeerLink>(pipe_ah, true, 1408);
+        auto hub_to_a = std::make_shared<MockPeerLink>(pipe_ah, false, 1408);
+        auto hub_to_b = std::make_shared<MockPeerLink>(pipe_hb, true, 1408);
+        auto b_to_hub = std::make_shared<MockPeerLink>(pipe_hb, false, 1408);
+        a_to_hub->set_datagram_transport(true);
+        hub_to_a->set_datagram_transport(true);
+        hub_to_b->set_datagram_transport(true);
+        b_to_hub->set_datagram_transport(true);
+
+        auto make_cfg = [](uint32_t asn, const char* rid, const char* net,
+                           const std::vector<std::tuple<std::string, uint32_t, std::string>>& nb) {
+            RouterConfig c;
+            c.asn = asn;
+            c.router_id = must_ip(rid);
+            c.networks = {must_cidr(net)};
+            c.tun.enabled = true;
+            c.tun.mtu = 4000;
+            c.tun.addresses = {must_cidr(net)};
+            for (const auto& [name, peer_asn, allow] : nb) {
+                LinkNeighborConfig n;
+                n.link = name;
+                n.remote_asn = peer_asn;
+                n.hold_time_sec = 9;
+                n.keepalive_sec = 3;
+                n.allow_in_prefixes = {PrefixRule(must_cidr(allow.c_str()), 32)};
+                n.allow_out_prefixes = {PrefixRule(must_cidr("10.220.0.0/16"), 32)};
+                c.neighbors.push_back(std::move(n));
+            }
+            return c;
+        };
+
+        RouterConfig cfg_a = make_cfg(65201, "10.220.1.1", "10.220.1.1/32",
+                                      {{"to-hub", 65200, "10.220.0.0/16"}});
+        RouterConfig cfg_hub = make_cfg(65200, "10.220.0.1", "10.220.0.1/32",
+                                        {{"to-a", 65201, "10.220.1.0/24"},
+                                         {"to-b", 65202, "10.220.2.0/24"}});
+        cfg_hub.transit_tcp_pep.enabled = true;
+        cfg_hub.transit_tcp_pep.only_on_transport_mismatch = true;
+        cfg_hub.transit_tcp_pep.prefixes = {PrefixRule(must_cidr("10.220.0.0/16"), 32)};
+        RouterConfig cfg_b = make_cfg(65202, "10.220.2.1", "10.220.2.1/32",
+                                      {{"to-hub", 65200, "10.220.0.0/16"}});
+
+        auto tun_a = std::make_shared<MemoryTunDevice>("tunMixA", 4000);
+        auto tun_hub = std::make_shared<MemoryTunDevice>("tunMixHub", 4000);
+        auto tun_b = std::make_shared<MemoryTunDevice>("tunMixB", 4000);
+        OverlayRouter router_a(cfg_a, OverlayRouter::Options{.custom_tun = tun_a});
+        OverlayRouter router_hub(cfg_hub, OverlayRouter::Options{.custom_tun = tun_hub});
+        OverlayRouter router_b(cfg_b, OverlayRouter::Options{.custom_tun = tun_b});
+
+        std::string err;
+        assert(router_a.add_peer_link("to-hub", a_to_hub, err));
+        assert(router_hub.add_peer_link("to-a", hub_to_a, err));
+        assert(router_hub.add_peer_link("to-b", hub_to_b, err));
+        assert(router_b.add_peer_link("to-hub", b_to_hub, err));
+        assert(router_a.start(err));
+        assert(router_hub.start(err));
+        assert(router_b.start(err));
+
+        assert(wait_until([&] {
+            return router_a.current_fib()->lookup(must_ip("10.220.2.1")) != nullptr &&
+                   router_b.current_fib()->lookup(must_ip("10.220.1.1")) != nullptr;
+        }));
+
+        std::mutex srv_mu;
+        std::condition_variable srv_cv;
+        std::shared_ptr<ip_stack::TunnelStream> accepted_stream;
+
+        auto stack_a = std::make_unique<ip_stack::UserSpaceStack>(
+            1408,
+            [&](uint64_t, std::vector<uint8_t> pkt) { router_a.memory_tun()->inject_from_host(pkt); },
+            nullptr);
+        auto stack_b = std::make_unique<ip_stack::UserSpaceStack>(
+            1408,
+            [&](uint64_t, std::vector<uint8_t> pkt) { router_b.memory_tun()->inject_from_host(pkt); },
+            [&](uint64_t, Destination, std::shared_ptr<ip_stack::TunnelStream> s) {
+                std::lock_guard<std::mutex> lk(srv_mu);
+                accepted_stream = std::move(s);
+                srv_cv.notify_all();
+            });
+        router_a.memory_tun()->set_host_callback([&](std::span<const uint8_t> pkt) {
+            stack_a->receive_ip_packet(0, pkt.data(), pkt.size());
+        });
+        router_b.memory_tun()->set_host_callback([&](std::span<const uint8_t> pkt) {
+            stack_b->receive_ip_packet(0, pkt.data(), pkt.size());
+        });
+
+        std::atomic<bool> stop_ticks{false};
+        std::thread tick_thr([&] {
+            while (!stop_ticks.load(std::memory_order_acquire)) {
+                stack_a->tick();
+                stack_b->tick();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+
+        // 2a. Both links are datagram: PEP must NOT intercept.
+        {
+            auto cli = stack_a->dial_tcp(must_ip("10.220.1.1"), must_ip("10.220.2.1"), 7001, 3000);
+            assert(cli != nullptr);
+            std::unique_lock<std::mutex> lk(srv_mu);
+            assert(srv_cv.wait_for(lk, std::chrono::seconds(3), [&] { return accepted_stream != nullptr; }));
+            auto srv = std::move(accepted_stream);
+            const char msg[] = "same-transport";
+            assert(cli->write(reinterpret_cast<const uint8_t*>(msg), sizeof(msg)) == sizeof(msg));
+            uint8_t buf[32]{};
+            assert(srv->read(buf, sizeof(buf)) == sizeof(msg));
+            assert(std::memcmp(buf, msg, sizeof(msg)) == 0);
+            cli->abort();
+            srv->abort();
+        }
+        assert(router_hub.transit_pep_stats().sessions_established == 0);
+
+        // 2b. Switch Hub <-> B to stream (MTU 4000) and reload Hub snapshot: PEP MUST intercept.
+        hub_to_b->set_datagram_transport(false);
+        b_to_hub->set_datagram_transport(false);
+        hub_to_b->set_effective_mtu(4000);
+        b_to_hub->set_effective_mtu(4000);
+        stack_b->set_mtu(4000);
+        bool req_restart = false;
+        assert(router_hub.reload(cfg_hub, {{"to-a", hub_to_a}, {"to-b", hub_to_b}}, {}, req_restart, err));
+        assert(!req_restart);
+
+        {
+            auto cli = stack_a->dial_tcp(must_ip("10.220.1.1"), must_ip("10.220.2.1"), 7002, 3000);
+            assert(cli != nullptr);
+            std::unique_lock<std::mutex> lk(srv_mu);
+            assert(srv_cv.wait_for(lk, std::chrono::seconds(3), [&] { return accepted_stream != nullptr; }));
+            auto srv = std::move(accepted_stream);
+            std::vector<uint8_t> payload(64 * 1024, 0x3Cu);
+            std::thread wr([&] {
+                assert(cli->write(payload.data(), payload.size()) == payload.size());
+                cli->finish_downlink();
+            });
+            std::vector<uint8_t> got;
+            uint8_t rbuf[4096];
+            for (;;) {
+                const size_t n = srv->read(rbuf, sizeof(rbuf));
+                if (n == 0) break;
+                got.insert(got.end(), rbuf, rbuf + n);
+            }
+            wr.join();
+            assert(got == payload);
+            cli->abort();
+            srv->abort();
+        }
+        assert(router_hub.transit_pep_stats().sessions_established == 1);
+
+        stop_ticks.store(true, std::memory_order_release);
+        tick_thr.join();
+        router_a.memory_tun()->set_host_callback({});
+        router_b.memory_tun()->set_host_callback({});
+        stack_a->close_all();
+        stack_b->close_all();
+        router_a.stop();
+        router_hub.stop();
+        router_b.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4347,8 +4587,11 @@ int main() {
     std::printf("[12/13] Multi-bit FIB LPM trie & PeerLinkTxWave scoping...\n");
     test_multibit_fib_lpm_and_tx_wave();
 
-    std::printf("[13/13] Transit Split-TCP PEP, Jumbo MTU & route initcwnd/initrwnd...\n");
+    std::printf("[13/14] Transit Split-TCP PEP, Jumbo MTU & route initcwnd/initrwnd...\n");
     test_transit_tcp_pep_and_route_metrics();
+
+    std::printf("[14/14] Mixed-transport inline MSS clamping & selective PEP...\n");
+    test_mixed_transport_mss_clamping_and_selective_pep();
 
     std::printf("ALL BGP & FIB TESTS PASSED.\n");
     return 0;

@@ -20,9 +20,9 @@ The [protocol matrix](../README.md#protocols) lists all nine repositories and th
 | `anytls` | `anytls` | TLS or ShadowTLS v1/v2/v3 with UoT v1/v2 |
 | `mieru` | `mieru` | TCP or UDP carrier |
 | `hysteria2` | `hy2`, `hysteria2` | QUIC with HTTP/3 and UDP datagrams |
-| `wireguard` | `wg`, `wireguard` | UDP tunnel with a shared user-space IP stack |
+| `wireguard` | `wg`, `wireguard` | UDP or Fake-TCP (`SOCK_RAW`) tunnel and peer links with a shared user-space IP stack |
 | `openvpn` | `openvpn` | Inbound only, TCP with mutual TLS and AEAD. No `tls-crypt` wrapping. |
-| `nitrogen` | `nitrogen` | Peer links only, over TCP directly or through a configured landing |
+| `nitrogen` | `nitrogen` | Peer links only, over real TCP directly or through a configured landing (backup transport when UDP/Fake-TCP suffers severe reordering or strict TCP-only middleboxes) |
 
 The first seven modules also provide landing dialers. The registry rejects a configured role when the selected module lacks the corresponding factory.
 
@@ -244,7 +244,9 @@ Transit traffic moves between `PeerLink` instances through the user-space FIB. A
 
 `KernelRouteSync` uses `NETLINK_ROUTE` or `PF_ROUTE` for authorized learned prefixes (`allowInPrefixes`). On Linux, `bgp.tun.initcwnd` and `bgp.tun.initrwnd` (`0..1000`) attach `RTA_METRICS` (`RTAX_INITCWND` / `RTAX_INITRWND`) to overlay TUN routes while leaving underlay bypass routes untouched. It preserves the host default routes `0.0.0.0/0` and `::/0` and keeps peer, assist and mapped endpoint routes on the physical gateway. Route removal failures appear in `last_failures()`. The router retains the affected keys for a retry and keeps underlay reservations until covering routes are withdrawn. Before closing the TUN, the router retries each failed deletion once. It retains any errors for inspection and makes no further attempts after releasing the interface. Kerlico leaves host firewall rules to the administrator.
 
-Optional `bgp.transitTcpPep` (`enabled`, `prefixes`, `excludePorts` defaulting to `[179]`, `maxSessions` in `1..2048`, `idleTimeoutSec` in `10..3600`) enables transparent Split-TCP acceleration for peer-to-peer transit TCP flows at an intermediate BGP router. `TransitTcpPep` preserves the original source and destination 4-tuple on both halves, defers `SYN-ACK` to the client until the real destination accepts (propagating `RST` on closed ports), bridges both `16 MiB` (`WS = 8`, SACK) halves without per-connection threads, and supports hot reload without resetting BGP sessions.
+`FibRouter` clamps TCP `SYN` and `SYN|ACK` MSS options in place (`Kind 2, Len 4`, incremental RFC 1624 checksum update) to the egress link MTU so mixed-MTU paths (such as `1408 B` Fake-TCP WireGuard and `4000 B` Nitrogen TCP) negotiate the bottleneck MSS during the handshake without PMTUD blackholes.
+
+Optional `bgp.transitTcpPep` (`enabled`, `onlyOnTransportMismatch`, `prefixes`, `excludePorts` defaulting to `[179]`, `maxSessions` in `1..2048`, `idleTimeoutSec` in `10..3600`) enables transparent Split-TCP acceleration for peer-to-peer transit TCP flows at an intermediate BGP router. When `onlyOnTransportMismatch` is `true`, `TransitTcpPep` intercepts only flows crossing a datagram-to-stream or stream-to-datagram link boundary (such as WireGuard UDP/Fake-TCP <-> Nitrogen TCP) and leaves same-transport hops on direct L3 forwarding. `TransitTcpPep` preserves the original source and destination 4-tuple on both halves, defers `SYN-ACK` to the client until the real destination accepts (propagating `RST` on closed ports), bridges both `16 MiB` (`WS = 8`, SACK, BBR-style pacing, delayed ACK coalescing) halves without per-connection threads, and supports hot reload without resetting BGP sessions.
 
 A top-level `forwards` entry specifies `tag`, `listen`, `ports` (single port, array or `start-end` range), `transport` (`tcp`, `udp` or `both`), `target` and optional `targetPort` and `targetPortMode` (`offset` or `fixed`). The limit is 16,384 socket bindings. The source comes from `bgp.tun.addresses` or a `bgp.routerId` within `bgp.networks`. The remote host receives routed packets through its usual interface.
 

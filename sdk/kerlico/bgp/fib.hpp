@@ -78,6 +78,8 @@ private:
 /// Per-neighbor ingress source-address validation state baked into an immutable `FibSnapshot`.
 struct NeighborIngressPolicy {
     bool strict_rpf{false};
+    bool is_datagram_transport{false};
+    uint16_t link_mtu{0};
     std::vector<PrefixRule> allow_in_prefixes;
     PrefixTrie accepted_v4;
     PrefixTrie accepted_v6;
@@ -101,6 +103,7 @@ public:
     }
 
     const FibRouteEntry* lookup(const ip_stack::IpAddr& dst) const noexcept;
+    const NeighborIngressPolicy* neighbor_ingress(const std::string& neighbor_name) const noexcept;
     bool validate_ingress_source(const std::string& ingress_neighbor,
                                  const ip_stack::IpAddr& src_ip) const noexcept;
 

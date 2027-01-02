@@ -30,6 +30,11 @@ inline constexpr uint32_t kMaxRtoMs = 60000;
 inline constexpr uint32_t kInitialPersistMs = 500;
 inline constexpr uint32_t kMaxPersistMs = 5000;
 
+// Delayed ACK coalescing thresholds when congestion control is active (WAN PEP):
+// coalesce up to 8 full in-order segments or flush within 2 ms on tick.
+inline constexpr uint32_t kDelayedAckMaxSegs = 8;
+inline constexpr int64_t kDelayedAckMaxMs = 2;
+
 inline uint16_t clamp_peer_mss(uint16_t peer_mss, uint16_t max_mss) {
     const uint16_t safe_max = std::max<uint16_t>(128u, max_mss);
     const uint16_t min_mss = std::min<uint16_t>(536u, safe_max);
@@ -156,7 +161,7 @@ private:
     bool acceptable_sequence_locked(const ParsedTcpSegment& seg) const;
     void handle_ack_locked(const ParsedTcpSegment& seg, Time now,
                            bool just_established, Replies& out_pkts);
-    void handle_payload_locked(const ParsedTcpSegment& seg, Replies& out_pkts);
+    void handle_payload_locked(const ParsedTcpSegment& seg, Time now, Replies& out_pkts);
 
     void update_rtt_locked(double rtt_ms);
     bool cc_enabled() const noexcept {
@@ -297,6 +302,9 @@ private:
     double cc_pacing_rate_bps_{0.0};
     double cc_pacing_tokens_{0.0};
     Time cc_last_refill_{};
+    uint32_t delayed_ack_segs_{0};
+    bool delayed_ack_pending_{false};
+    Time delayed_ack_since_{};
 };
 
 }  // namespace kerlico::ip_stack

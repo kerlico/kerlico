@@ -470,7 +470,8 @@ bool Parser::parse_bgp() {
             }
             const json& jp = bgp_obj["transitTcpPep"];
             static const std::set<std::string> kAllowedPepKeys = {
-                "enabled", "prefixes", "excludePorts", "maxSessions", "idleTimeoutSec",
+                "enabled", "onlyOnTransportMismatch", "prefixes", "excludePorts",
+                "maxSessions", "idleTimeoutSec",
             };
             for (auto it = jp.begin(); it != jp.end(); ++it) {
                 if (kAllowedPepKeys.count(it.key()) == 0) {
@@ -485,6 +486,14 @@ bool Parser::parse_bgp() {
                     return false;
                 }
                 bgp.transit_tcp_pep.enabled = jp["enabled"].get<bool>();
+            }
+            if (jp.contains("onlyOnTransportMismatch")) {
+                if (!jp["onlyOnTransportMismatch"].is_boolean()) {
+                    error = "bgp transitTcpPep onlyOnTransportMismatch must be boolean";
+                    return false;
+                }
+                bgp.transit_tcp_pep.only_on_transport_mismatch =
+                    jp["onlyOnTransportMismatch"].get<bool>();
             }
             if (jp.contains("prefixes")) {
                 if (!jp["prefixes"].is_array()) {

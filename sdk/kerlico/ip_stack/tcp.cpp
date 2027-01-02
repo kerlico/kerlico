@@ -560,6 +560,8 @@ size_t UserSpaceStack::TcpConn::stage_locked(
 
         batch.push_back({data + sent, wire_seq, rcv_nxt_, uint16_t(chunk),
                          advertise_rcv_window_locked()});
+        delayed_ack_pending_ = false;
+        delayed_ack_segs_ = 0;
 
         if (coalesce && tx_unacked_.back().payload_len() + chunk <= eff_mss) {
             auto& tail = tx_unacked_.back();
@@ -839,6 +841,20 @@ bool UserSpaceStack::TcpConn::on_tick(
         }
     }
 
+    // Flush pending delayed ACK after `kDelayedAckMaxMs`.
+    if (delayed_ack_pending_ &&
+        (state_ == State::Established || state_ == State::CloseWait ||
+         state_ == State::FinWait)) {
+        const auto ack_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     now - delayed_ack_since_)
+                                     .count();
+        if (ack_elapsed >= kDelayedAckMaxMs) {
+            delayed_ack_pending_ = false;
+            delayed_ack_segs_ = 0;
+            out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+        }
+    }
+
     // Wake paced writers once token-bucket pacing permits another burst.
     if (cc_enabled() && cc_pacing_throttled_ && !fin_queued_ &&
         (state_ == State::Established || state_ == State::CloseWait) &&
@@ -1085,6 +1101,8 @@ void UserSpaceStack::TcpConn::enter_timewait_locked(std::chrono::steady_clock::t
     in_flight_bytes_ = 0;
     sacked_bytes_ = 0;
     zero_wnd_active_ = false;
+    delayed_ack_pending_ = false;
+    delayed_ack_segs_ = 0;
     if (rcv_buf_.empty()) {
         rcv_buf_.release();
     }
@@ -1101,6 +1119,8 @@ void UserSpaceStack::TcpConn::enter_closed_cleanly_locked(std::chrono::steady_cl
     in_flight_bytes_ = 0;
     sacked_bytes_ = 0;
     zero_wnd_active_ = false;
+    delayed_ack_pending_ = false;
+    delayed_ack_segs_ = 0;
     if (rcv_buf_.empty()) {
         rcv_buf_.release();
     }
@@ -1121,6 +1141,8 @@ void UserSpaceStack::TcpConn::mark_aborted_locked() {
     clear_ooo_locked();
     in_flight_bytes_ = 0;
     zero_wnd_active_ = false;
+    delayed_ack_pending_ = false;
+    delayed_ack_segs_ = 0;
     refresh_locked();
     connect_cv_.notify_all();
     read_cv_.notify_all();
@@ -1158,6 +1180,10 @@ std::vector<uint8_t> UserSpaceStack::TcpConn::build_syn_packet_locked(bool is_ac
 }
 
 std::vector<uint8_t> UserSpaceStack::TcpConn::build_ctrl_packet_locked(uint32_t seq, uint32_t ack, uint8_t flags) {
+    if ((flags & kTcpAck) && !(flags & kTcpRst)) {
+        delayed_ack_pending_ = false;
+        delayed_ack_segs_ = 0;
+    }
     uint16_t wnd = (flags & kTcpRst) ? 0 : advertise_rcv_window_locked();
     uint16_t ip_id = core_->next_ip_id.fetch_add(1, std::memory_order_relaxed);
     return build_tcp_ip_packet_raw(tuple_.dst_ip, tuple_.dst_port,
@@ -1167,6 +1193,8 @@ std::vector<uint8_t> UserSpaceStack::TcpConn::build_ctrl_packet_locked(uint32_t 
 }
 
 std::vector<uint8_t> UserSpaceStack::TcpConn::build_data_packet_locked(const TxSeg& seg) {
+    delayed_ack_pending_ = false;
+    delayed_ack_segs_ = 0;
     uint16_t wnd = advertise_rcv_window_locked();
     uint16_t ip_id = core_->next_ip_id.fetch_add(1, std::memory_order_relaxed);
     return build_tcp_ip_packet_raw(tuple_.dst_ip, tuple_.dst_port,

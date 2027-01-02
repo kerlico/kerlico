@@ -352,7 +352,8 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
             return std::nullopt;
         }
         static const std::set<std::string> kAllowedPepKeys = {
-            "enabled", "prefixes", "excludePorts", "maxSessions", "idleTimeoutSec",
+            "enabled", "onlyOnTransportMismatch", "prefixes", "excludePorts",
+            "maxSessions", "idleTimeoutSec",
         };
         for (auto it = jp.begin(); it != jp.end(); ++it) {
             if (kAllowedPepKeys.count(it.key()) == 0) {
@@ -367,6 +368,14 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
                 return std::nullopt;
             }
             cfg.transit_tcp_pep.enabled = jp["enabled"].get<bool>();
+        }
+        if (jp.contains("onlyOnTransportMismatch")) {
+            if (!jp["onlyOnTransportMismatch"].is_boolean()) {
+                error = "'bgp.transitTcpPep.onlyOnTransportMismatch' must be a boolean";
+                return std::nullopt;
+            }
+            cfg.transit_tcp_pep.only_on_transport_mismatch =
+                jp["onlyOnTransportMismatch"].get<bool>();
         }
         if (jp.contains("prefixes")) {
             if (!jp["prefixes"].is_array()) {

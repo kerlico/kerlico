@@ -20,9 +20,9 @@
 | `anytls` | `anytls` | TLS 或 ShadowTLS v1/v2/v3，支持 UoT v1/v2 |
 | `mieru` | `mieru` | TCP 或 UDP 载体 |
 | `hysteria2` | `hy2`、`hysteria2` | QUIC 上的 HTTP/3 和 UDP 数据报 |
-| `wireguard` | `wg`、`wireguard` | 使用共享用户态 IP 协议栈的 UDP 隧道 |
+| `wireguard` | `wg`、`wireguard` | 支持 UDP 或 Fake-TCP（`SOCK_RAW`）的隧道与对等链路，使用共享用户态 IP 协议栈 |
 | `openvpn` | `openvpn` | 仅支持 TCP 入站，使用双向 TLS 认证和 AEAD，不支持 `tls-crypt` 封装。 |
-| `nitrogen` | `nitrogen` | 仅用于对等链路，支持 TCP 直连或经指定落地节点连接 |
+| `nitrogen` | `nitrogen` | 仅用于对等链路，经真实 TCP 直连或落地节点连接（UDP/Fake-TCP 存在严重乱序或严格仅放行真实 TCP 中间盒时的备用传输） |
 
 前七个模块同时提供落地拨号功能。若所选模块缺少对应的工厂函数，注册表会拒绝该角色配置。
 
@@ -244,7 +244,9 @@ flowchart TB
 
 `KernelRouteSync` 通过 `NETLINK_ROUTE` 或 `PF_ROUTE` 同步 `allowInPrefixes` 允许的已学习前缀。在 Linux 上，`bgp.tun.initcwnd` 与 `bgp.tun.initrwnd`（`0..1000`）仅向覆盖网络 TUN 路由附加 `RTA_METRICS`（`RTAX_INITCWND` / `RTAX_INITRWND`），不影响底层旁路路由。主机默认路由 `0.0.0.0/0` 和 `::/0` 保持不变，对等方、辅助服务和映射端点仍经物理网关访问。路由删除失败会记入 `last_failures()`。路由器保留未删除的记录以便重试，覆盖这些端点的路由撤销后才释放底层路由预留。关闭 TUN 前，每条删除失败的路由最多再重试一次。释放接口后，路由器保留错误记录，不再尝试删除。主机防火墙规则由管理员维护。
 
-可选配置 `bgp.transitTcpPep`（支持 `enabled`、`prefixes`、默认 `[179]` 的 `excludePorts`、`1..2048` 范围内的 `maxSessions` 和 `10..3600` 秒的 `idleTimeoutSec`）在中间 BGP 路由器上为对等链路间的中转 TCP 流启用透明分段加速（Split-TCP PEP）。`TransitTcpPep` 在两端完整保留原始源/目的 IP 与端口四元组，在远端真实接受连接前延迟向客户端回复 `SYN-ACK`（端口拒绝时透传 `RST`），在双端 `16 MiB`（`WS = 8`、支持 SACK）用户态 TCP 间无连接线程桥接数据，并支持在不中断 BGP 会话的前提下热重载。
+`FibRouter` 会在转发路径上对 TCP `SYN` 和 `SYN|ACK` 报文的 MSS 选项（`Kind 2, Len 4`）执行原地裁剪并按 RFC 1624 增量更新校验和，使不同 MTU 的混合链路（如 `1408 B` Fake-TCP WireGuard 与 `4000 B` Nitrogen TCP）在三次握手阶段即协商出瓶颈 MSS，避免 PMTUD 黑洞。
+
+可选配置 `bgp.transitTcpPep`（支持 `enabled`、`onlyOnTransportMismatch`、`prefixes`、默认 `[179]` 的 `excludePorts`、`1..2048` 范围内的 `maxSessions` 和 `10..3600` 秒的 `idleTimeoutSec`）在中间 BGP 路由器上为对等链路间的中转 TCP 流启用透明分段加速（Split-TCP PEP）。启用 `onlyOnTransportMismatch` 后，`TransitTcpPep` 仅在数据报链路与流式链路边界（如 WireGuard UDP/Fake-TCP 与 Nitrogen TCP 互转）处介入分段，同类型链路则保持直接 L3 转发。`TransitTcpPep` 在两端完整保留原始源/目的 IP 与端口四元组，在远端真实接受连接前延迟向客户端回复 `SYN-ACK`（端口拒绝时透传 `RST`），在双端 `16 MiB`（`WS = 8`、支持 SACK、类 BBR 节拍控制与延迟 ACK 合并）用户态 TCP 间无连接线程桥接数据，并支持在不中断 BGP 会话的前提下热重载。
 
 顶层 `forwards` 条目包含 `tag`、`listen`、`ports`（单个端口、数组或 `start-end` 范围）、`transport`（`tcp`、`udp` 或 `both`）、`target`，以及可选的 `targetPort` 和 `targetPortMode`（`offset` 或 `fixed`）。最多绑定 16,384 个套接字。源地址取自 `bgp.tun.addresses` 或位于 `bgp.networks` 内的 `bgp.routerId`。远端主机从常规接口接收路由数据包。
 
