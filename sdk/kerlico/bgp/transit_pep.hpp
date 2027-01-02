@@ -58,6 +58,10 @@ public:
         return only_on_transport_mismatch_.load(std::memory_order_acquire);
     }
 
+    uint32_t min_combined_rtt_ms() const noexcept {
+        return min_combined_rtt_ms_.load(std::memory_order_acquire);
+    }
+
     uint64_t active_session_count() const noexcept {
         return active_sessions_.load(std::memory_order_acquire);
     }
@@ -70,7 +74,8 @@ public:
                            const ip_stack::IpAddr& dst_ip,
                            uint16_t ingress_mtu,
                            uint16_t egress_mtu,
-                           bool transport_mismatch = true);
+                           bool transport_mismatch = true,
+                           uint32_t combined_rtt_ms = 0);
 
     TransitTcpPepStats stats() const noexcept;
 
@@ -143,6 +148,7 @@ private:
     EmitPacketFn emit_fn_;
     std::atomic<bool> enabled_{false};
     std::atomic<bool> only_on_transport_mismatch_{false};
+    std::atomic<uint32_t> min_combined_rtt_ms_{0};
     std::atomic<uint64_t> active_sessions_{0};
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};

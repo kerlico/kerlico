@@ -271,8 +271,16 @@ public:
         return datagram_transport_.load(std::memory_order_acquire);
     }
 
+    uint32_t fast_rtt_us() const noexcept override {
+        return rtt_us_.load(std::memory_order_relaxed);
+    }
+
     void set_datagram_transport(bool is_datagram) {
         datagram_transport_.store(is_datagram, std::memory_order_release);
+    }
+
+    void set_rtt_us(uint32_t rtt_us) {
+        rtt_us_.store(rtt_us, std::memory_order_relaxed);
     }
 
     void set_effective_mtu(uint16_t new_mtu) {
@@ -366,6 +374,7 @@ private:
     std::atomic<bool> stopped_{false};
     std::atomic<bool> telemetry_enabled_{false};
     std::atomic<bool> datagram_transport_{false};
+    std::atomic<uint32_t> rtt_us_{0};
     std::atomic<uint32_t> last_flow_hash_{0};
     std::vector<uint32_t> flow_hashes_;
 };
@@ -4533,6 +4542,80 @@ void test_mixed_transport_mss_clamping_and_selective_pep() {
             srv->abort();
         }
         assert(router_hub.transit_pep_stats().sessions_established == 1);
+
+        // 2c. Hybrid RTT-aware PEP: switch Hub <-> B back to datagram with minCombinedRttMs=150.
+        //     Low combined RTT (80 ms) stays L3 passthrough; high combined RTT (340 ms) engages PEP.
+        hub_to_b->set_datagram_transport(true);
+        b_to_hub->set_datagram_transport(true);
+        hub_to_b->set_effective_mtu(1408);
+        b_to_hub->set_effective_mtu(1408);
+        stack_b->set_mtu(1408);
+        cfg_hub.transit_tcp_pep.min_combined_rtt_ms = 150;
+        hub_to_a->set_rtt_us(40'000);
+        hub_to_b->set_rtt_us(40'000);
+        assert(router_hub.reload(cfg_hub, {{"to-a", hub_to_a}, {"to-b", hub_to_b}}, {}, req_restart, err));
+        assert(!req_restart);
+
+        {
+            auto cli = stack_a->dial_tcp(must_ip("10.220.1.1"), must_ip("10.220.2.1"), 7003, 3000);
+            assert(cli != nullptr);
+            std::unique_lock<std::mutex> lk(srv_mu);
+            assert(srv_cv.wait_for(lk, std::chrono::seconds(3), [&] { return accepted_stream != nullptr; }));
+            auto srv = std::move(accepted_stream);
+            const char msg[] = "low-rtt-l3";
+            assert(cli->write(reinterpret_cast<const uint8_t*>(msg), sizeof(msg)) == sizeof(msg));
+            uint8_t buf[32]{};
+            assert(srv->read(buf, sizeof(buf)) == sizeof(msg));
+            assert(std::memcmp(buf, msg, sizeof(msg)) == 0);
+            cli->abort();
+            srv->abort();
+        }
+        assert(router_hub.transit_pep_stats().sessions_established == 1);
+
+        // Raise combined RTT to 340 ms (140 + 200 >= 150 ms): PEP must engage without reload.
+        hub_to_a->set_rtt_us(140'000);
+        hub_to_b->set_rtt_us(200'000);
+        {
+            auto cli = stack_a->dial_tcp(must_ip("10.220.1.1"), must_ip("10.220.2.1"), 7004, 3000);
+            assert(cli != nullptr);
+            std::unique_lock<std::mutex> lk(srv_mu);
+            assert(srv_cv.wait_for(lk, std::chrono::seconds(3), [&] { return accepted_stream != nullptr; }));
+            auto srv = std::move(accepted_stream);
+            std::vector<uint8_t> payload(32 * 1024, 0x5Au);
+            std::thread wr([&] {
+                assert(cli->write(payload.data(), payload.size()) == payload.size());
+                cli->finish_downlink();
+            });
+            std::vector<uint8_t> got;
+            uint8_t rbuf[4096];
+            for (;;) {
+                const size_t n = srv->read(rbuf, sizeof(rbuf));
+                if (n == 0) break;
+                got.insert(got.end(), rbuf, rbuf + n);
+            }
+            wr.join();
+            assert(got == payload);
+            cli->abort();
+            srv->abort();
+        }
+        assert(router_hub.transit_pep_stats().sessions_established == 2);
+
+        // JSON config validation for minCombinedRttMs.
+        {
+            nlohmann::json valid_j = {
+                {"asn", 65200},
+                {"routerId", "10.220.0.1"},
+                {"transitTcpPep", {{"enabled", true}, {"onlyOnTransportMismatch", true}, {"minCombinedRttMs", 150}}},
+            };
+            std::string perr;
+            auto parsed = RouterConfig::from_json(valid_j, perr);
+            assert(parsed.has_value());
+            assert(parsed->transit_tcp_pep.min_combined_rtt_ms == 150);
+
+            nlohmann::json bad_j = valid_j;
+            bad_j["transitTcpPep"]["minCombinedRttMs"] = 10001;
+            assert(!RouterConfig::from_json(bad_j, perr).has_value());
+        }
 
         stop_ticks.store(true, std::memory_order_release);
         tick_thr.join();
