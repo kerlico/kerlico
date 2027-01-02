@@ -242,7 +242,9 @@ flowchart TB
 | 转发入口 | 均可 | `PortForwardManager` 经 `OverlayForwardClientTun` 将跟踪的 TCP 和 UDP 流直接注入 `FibRouter`。 |
 | 业务或边缘主机 | `true` | Linux 使用 `/dev/net/tun`，默认名称为 `kerlico%d`。macOS 使用 `utun`。主机应用可监听覆盖网络地址。 |
 
-`KernelRouteSync` 通过 `NETLINK_ROUTE` 或 `PF_ROUTE` 同步 `allowInPrefixes` 允许的已学习前缀。主机默认路由 `0.0.0.0/0` 和 `::/0` 保持不变，对等方、辅助服务和映射端点仍经物理网关访问。路由删除失败会记入 `last_failures()`。路由器保留未删除的记录以便重试，覆盖这些端点的路由撤销后才释放底层路由预留。关闭 TUN 前，每条删除失败的路由最多再重试一次。释放接口后，路由器保留错误记录，不再尝试删除。主机防火墙规则由管理员维护。
+`KernelRouteSync` 通过 `NETLINK_ROUTE` 或 `PF_ROUTE` 同步 `allowInPrefixes` 允许的已学习前缀。在 Linux 上，`bgp.tun.initcwnd` 与 `bgp.tun.initrwnd`（`0..1000`）仅向覆盖网络 TUN 路由附加 `RTA_METRICS`（`RTAX_INITCWND` / `RTAX_INITRWND`），不影响底层旁路路由。主机默认路由 `0.0.0.0/0` 和 `::/0` 保持不变，对等方、辅助服务和映射端点仍经物理网关访问。路由删除失败会记入 `last_failures()`。路由器保留未删除的记录以便重试，覆盖这些端点的路由撤销后才释放底层路由预留。关闭 TUN 前，每条删除失败的路由最多再重试一次。释放接口后，路由器保留错误记录，不再尝试删除。主机防火墙规则由管理员维护。
+
+可选配置 `bgp.transitTcpPep`（支持 `enabled`、`prefixes`、默认 `[179]` 的 `excludePorts`、`1..2048` 范围内的 `maxSessions` 和 `10..3600` 秒的 `idleTimeoutSec`）在中间 BGP 路由器上为对等链路间的中转 TCP 流启用透明分段加速（Split-TCP PEP）。`TransitTcpPep` 在两端完整保留原始源/目的 IP 与端口四元组，在远端真实接受连接前延迟向客户端回复 `SYN-ACK`（端口拒绝时透传 `RST`），在双端 `16 MiB`（`WS = 8`、支持 SACK）用户态 TCP 间无连接线程桥接数据，并支持在不中断 BGP 会话的前提下热重载。
 
 顶层 `forwards` 条目包含 `tag`、`listen`、`ports`（单个端口、数组或 `start-end` 范围）、`transport`（`tcp`、`udp` 或 `both`）、`target`，以及可选的 `targetPort` 和 `targetPortMode`（`offset` 或 `fixed`）。最多绑定 16,384 个套接字。源地址取自 `bgp.tun.addresses` 或位于 `bgp.networks` 内的 `bgp.routerId`。远端主机从常规接口接收路由数据包。
 
@@ -304,7 +306,7 @@ flowchart TB
 | `sdk/kerlico/core` | `Destination`、`Exit`、`OutboundChoice`、`Settings`、监听工具、套接字调优、容器和并行加密辅助函数 |
 | `sdk/kerlico/dns` | DNS 报文、查询、缓存、FakeDNS 和监听器 |
 | `sdk/kerlico/outbound` | 节点规则、拨号、落地故障切换、转发、统计和对等连接协调 |
-| `sdk/kerlico/ip_stack` | 隧道和端口转发共用的用户态 IPv4 和 IPv6 协议栈。TCP 使用 8 MiB 窗口、缩放因子 7 和 RFC 2018 SACK。 |
+| `sdk/kerlico/ip_stack` | 隧道、端口转发和中转 Split-TCP PEP 共用的用户态 IPv4 和 IPv6 协议栈。TCP 使用 16 MiB 窗口、缩放因子 8 和 RFC 2018 SACK。 |
 | `sdk/kerlico/module` | `ProtocolModule`、`ModuleRegistry`、`InboundSpec`、`LandingSpec`、`LinkSpec`、`PeerLink`、`BgpByteChannel` 和 JSON 辅助函数 |
 | `sdk/kerlico/bgp` | BGP 路由进程、转发表、TUN 和主机路由同步 |
 | `sdk/kerlico/server` | `ServerConfig`、`PortForwardManager`、管理 API 和 `Server` 生命周期 |

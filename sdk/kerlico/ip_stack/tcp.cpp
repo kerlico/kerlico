@@ -432,6 +432,89 @@ int64_t UserSpaceStack::TcpConn::read_sniff(uint8_t* buffer, size_t capacity, in
     return result;
 }
 
+void UserSpaceStack::TcpConn::set_event_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    event_cb_ = std::move(cb);
+}
+
+void UserSpaceStack::TcpConn::set_connect_callback(std::function<void(bool)> cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    connect_cb_ = std::move(cb);
+}
+
+void UserSpaceStack::TcpConn::set_idle_timeout_sec(uint32_t sec) {
+    if (sec == 0) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    idle_timeout_ = std::chrono::seconds(sec);
+    timeout_ns = int64_t(sec) * 1000000000LL;
+}
+
+size_t UserSpaceStack::TcpConn::try_read_nonblock(uint8_t* buffer, size_t capacity,
+                                                  bool& eof_out, bool& err_out) {
+    eof_out = false;
+    err_out = false;
+    std::vector<uint8_t> wnd_update_ack;
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const size_t unread = unread_bytes_locked();
+        if (unread > 0 && buffer != nullptr && capacity > 0) {
+            const size_t prev_wnd = available_rcv_window_locked();
+            n = rcv_buf_.pop(buffer, std::min(capacity, unread));
+            if (rcv_buf_.empty() &&
+                (peer_eof_ || aborted_ || state_ == State::Closed || core_->is_closed())) {
+                rcv_buf_.release();
+            }
+            const size_t new_wnd = available_rcv_window_locked();
+            if (should_send_window_update_locked(prev_wnd, new_wnd)) {
+                wnd_update_ack = build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck);
+            }
+        }
+        if (rcv_buf_.empty()) {
+            if (aborted_ || (!peer_eof_ && (state_ == State::Closed || core_->is_closed()))) {
+                rcv_buf_.release();
+                err_out = true;
+            } else if (peer_eof_) {
+                rcv_buf_.release();
+                eof_out = true;
+            }
+        }
+    }
+    if (!wnd_update_ack.empty()) {
+        core_->send_packet(tuple_.peer_id, std::move(wnd_update_ack));
+    }
+    return n;
+}
+
+size_t UserSpaceStack::TcpConn::try_write_nonblock(const uint8_t* data, size_t length,
+                                                   bool& err_out) {
+    err_out = false;
+    if (length == 0) {
+        if (core_->is_closed()) err_out = true;
+        return 0;
+    }
+    Pending batch;
+    size_t sent = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (aborted_ || fin_queued_ || state_ == State::Closed || core_->is_closed()) {
+            err_out = true;
+            return 0;
+        }
+        if (state_ != State::Established && state_ != State::CloseWait) {
+            return 0;
+        }
+        if (in_flight_bytes_ < send_budget_locked() &&
+            tx_segment_capacity_bytes_locked() > 0) {
+            sent = stage_locked(data, length, batch, kMaxWriteBatchSegments);
+        }
+    }
+    if (!batch.empty()) {
+        emit(batch);
+    }
+    return sent;
+}
+
 size_t UserSpaceStack::TcpConn::stage_locked(
     const uint8_t* data, size_t length, Pending& batch, size_t max_packets) {
     size_t sent = 0;
@@ -567,6 +650,8 @@ void UserSpaceStack::TcpConn::finish_downlink() {
 
 void UserSpaceStack::TcpConn::abort(bool send_rst, bool unregister_from_table) {
     std::vector<uint8_t> rst_pkt;
+    std::function<void(bool)> pending_connect_cb;
+    std::function<void()> pending_event_cb;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ != State::Closed) {
@@ -574,7 +659,14 @@ void UserSpaceStack::TcpConn::abort(bool send_rst, bool unregister_from_table) {
                 state_ != State::SynReceived && state_ != State::TimeWait) {
                 rst_pkt = build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpRst | kTcpAck);
             }
+            if (state_ == State::SynSent && connect_cb_) {
+                pending_connect_cb = std::move(connect_cb_);
+            }
+            pending_event_cb = std::move(event_cb_);
             mark_aborted_locked();
+        } else {
+            connect_cb_ = {};
+            event_cb_ = {};
         }
     }
     if (unregister_from_table) {
@@ -583,12 +675,33 @@ void UserSpaceStack::TcpConn::abort(bool send_rst, bool unregister_from_table) {
     if (!rst_pkt.empty()) {
         core_->send_packet(tuple_.peer_id, std::move(rst_pkt));
     }
+    if (pending_connect_cb) {
+        pending_connect_cb(false);
+    }
+    if (pending_event_cb) {
+        pending_event_cb();
+    }
 }
 
 bool UserSpaceStack::TcpConn::on_tick(
-    std::chrono::steady_clock::time_point now, std::vector<std::vector<uint8_t>>& out_pkts) {
+    std::chrono::steady_clock::time_point now, std::vector<std::vector<uint8_t>>& out_pkts,
+    std::function<void()>* out_event_cb,
+    std::function<void(bool)>* out_connect_cb,
+    bool* out_connect_ok) {
     std::lock_guard<std::mutex> lock(mutex_);
+    auto emit_abort_cbs = [&]() {
+        if (connect_cb_) {
+            if (out_connect_cb) *out_connect_cb = std::move(connect_cb_);
+            if (out_connect_ok) *out_connect_ok = false;
+            connect_cb_ = {};
+        }
+        if (event_cb_) {
+            if (out_event_cb) *out_event_cb = std::move(event_cb_);
+            event_cb_ = {};
+        }
+    };
     if (state_ == State::Closed || core_->is_closed()) {
+        emit_abort_cbs();
         return true;
     }
     if (state_ == State::TimeWait) {
@@ -596,12 +709,14 @@ bool UserSpaceStack::TcpConn::on_tick(
             if (rcv_buf_.empty()) rcv_buf_.release();
             clear_ooo_locked();
             std::deque<TxSeg>().swap(tx_unacked_);
+            emit_abort_cbs();
             return true;
         }
         return false;
     }
     if (now - last_active_ > idle_timeout_) {
         mark_aborted_locked();
+        emit_abort_cbs();
         return true;
     }
 
@@ -609,6 +724,7 @@ bool UserSpaceStack::TcpConn::on_tick(
     if (state_ == State::SynReceived) {
         if ((now - syn_created_at_) >= std::chrono::seconds(kSynReceivedTimeoutSec)) {
             mark_aborted_locked();
+            emit_abort_cbs();
             return true;
         }
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -617,6 +733,7 @@ bool UserSpaceStack::TcpConn::on_tick(
         if (elapsed >= static_cast<int64_t>(syn_rto_ms_)) {
             if (syn_retries_ >= kMaxSynReceivedRetries) {
                 mark_aborted_locked();
+                emit_abort_cbs();
                 return true;
             }
             ++syn_retries_;
@@ -633,6 +750,7 @@ bool UserSpaceStack::TcpConn::on_tick(
         if (elapsed >= static_cast<int64_t>(syn_rto_ms_)) {
             if (syn_retries_ >= kMaxTcpRetries) {
                 mark_aborted_locked();
+                emit_abort_cbs();
                 return true;
             }
             ++syn_retries_;
@@ -653,6 +771,7 @@ bool UserSpaceStack::TcpConn::on_tick(
         if ((now - zero_wnd_since_) >= std::chrono::seconds(kMaxZeroWindowSeconds)) {
             out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpRst | kTcpAck));
             mark_aborted_locked();
+            emit_abort_cbs();
             return true;
         }
         auto persist_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -682,6 +801,7 @@ bool UserSpaceStack::TcpConn::on_tick(
         if (elapsed >= static_cast<int64_t>(seg.rto_ms)) {
             if (seg.retries >= kMaxTcpRetries) {
                 mark_aborted_locked();
+                emit_abort_cbs();
                 return true;
             }
             if (idx == 0) {
@@ -751,14 +871,14 @@ bool UserSpaceStack::TcpConn::should_send_window_update_locked(size_t prev_wnd, 
     }
     if (new_wnd <= prev_wnd) return false;
     const size_t two_mss = 2u * static_cast<size_t>(local_mss_);
-    const size_t half_cap = kMaxRcvBuffer / 2u;
+    const size_t quarter_cap = kMaxRcvBuffer / 4u;
     if ((prev_wnd < two_mss || last_advertised_wnd_ < two_mss) && new_wnd >= two_mss) {
         return true;
     }
-    if ((prev_wnd < half_cap || last_advertised_wnd_ < half_cap) && new_wnd >= half_cap) {
+    if ((prev_wnd < quarter_cap || last_advertised_wnd_ < quarter_cap) && new_wnd >= quarter_cap) {
         return true;
     }
-    if (new_wnd > last_advertised_wnd_ && (new_wnd - last_advertised_wnd_) >= half_cap) {
+    if (new_wnd > last_advertised_wnd_ && (new_wnd - last_advertised_wnd_) >= quarter_cap) {
         return true;
     }
     return false;

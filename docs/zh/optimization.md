@@ -601,3 +601,20 @@ macOS arm64 路径不含 Linux `io_uring` 的 `PBUF_RING` 或 eBPF `SOCKHASH`。
 | `rfc-hk -> aws-tyo`（RTT `~49 ms`） | `P=4` TCP | `1,059.7 Mbit/s`（`TUN` 丢包 `+11,164`） | `1,429.8 Mbit/s`（`TUN` 丢包 `0`） | `+34.9%`，`rx_loop` CPU `-22%`，`lowEntropy=true` AVX2 达 `968 Mbit/s` |
 | `bwg-lax -> contabo-fr`（RTT `~142 ms`） | `P=4` TCP | `TUN` 丢包 `+3,491` | `TUN` 丢包 `0` | 首秒爬坡 `+50%`，进程 CPU `-27.6%` |
 | `bwg-lax -> contabo-fr -> rfc-hk`（两跳中转，RTT `~340 ms`） | `P=1` / `P=4` TCP | `15.2` / `46.1 Mbit/s` | `32.4` / `95.7 Mbit/s` | `2.13x`（`P=1`）/ `2.08x`（`P=4`） |
+
+### 7.12 长距离 TCP 组网加速：Jumbo MTU、路由 `initcwnd`、`16 MiB` 中转 Split-TCP PEP、CoDel AQM 与 `O(1)` 跨槽 FEC
+
+实现见 `sdk/kerlico/bgp/transit_pep.cpp`、`sdk/kerlico/bgp/route_sync.cpp`、`sdk/kerlico/bgp/fib.cpp`、`sdk/kerlico/ip_stack/tcp.hpp`、`protocols/nitrogen/src/slot_stream.hpp`、`protocols/nitrogen/src/reliability.cpp` 和 `protocols/nitrogen/src/session.cpp`。
+
+1. **大帧覆盖 MTU（`4000..9000 B`）与 Netlink `RTA_METRICS`（`initcwnd` / `initrwnd`）。** Nitrogen 承载在支持内核 TSO/GSO 分段的 TCP 字节流之上，内层 TUN MTU 不受公网 `1500 B` MTU 限制。将 `kerlico0` MTU 提升至 `4000 B`（`MSS 3948 B`）使内层 `IW10` 扩大 3 倍，TUN 系统调用与反向 ACK 数量降至 1/3；`FibRouter::forward_internal` 的中转栈缓冲与 `SlotStream` 内存池回收上限均提升至 `9,216 B`，保证 Jumbo 帧热路径零堆分配。`KernelRouteSync` 通过嵌套 `RTA_METRICS` 为 Linux 覆盖网络路由写入 `RTAX_INITCWND` / `RTAX_INITRWND`。
+2. **无线程透明中转 Split-TCP PEP（`16 MiB`、`WS = 8`）。** 在跨洋多跳中转路径（RTT `~340 ms`）上，`TransitTcpPep` 将对等链路间的中转 TCP 流拆分为两个独立的 `16 MiB`（`WS = 8`、RFC 2018 SACK）用户态 TCP 半程，通过非阻塞回调（`try_read_nonblock` / `try_write_nonblock`）在 `PeerLinkTxWave` 作用域内零线程桥接；客户端 `SYN-ACK` 延迟至真实目的端建连成功后再回复，端口拒绝时透传 `RST`。
+3. **CoDel 常驻队列 AQM 与无锁 `O(1)` 跨槽 FEC。** `SlotStream` 记录报文驻留时长，仅在队列深度持续 `>= 1.5 MiB` 且驻留 `>= 250 ms` 满 `300 ms` 时按 CoDel 间隔丢弃单个报文，在抑制常驻膨胀的同时避免在 `200 ms` 跨洋 TCP 重传期间误丢包。可靠性引擎将 `windowMs` 扩展至 `1..200 ms`、`flushMs` 扩展至 `1..50 ms`，将重排环扩至 `8,192` 槽并按最大序号剪枝扫描，以 `O(1)` `1,024` 组直接索引环替换线性查找，并通过无锁 `FastSlotTable` 与 `PeerLinkTxWave` 批处理分片入队。
+
+在 `bwg-lax <-> contabo-fr <-> rfc-hk` 跨洋链路上的隔离 A/B 实测（8 s TCP，Linux `bbr + fq`）：
+
+| 跨洋路径 | 负载 | 基线（`MTU 1360`、`streams 4`、无 PEP） | 优化后（`MTU 4000`、`initcwnd 32`、`streams 8`、Split-TCP PEP） | 变化 |
+|---|---|---|---|---|
+| `bwg-lax -> contabo-fr`（`~145 ms`） | `P=1` / `P=4` | `123.2` / `369.9 Mbit/s`（首秒 `6.3` / `25.2`） | `192.4–235.3` / `350.9–382.4 Mbit/s`（首秒 `14.7` / `51.4`） | 单流 `+56..91%`，首秒爬坡 `2.0–2.3x` |
+| `rfc-hk -> contabo-fr`（`~240 ms`） | `P=1` / `P=4` | `138.4` / `297.8 Mbit/s`（首秒 `1.0` / `7.3`，RTT `627 ms`） | `145.9` / `325.2 Mbit/s`（首秒 `10.5` / `37.7`，RTT `254 ms`） | 4 流 `+9.2%`（超过 4 流裸公网 `304 Mbit/s`），首秒爬坡 `5.2–10.5x`，RTT `-59%` |
+| `bwg-lax -> contabo-fr -> rfc-hk`（两跳） | `P=1` / `P=4` | `45.9` / `181.8 Mbit/s`（首秒 `1.0` / `4.2`，RTT `451 / 761 ms`） | `128.6` / `196.5–218.5 Mbit/s`（首秒 `14.7` / `64.0`，RTT `150 / 172 ms`） | 单流 `2.80x`，首秒爬坡 `14.7–15.2x`，RTT `-67..-77%` |
+| `rfc-hk -> contabo-fr -> bwg-lax`（两跳） | `P=1` / `P=4` | `85.0` / `110.2 Mbit/s`（首秒 `1.0` / `4.2`，RTT `396 / 1257 ms`） | `173.5` / `184.1–266.2 Mbit/s`（首秒 `11.5` / `76.5`，RTT `255 / 223 ms`） | 单流 `2.04x`（达单跳裸公网 `176.9 Mbit/s` 的 `98%`），4 流 `1.67–2.42x`，首秒爬坡 `11.5–18.2x` |

@@ -445,6 +445,93 @@ bool Parser::parse_bgp() {
                 }
                 bgp.tun.mtu = static_cast<uint16_t>(tmtu);
             }
+            if (tun_obj.contains("initcwnd")) {
+                uint64_t v = 0;
+                if (!read_u64_strict(tun_obj["initcwnd"], v) || v > 1000) {
+                    error = "bad bgp tun initcwnd (expected 0..1000)";
+                    return false;
+                }
+                bgp.tun.initcwnd = static_cast<uint32_t>(v);
+            }
+            if (tun_obj.contains("initrwnd")) {
+                uint64_t v = 0;
+                if (!read_u64_strict(tun_obj["initrwnd"], v) || v > 1000) {
+                    error = "bad bgp tun initrwnd (expected 0..1000)";
+                    return false;
+                }
+                bgp.tun.initrwnd = static_cast<uint32_t>(v);
+            }
+        }
+
+        if (bgp_obj.contains("transitTcpPep")) {
+            if (!bgp_obj["transitTcpPep"].is_object()) {
+                error = "bgp transitTcpPep must be a JSON object";
+                return false;
+            }
+            const json& jp = bgp_obj["transitTcpPep"];
+            static const std::set<std::string> kAllowedPepKeys = {
+                "enabled", "prefixes", "excludePorts", "maxSessions", "idleTimeoutSec",
+            };
+            for (auto it = jp.begin(); it != jp.end(); ++it) {
+                if (kAllowedPepKeys.count(it.key()) == 0) {
+                    error = "unknown key in bgp transitTcpPep: " + it.key();
+                    return false;
+                }
+            }
+            bgp.transit_tcp_pep.enabled = true;
+            if (jp.contains("enabled")) {
+                if (!jp["enabled"].is_boolean()) {
+                    error = "bgp transitTcpPep enabled must be boolean";
+                    return false;
+                }
+                bgp.transit_tcp_pep.enabled = jp["enabled"].get<bool>();
+            }
+            if (jp.contains("prefixes")) {
+                if (!jp["prefixes"].is_array()) {
+                    error = "bgp transitTcpPep prefixes must be an array";
+                    return false;
+                }
+                for (const auto& item : jp["prefixes"]) {
+                    std::string perr;
+                    auto rule = bgp::PrefixRule::parse(item, &perr);
+                    if (!rule.has_value()) {
+                        error = "bad bgp transitTcpPep prefix: " + perr;
+                        return false;
+                    }
+                    bgp.transit_tcp_pep.prefixes.push_back(*rule);
+                }
+            }
+            if (jp.contains("excludePorts")) {
+                if (!jp["excludePorts"].is_array()) {
+                    error = "bgp transitTcpPep excludePorts must be an array";
+                    return false;
+                }
+                bgp.transit_tcp_pep.exclude_ports.clear();
+                for (const auto& item : jp["excludePorts"]) {
+                    uint64_t p = 0;
+                    if (!read_u64_strict(item, p) || p == 0 || p > 65535) {
+                        error = "bad bgp transitTcpPep excludePorts entry";
+                        return false;
+                    }
+                    bgp.transit_tcp_pep.exclude_ports.push_back(static_cast<uint16_t>(p));
+                }
+            }
+            if (jp.contains("maxSessions")) {
+                uint64_t ms = 0;
+                if (!read_u64_strict(jp["maxSessions"], ms) || ms < 1 || ms > 2048) {
+                    error = "bad bgp transitTcpPep maxSessions (expected 1..2048)";
+                    return false;
+                }
+                bgp.transit_tcp_pep.max_sessions = static_cast<uint32_t>(ms);
+            }
+            if (jp.contains("idleTimeoutSec")) {
+                uint64_t it = 0;
+                if (!read_u64_strict(jp["idleTimeoutSec"], it) || it < 10 || it > 3600) {
+                    error = "bad bgp transitTcpPep idleTimeoutSec (expected 10..3600)";
+                    return false;
+                }
+                bgp.transit_tcp_pep.idle_timeout_sec = static_cast<uint32_t>(it);
+            }
         }
 
         if (bgp.tun.enabled) {

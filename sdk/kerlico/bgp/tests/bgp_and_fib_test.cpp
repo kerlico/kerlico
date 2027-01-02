@@ -4009,6 +4009,303 @@ void test_multibit_fib_lpm_and_tx_wave() {
     assert(g_wave_flushes == 1);
 }
 
+void test_transit_tcp_pep_and_route_metrics() {
+    // 1. Verify `tun.initcwnd` / `initrwnd` & `transitTcpPep` config parsing + KernelRouteSync metrics.
+    std::string err;
+    const auto cfg_opt = RouterConfig::from_json(nlohmann::json::parse(R"({
+        "asn": 65100,
+        "routerId": "10.200.1.1",
+        "tun": { "enabled": false, "mtu": 4000, "initcwnd": 32, "initrwnd": 48 },
+        "transitTcpPep": {
+            "enabled": true,
+            "prefixes": ["10.200.0.0/16"],
+            "excludePorts": [179, 9999],
+            "maxSessions": 128,
+            "idleTimeoutSec": 60
+        },
+        "networks": ["10.200.1.1/32"],
+        "neighbors": []
+    })"), err);
+    assert(cfg_opt.has_value());
+    assert(cfg_opt->tun.mtu == 4000);
+    assert(cfg_opt->tun.initcwnd == 32);
+    assert(cfg_opt->tun.initrwnd == 48);
+    assert(cfg_opt->transit_tcp_pep.enabled);
+    assert(cfg_opt->transit_tcp_pep.max_sessions == 128);
+    assert(cfg_opt->transit_tcp_pep.idle_timeout_sec == 60);
+    assert(cfg_opt->transit_tcp_pep.exclude_ports.size() == 2);
+
+    {
+        auto backend = std::make_shared<MockRouteBackend>();
+        backend->set_default_underlay_v4("eth0", must_ip("192.0.2.1"));
+        KernelRouteSync sync(backend, "kerlico0");
+        sync.set_overlay_route_metrics(32, 48);
+        assert(sync.set_protected_endpoints({must_ip("198.51.100.10")}));
+        assert(sync.reconcile_peer_prefixes({must_cidr("10.200.2.0/24")}));
+        bool saw_overlay_metrics = false;
+        for (const auto& op : backend->recorded_ops()) {
+            if (op.op == MockRouteBackend::OpType::Add &&
+                op.kind == RouteKind::OverlayPeer &&
+                op.key.prefix == must_cidr("10.200.2.0/24")) {
+                assert(op.key.initcwnd == 32);
+                assert(op.key.initrwnd == 48);
+                saw_overlay_metrics = true;
+            }
+            if (op.op == MockRouteBackend::OpType::Add &&
+                op.kind == RouteKind::UnderlayBypass) {
+                assert(op.key.initcwnd == 0);
+                assert(op.key.initrwnd == 0);
+            }
+        }
+        assert(saw_overlay_metrics);
+        sync.stop();
+    }
+
+    // 2. End-to-end 3-node Jumbo MTU (4000) Split-TCP PEP test: A <-> Hub(PEP) <-> B.
+    auto [hub_to_a, a_to_hub] = make_mock_link_pair(/*mtu=*/4000);
+    auto [hub_to_b, b_to_hub] = make_mock_link_pair(/*mtu=*/4000);
+
+    auto make_node_cfg = [](uint32_t asn, const char* rid, const char* net,
+                            const char* peer_link, uint32_t peer_asn) {
+        RouterConfig c;
+        c.asn = asn;
+        c.router_id = must_ip(rid);
+        c.tun.enabled = true;
+        c.tun.mtu = 4000;
+        c.tun.addresses = {must_cidr(net)};
+        c.networks = {must_cidr(net)};
+        LinkNeighborConfig nb;
+        nb.link = peer_link;
+        nb.remote_asn = peer_asn;
+        nb.keepalive_sec = 3;
+        nb.hold_time_sec = 9;
+        nb.allow_in_prefixes = {PrefixRule(must_cidr("10.200.0.0/16"), 32)};
+        nb.allow_out_prefixes = {PrefixRule(must_cidr("10.200.0.0/16"), 32)};
+        c.neighbors.push_back(std::move(nb));
+        return c;
+    };
+
+    RouterConfig hub_cfg;
+    hub_cfg.asn = 65100;
+    hub_cfg.router_id = must_ip("10.200.1.1");
+    hub_cfg.tun.enabled = true;
+    hub_cfg.tun.mtu = 4000;
+    hub_cfg.tun.addresses = {must_cidr("10.200.1.1/32")};
+    hub_cfg.networks = {must_cidr("10.200.1.1/32")};
+    hub_cfg.transit_tcp_pep.enabled = true;
+    hub_cfg.transit_tcp_pep.prefixes = {PrefixRule(must_cidr("10.200.0.0/16"), 32)};
+    hub_cfg.transit_tcp_pep.exclude_ports = {179, 9999};
+    {
+        LinkNeighborConfig na;
+        na.link = "to-a";
+        na.remote_asn = 65200;
+        na.keepalive_sec = 3;
+        na.hold_time_sec = 9;
+        na.allow_in_prefixes = {PrefixRule(must_cidr("10.200.0.0/16"), 32)};
+        na.allow_out_prefixes = {PrefixRule(must_cidr("10.200.0.0/16"), 32)};
+        hub_cfg.neighbors.push_back(std::move(na));
+
+        LinkNeighborConfig nb;
+        nb.link = "to-b";
+        nb.remote_asn = 65300;
+        nb.keepalive_sec = 3;
+        nb.hold_time_sec = 9;
+        nb.allow_in_prefixes = {PrefixRule(must_cidr("10.200.0.0/16"), 32)};
+        nb.allow_out_prefixes = {PrefixRule(must_cidr("10.200.0.0/16"), 32)};
+        hub_cfg.neighbors.push_back(std::move(nb));
+    }
+
+    auto tun_a = std::make_shared<MemoryTunDevice>("tunPepA", 4000);
+    auto tun_hub = std::make_shared<MemoryTunDevice>("tunPepHub", 4000);
+    auto tun_b = std::make_shared<MemoryTunDevice>("tunPepB", 4000);
+    OverlayRouter router_a(make_node_cfg(65200, "10.200.2.1", "10.200.2.1/32", "to-hub", 65100),
+                           OverlayRouter::Options{.custom_tun = tun_a});
+    OverlayRouter router_hub(hub_cfg, OverlayRouter::Options{.custom_tun = tun_hub});
+    OverlayRouter router_b(make_node_cfg(65300, "10.200.3.1", "10.200.3.1/32", "to-hub", 65100),
+                           OverlayRouter::Options{.custom_tun = tun_b});
+
+    assert(router_a.add_peer_link("to-hub", a_to_hub, err));
+    assert(router_hub.add_peer_link("to-a", hub_to_a, err));
+    assert(router_hub.add_peer_link("to-b", hub_to_b, err));
+    assert(router_b.add_peer_link("to-hub", b_to_hub, err));
+    assert(router_a.start(err));
+    assert(router_hub.start(err));
+    assert(router_b.start(err));
+
+    assert(wait_until([&] {
+        return router_a.current_fib()->lookup(must_ip("10.200.3.1")) != nullptr &&
+               router_b.current_fib()->lookup(must_ip("10.200.2.1")) != nullptr;
+    }));
+
+    // Attach endpoint UserSpaceStacks to A's and B's MemoryTunDevices.
+    std::mutex srv_mu;
+    std::condition_variable srv_cv;
+    std::shared_ptr<ip_stack::TunnelStream> accepted_stream;
+    std::atomic<bool> refuse_ports{false};
+
+    auto stack_a = std::make_unique<ip_stack::UserSpaceStack>(
+        4000,
+        [&](uint64_t, std::vector<uint8_t> pkt) {
+            (void)router_a.memory_tun()->inject_from_host(pkt);
+        },
+        nullptr);
+    auto stack_b = std::make_unique<ip_stack::UserSpaceStack>(
+        4000,
+        [&](uint64_t, std::vector<uint8_t> pkt) {
+            (void)router_b.memory_tun()->inject_from_host(pkt);
+        },
+        [&](uint64_t, Destination, std::shared_ptr<ip_stack::TunnelStream> s) {
+            std::lock_guard<std::mutex> lk(srv_mu);
+            accepted_stream = std::move(s);
+            srv_cv.notify_all();
+        });
+
+    router_a.memory_tun()->set_host_callback([&](std::span<const uint8_t> pkt) {
+        stack_a->receive_ip_packet(0, pkt.data(), pkt.size());
+    });
+    router_b.memory_tun()->set_host_callback([&](std::span<const uint8_t> pkt) {
+        if (refuse_ports.load(std::memory_order_acquire) && pkt.size() >= 40 && pkt[9] == 6) {
+            const size_t ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
+            if (ihl + 20 <= pkt.size()) {
+                const uint8_t* tcp = pkt.data() + ihl;
+                const uint8_t flags = tcp[13];
+                if ((flags & 0x02u) != 0 && (flags & 0x10u) == 0) {
+                    const uint16_t sp = static_cast<uint16_t>((uint16_t(tcp[0]) << 8) | tcp[1]);
+                    const uint16_t dp = static_cast<uint16_t>((uint16_t(tcp[2]) << 8) | tcp[3]);
+                    const uint32_t seq = (uint32_t(tcp[4]) << 24) | (uint32_t(tcp[5]) << 16) |
+                                         (uint32_t(tcp[6]) << 8) | tcp[7];
+                    auto rst = ip_stack::build_tcp_ip_packet(
+                        must_ip("10.200.3.1"), dp, must_ip("10.200.2.1"), sp,
+                        0, seq + 1, 0x14, 0, {}, nullptr, 0);
+                    (void)router_b.memory_tun()->inject_from_host(rst);
+                    return;
+                }
+            }
+        }
+        stack_b->receive_ip_packet(0, pkt.data(), pkt.size());
+    });
+
+    std::atomic<bool> stop_ticks{false};
+    std::thread tick_thr([&] {
+        while (!stop_ticks.load(std::memory_order_acquire)) {
+            stack_a->tick();
+            stack_b->tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+
+    // 2a. Proxied TCP flow on port 8080: bidirectional 256 KiB payload with Jumbo MTU 4000.
+    auto client_s = stack_a->dial_tcp(must_ip("10.200.2.1"), must_ip("10.200.3.1"), 8080, 3000);
+    assert(client_s != nullptr);
+    std::shared_ptr<ip_stack::TunnelStream> server_s;
+    {
+        std::unique_lock<std::mutex> lk(srv_mu);
+        assert(srv_cv.wait_for(lk, std::chrono::seconds(3), [&] { return accepted_stream != nullptr; }));
+        server_s = std::move(accepted_stream);
+    }
+
+    constexpr size_t kTransferBytes = 256 * 1024;
+    std::vector<uint8_t> send_c2s(kTransferBytes);
+    std::vector<uint8_t> send_s2c(kTransferBytes);
+    for (size_t i = 0; i < kTransferBytes; ++i) {
+        send_c2s[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+        send_s2c[i] = static_cast<uint8_t>((i * 17u + 13u) & 0xFFu);
+    }
+    std::vector<uint8_t> recv_c2s;
+    std::vector<uint8_t> recv_s2c;
+    recv_c2s.reserve(kTransferBytes);
+    recv_s2c.reserve(kTransferBytes);
+
+    std::thread srv_io([&] {
+        std::thread srv_wr([&] {
+            assert(server_s->write(send_s2c.data(), send_s2c.size()) == send_s2c.size());
+            server_s->finish_downlink();
+        });
+        uint8_t buf[32768];
+        for (;;) {
+            const size_t n = server_s->read(buf, sizeof(buf));
+            if (n == 0) break;
+            recv_c2s.insert(recv_c2s.end(), buf, buf + n);
+        }
+        srv_wr.join();
+    });
+
+    std::thread cli_wr([&] {
+        assert(client_s->write(send_c2s.data(), send_c2s.size()) == send_c2s.size());
+        client_s->finish_downlink();
+    });
+    uint8_t rbuf[32768];
+    for (;;) {
+        const size_t n = client_s->read(rbuf, sizeof(rbuf));
+        if (n == 0) break;
+        recv_s2c.insert(recv_s2c.end(), rbuf, rbuf + n);
+    }
+    cli_wr.join();
+    srv_io.join();
+    assert(recv_c2s == send_c2s);
+    assert(recv_s2c == send_s2c);
+
+    const auto pstats1 = router_hub.transit_pep_stats();
+    assert(pstats1.sessions_established == 1);
+    assert(pstats1.bytes_proxied >= 2 * kTransferBytes);
+
+    // 2b. Excluded port (9999) bypasses PEP completely and succeeds via direct L3 forwarding.
+    auto excl_client = stack_a->dial_tcp(must_ip("10.200.2.1"), must_ip("10.200.3.1"), 9999, 3000);
+    assert(excl_client != nullptr);
+    {
+        std::unique_lock<std::mutex> lk(srv_mu);
+        assert(srv_cv.wait_for(lk, std::chrono::seconds(3), [&] { return accepted_stream != nullptr; }));
+        auto excl_srv = std::move(accepted_stream);
+        const char msg[] = "bypass-ok";
+        assert(excl_client->write(reinterpret_cast<const uint8_t*>(msg), sizeof(msg)) == sizeof(msg));
+        uint8_t got[32]{};
+        assert(excl_srv->read(got, sizeof(got)) == sizeof(msg));
+        assert(std::memcmp(got, msg, sizeof(msg)) == 0);
+        excl_client->abort();
+        excl_srv->abort();
+    }
+    assert(router_hub.transit_pep_stats().sessions_established == 1);
+
+    // 2c. Closed-port truthful RST: Hub must NOT spoof SYN-ACK when B refuses with RST.
+    refuse_ports.store(true, std::memory_order_release);
+    auto refused = stack_a->dial_tcp(must_ip("10.200.2.1"), must_ip("10.200.3.1"), 8081, 2000);
+    assert(refused == nullptr);
+    assert(router_hub.transit_pep_stats().sessions_failed >= 1);
+    refuse_ports.store(false, std::memory_order_release);
+
+    // 2d. Hot-reload disabling `transitTcpPep` does not require restart and lets new flows bypass.
+    RouterConfig hub_reload_cfg = hub_cfg;
+    hub_reload_cfg.transit_tcp_pep.enabled = false;
+    bool req_restart = false;
+    std::map<std::string, std::shared_ptr<PeerLink>> hub_links = {
+        {"to-a", hub_to_a}, {"to-b", hub_to_b},
+    };
+    assert(router_hub.reload(hub_reload_cfg, hub_links, {}, req_restart, err));
+    assert(!req_restart);
+
+    const uint64_t est_before = router_hub.transit_pep_stats().sessions_established;
+    auto post_reload_cli = stack_a->dial_tcp(must_ip("10.200.2.1"), must_ip("10.200.3.1"), 8082, 3000);
+    assert(post_reload_cli != nullptr);
+    {
+        std::unique_lock<std::mutex> lk(srv_mu);
+        assert(srv_cv.wait_for(lk, std::chrono::seconds(3), [&] { return accepted_stream != nullptr; }));
+        auto s = std::move(accepted_stream);
+        post_reload_cli->abort();
+        s->abort();
+    }
+    assert(router_hub.transit_pep_stats().sessions_established == est_before);
+
+    stop_ticks.store(true, std::memory_order_release);
+    tick_thr.join();
+    router_a.memory_tun()->set_host_callback({});
+    router_b.memory_tun()->set_host_callback({});
+    stack_a->close_all();
+    stack_b->close_all();
+    router_a.stop();
+    router_hub.stop();
+    router_b.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -4047,8 +4344,11 @@ int main() {
     std::printf("[11/12] Security & protocol hardening regressions...\n");
     test_security_and_protocol_hardening_regressions();
 
-    std::printf("[12/12] Multi-bit FIB LPM trie & PeerLinkTxWave scoping...\n");
+    std::printf("[12/13] Multi-bit FIB LPM trie & PeerLinkTxWave scoping...\n");
     test_multibit_fib_lpm_and_tx_wave();
+
+    std::printf("[13/13] Transit Split-TCP PEP, Jumbo MTU & route initcwnd/initrwnd...\n");
+    test_transit_tcp_pep_and_route_metrics();
 
     std::printf("ALL BGP & FIB TESTS PASSED.\n");
     return 0;

@@ -219,7 +219,7 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
         return std::nullopt;
     }
     static const std::set<std::string> kAllowedTopKeys = {
-        "asn", "routerId", "maxPaths", "tun", "networks", "routeMaps",
+        "asn", "routerId", "maxPaths", "tun", "transitTcpPep", "networks", "routeMaps",
         "listen", "listenPort", "neighbors", "externalNeighbors",
     };
     for (auto it = j.begin(); it != j.end(); ++it) {
@@ -281,7 +281,9 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
             error = "'bgp.tun' must be a JSON object";
             return std::nullopt;
         }
-        static const std::set<std::string> kAllowedTunKeys = {"enabled", "name", "addresses", "mtu"};
+        static const std::set<std::string> kAllowedTunKeys = {
+            "enabled", "name", "addresses", "mtu", "initcwnd", "initrwnd",
+        };
         for (auto it = jt.begin(); it != jt.end(); ++it) {
             if (kAllowedTunKeys.count(it.key()) == 0) {
                 error = "unknown key in 'bgp.tun': " + it.key();
@@ -310,6 +312,22 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
             }
             cfg.tun.mtu = static_cast<uint16_t>(m);
         }
+        if (jt.contains("initcwnd")) {
+            uint64_t v = 0;
+            if (!read_bgp_json_u64(jt["initcwnd"], 1000ULL, v)) {
+                error = "'bgp.tun.initcwnd' must be in 0..1000";
+                return std::nullopt;
+            }
+            cfg.tun.initcwnd = static_cast<uint32_t>(v);
+        }
+        if (jt.contains("initrwnd")) {
+            uint64_t v = 0;
+            if (!read_bgp_json_u64(jt["initrwnd"], 1000ULL, v)) {
+                error = "'bgp.tun.initrwnd' must be in 0..1000";
+                return std::nullopt;
+            }
+            cfg.tun.initrwnd = static_cast<uint32_t>(v);
+        }
         if (jt.contains("addresses")) {
             if (!jt["addresses"].is_array()) {
                 error = "'bgp.tun.addresses' must be an array";
@@ -324,6 +342,73 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
                 if (!ic.has_value()) return std::nullopt;
                 cfg.tun.addresses.push_back(*ic);
             }
+        }
+    }
+
+    if (j.contains("transitTcpPep")) {
+        const auto& jp = j["transitTcpPep"];
+        if (!jp.is_object()) {
+            error = "'bgp.transitTcpPep' must be a JSON object";
+            return std::nullopt;
+        }
+        static const std::set<std::string> kAllowedPepKeys = {
+            "enabled", "prefixes", "excludePorts", "maxSessions", "idleTimeoutSec",
+        };
+        for (auto it = jp.begin(); it != jp.end(); ++it) {
+            if (kAllowedPepKeys.count(it.key()) == 0) {
+                error = "unknown key in 'bgp.transitTcpPep': " + it.key();
+                return std::nullopt;
+            }
+        }
+        cfg.transit_tcp_pep.enabled = true;
+        if (jp.contains("enabled")) {
+            if (!jp["enabled"].is_boolean()) {
+                error = "'bgp.transitTcpPep.enabled' must be a boolean";
+                return std::nullopt;
+            }
+            cfg.transit_tcp_pep.enabled = jp["enabled"].get<bool>();
+        }
+        if (jp.contains("prefixes")) {
+            if (!jp["prefixes"].is_array()) {
+                error = "'bgp.transitTcpPep.prefixes' must be an array";
+                return std::nullopt;
+            }
+            for (const auto& item : jp["prefixes"]) {
+                auto rule = PrefixRule::parse(item, &error);
+                if (!rule.has_value()) return std::nullopt;
+                cfg.transit_tcp_pep.prefixes.push_back(*rule);
+            }
+        }
+        if (jp.contains("excludePorts")) {
+            if (!jp["excludePorts"].is_array()) {
+                error = "'bgp.transitTcpPep.excludePorts' must be an array";
+                return std::nullopt;
+            }
+            cfg.transit_tcp_pep.exclude_ports.clear();
+            for (const auto& item : jp["excludePorts"]) {
+                uint64_t p = 0;
+                if (!read_bgp_json_u64(item, 65535ULL, p) || p == 0) {
+                    error = "'bgp.transitTcpPep.excludePorts' entries must be in 1..65535";
+                    return std::nullopt;
+                }
+                cfg.transit_tcp_pep.exclude_ports.push_back(static_cast<uint16_t>(p));
+            }
+        }
+        if (jp.contains("maxSessions")) {
+            uint64_t ms = 0;
+            if (!read_bgp_json_u64(jp["maxSessions"], 2048ULL, ms) || ms < 1) {
+                error = "'bgp.transitTcpPep.maxSessions' must be in 1..2048";
+                return std::nullopt;
+            }
+            cfg.transit_tcp_pep.max_sessions = static_cast<uint32_t>(ms);
+        }
+        if (jp.contains("idleTimeoutSec")) {
+            uint64_t it = 0;
+            if (!read_bgp_json_u64(jp["idleTimeoutSec"], 3600ULL, it) || it < 10) {
+                error = "'bgp.transitTcpPep.idleTimeoutSec' must be in 10..3600";
+                return std::nullopt;
+            }
+            cfg.transit_tcp_pep.idle_timeout_sec = static_cast<uint32_t>(it);
         }
     }
 

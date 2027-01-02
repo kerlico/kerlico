@@ -10,7 +10,10 @@ namespace kerlico::ip_stack {
 
 void UserSpaceStack::TcpConn::on_segment(
     const ParsedTcpSegment& seg, std::vector<std::vector<uint8_t>>& out_pkts,
-    bool& became_established) {
+    bool& became_established,
+    std::function<void()>* out_event_cb,
+    std::function<void(bool)>* out_connect_cb,
+    bool* out_connect_ok) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto now = std::chrono::steady_clock::now();
     last_active_ = now;
@@ -18,6 +21,15 @@ void UserSpaceStack::TcpConn::on_segment(
 
     if (state_ == State::SynSent) {
         handle_syn_sent_locked(seg, now, out_pkts);
+        if (state_ == State::Established && connect_cb_) {
+            if (out_connect_cb) *out_connect_cb = std::move(connect_cb_);
+            if (out_connect_ok) *out_connect_ok = true;
+            connect_cb_ = {};
+        } else if (state_ == State::Closed && connect_cb_) {
+            if (out_connect_cb) *out_connect_cb = std::move(connect_cb_);
+            if (out_connect_ok) *out_connect_ok = false;
+            connect_cb_ = {};
+        }
         return;
     }
 
@@ -58,6 +70,10 @@ void UserSpaceStack::TcpConn::on_segment(
     if (seg.flags & kTcpRst) {
         if (seg.seq == rcv_nxt_) {
             mark_aborted_locked();
+            if (out_event_cb && event_cb_) {
+                *out_event_cb = event_cb_;
+                event_cb_ = {};
+            }
         } else {
             emit_challenge_ack_locked(now, out_pkts);
         }
@@ -108,8 +124,24 @@ void UserSpaceStack::TcpConn::on_segment(
         return;
     }
 
+    const size_t prev_unread = unread_bytes_locked();
+    const bool prev_eof = peer_eof_;
+    const size_t prev_inflight = in_flight_bytes_;
+    const uint32_t prev_peer_wnd = peer_wnd_;
+
     handle_ack_locked(seg, now, just_established, out_pkts);
     handle_payload_locked(seg, out_pkts);
+
+    if (out_event_cb && event_cb_) {
+        const bool readable_changed = (unread_bytes_locked() > prev_unread) ||
+                                      (peer_eof_ && !prev_eof) ||
+                                      aborted_ || state_ == State::Closed;
+        const bool writable_changed = (in_flight_bytes_ < prev_inflight) ||
+                                      (peer_wnd_ > prev_peer_wnd);
+        if (readable_changed || writable_changed) {
+            *out_event_cb = event_cb_;
+        }
+    }
 }
 
 void UserSpaceStack::TcpConn::handle_syn_sent_locked(

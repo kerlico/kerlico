@@ -242,7 +242,9 @@ Transit traffic moves between `PeerLink` instances through the user-space FIB. A
 | Forwarding ingress | Either | `PortForwardManager` injects tracked TCP and UDP flows through `OverlayForwardClientTun` directly into `FibRouter`. |
 | Workload or edge | `true` | Linux uses `/dev/net/tun` with default name `kerlico%d`. macOS uses `utun`. Host applications can listen on the overlay IP. |
 
-`KernelRouteSync` uses `NETLINK_ROUTE` or `PF_ROUTE` for authorized learned prefixes (`allowInPrefixes`). It preserves the host default routes `0.0.0.0/0` and `::/0` and keeps peer, assist and mapped endpoint routes on the physical gateway. Route removal failures appear in `last_failures()`. The router retains the affected keys for a retry and keeps underlay reservations until covering routes are withdrawn. Before closing the TUN, the router retries each failed deletion once. It retains any errors for inspection and makes no further attempts after releasing the interface. Kerlico leaves host firewall rules to the administrator.
+`KernelRouteSync` uses `NETLINK_ROUTE` or `PF_ROUTE` for authorized learned prefixes (`allowInPrefixes`). On Linux, `bgp.tun.initcwnd` and `bgp.tun.initrwnd` (`0..1000`) attach `RTA_METRICS` (`RTAX_INITCWND` / `RTAX_INITRWND`) to overlay TUN routes while leaving underlay bypass routes untouched. It preserves the host default routes `0.0.0.0/0` and `::/0` and keeps peer, assist and mapped endpoint routes on the physical gateway. Route removal failures appear in `last_failures()`. The router retains the affected keys for a retry and keeps underlay reservations until covering routes are withdrawn. Before closing the TUN, the router retries each failed deletion once. It retains any errors for inspection and makes no further attempts after releasing the interface. Kerlico leaves host firewall rules to the administrator.
+
+Optional `bgp.transitTcpPep` (`enabled`, `prefixes`, `excludePorts` defaulting to `[179]`, `maxSessions` in `1..2048`, `idleTimeoutSec` in `10..3600`) enables transparent Split-TCP acceleration for peer-to-peer transit TCP flows at an intermediate BGP router. `TransitTcpPep` preserves the original source and destination 4-tuple on both halves, defers `SYN-ACK` to the client until the real destination accepts (propagating `RST` on closed ports), bridges both `16 MiB` (`WS = 8`, SACK) halves without per-connection threads, and supports hot reload without resetting BGP sessions.
 
 A top-level `forwards` entry specifies `tag`, `listen`, `ports` (single port, array or `start-end` range), `transport` (`tcp`, `udp` or `both`), `target` and optional `targetPort` and `targetPortMode` (`offset` or `fixed`). The limit is 16,384 socket bindings. The source comes from `bgp.tun.addresses` or a `bgp.routerId` within `bgp.networks`. The remote host receives routed packets through its usual interface.
 
@@ -304,7 +306,7 @@ The executable and integration tests link the server library and the generated r
 | `sdk/kerlico/core` | `Destination`, `Exit`, `OutboundChoice`, `Settings`, listener utilities, socket tuning, containers and parallel crypto helpers |
 | `sdk/kerlico/dns` | DNS messages, lookup, cache, FakeDNS and listeners |
 | `sdk/kerlico/outbound` | Node rules, dialing, landing failover, relay, statistics and peer connection coordination |
-| `sdk/kerlico/ip_stack` | User-space IPv4 and IPv6 stack for tunnels and forwarded flows. TCP uses an 8 MiB window, scale 7 and RFC 2018 SACK. |
+| `sdk/kerlico/ip_stack` | User-space IPv4 and IPv6 stack for tunnels, forwarded flows, and transit Split-TCP PEP. TCP uses a 16 MiB window, scale 8 and RFC 2018 SACK. |
 | `sdk/kerlico/module` | `ProtocolModule`, `ModuleRegistry`, `InboundSpec`, `LandingSpec`, `LinkSpec`, `PeerLink`, `BgpByteChannel` and JSON helpers |
 | `sdk/kerlico/bgp` | BGP speaker, forwarding table, TUN and host route synchronization |
 | `sdk/kerlico/server` | `ServerConfig`, `PortForwardManager`, management API and `Server` lifecycle |

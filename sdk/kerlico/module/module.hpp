@@ -97,8 +97,8 @@ enum class LinkReliabilityMode : uint8_t {
 struct LinkReliabilityConfig {
     bool enabled{false};
     LinkReliabilityMode mode{LinkReliabilityMode::Adaptive};
-    uint32_t window_ms{5};            // Max receiver reorder / FEC playout hold (1..50 ms)
-    uint32_t flush_ms{2};             // Max sender partial-block FEC parity flush delay (1..25 ms, <= window_ms)
+    uint32_t window_ms{5};            // Max receiver reorder / FEC playout hold (1..200 ms)
+    uint32_t flush_ms{2};             // Max sender partial-block FEC parity flush delay (1..50 ms, <= window_ms)
     uint32_t jitter_buffer_ms{0};     // Optional constant playout smoothing delay (0..20 ms, <= window_ms)
     uint8_t data_shards{4};           // Systematic FEC data shards K (2..16)
     uint8_t parity_shards{1};         // Cauchy RS parity shards M (1..4)

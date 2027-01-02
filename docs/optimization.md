@@ -602,3 +602,20 @@ Public-network A/B measurements across three overseas BGP mesh paths (`MTU 1360`
 | `rfc-hk -> aws-tyo` (`~49 ms` RTT) | `P=4` TCP | `1,059.7 Mbit/s` (`TUN` drops `+11,164`) | `1,429.8 Mbit/s` (`TUN` drops `0`) | `+34.9%`, `rx_loop` CPU `-22%`, `lowEntropy=true` AVX2 `968 Mbit/s` |
 | `bwg-lax -> contabo-fr` (`~142 ms` RTT) | `P=4` TCP | `TUN` drops `+3,491` | `TUN` drops `0` | `1 s` ramp `+50%`, process CPU `-27.6%` |
 | `bwg-lax -> contabo-fr -> rfc-hk` (2-hop transit, `~340 ms` RTT) | `P=1` / `P=4` TCP | `15.2` / `46.1 Mbit/s` | `32.4` / `95.7 Mbit/s` | `2.13x` (`P=1`) / `2.08x` (`P=4`) |
+
+### 7.12 Long-distance TCP mesh acceleration: Jumbo MTU, route `initcwnd`, `16 MiB` transit Split-TCP PEP, CoDel AQM, and `O(1)` cross-slot FEC
+
+See `sdk/kerlico/bgp/transit_pep.cpp`, `sdk/kerlico/bgp/route_sync.cpp`, `sdk/kerlico/bgp/fib.cpp`, `sdk/kerlico/ip_stack/tcp.hpp`, `protocols/nitrogen/src/slot_stream.hpp`, `protocols/nitrogen/src/reliability.cpp`, and `protocols/nitrogen/src/session.cpp`.
+
+1. **Jumbo overlay MTU (`4000..9000 B`) and Netlink `RTA_METRICS` (`initcwnd` / `initrwnd`).** Because Nitrogen rides a stream-oriented TCP carrier with kernel TSO/GSO segmentation, the overlay TUN MTU is independent of the `1500 B` public WAN MTU. Raising `kerlico0` MTU to `4000 B` (`MSS 3948 B`) triples inner `IW10`, cuts TUN syscalls and reverse ACKs by `3x`, and pairs with `9,216 B` transit scratch buffers (`FibRouter::forward_internal`) and `9,216 B` `SlotStream` pool recycling for zero heap allocation on jumbo frames. `KernelRouteSync` attaches Linux `RTAX_INITCWND` / `RTAX_INITRWND` to overlay routes via nested `RTA_METRICS`.
+2. **Zero-thread transparent transit Split-TCP PEP (`16 MiB`, `WS = 8`).** On multi-hop transoceanic transit paths (`~340 ms` RTT), `TransitTcpPep` splits peer-to-peer transit TCP flows into two independent `16 MiB` (`WS = 8`, RFC 2018 SACK) halves using non-blocking event callbacks (`try_read_nonblock` / `try_write_nonblock`) inside `PeerLinkTxWave` scopes, deferring client `SYN-ACK` until the destination completes its handshake and propagating `RST` on refusal.
+3. **CoDel standing-queue AQM and lock-free `O(1)` cross-slot FEC.** `SlotStream` tracks per-record sojourn times and drops at most one packet per CoDel interval only when queue depth stays `>= 1.5 MiB` with sojourn `>= 250 ms` for `>= 300 ms`, curbing standing bufferbloat without triggering false drops during `200 ms` transoceanic TCP retransmissions. The reliability engine extends `windowMs` (`1..200 ms`) and `flushMs` (`1..50 ms`), scales the reorder ring to `8,192` slots with bounded gap scans, replaces linear FEC lookup with an `O(1)` `1,024`-group direct ring, and stages striped shards via lock-free `FastSlotTable` and `PeerLinkTxWave`.
+
+Transoceanic canary A/B measurements across `bwg-lax <-> contabo-fr <-> rfc-hk` (8 s TCP runs, Linux `bbr + fq`):
+
+| Transoceanic path | Workload | Baseline (`MTU 1360`, `streams 4`, no PEP) | Optimized (`MTU 4000`, `initcwnd 32`, `streams 8`, Split-TCP PEP) | Delta |
+|---|---|---|---|---|
+| `bwg-lax -> contabo-fr` (`~145 ms`) | `P=1` / `P=4` | `123.2` / `369.9 Mbit/s` (`1 s`: `6.3` / `25.2`) | `192.4–235.3` / `350.9–382.4 Mbit/s` (`1 s`: `14.7` / `51.4`) | `P=1 +56..91%`, `1 s` ramp `2.0–2.3x` |
+| `rfc-hk -> contabo-fr` (`~240 ms`) | `P=1` / `P=4` | `138.4` / `297.8 Mbit/s` (`1 s`: `1.0` / `7.3`, `rtt 627 ms`) | `145.9` / `325.2 Mbit/s` (`1 s`: `10.5` / `37.7`, `rtt 254 ms`) | `P=4 +9.2%` (`> 304 Mbit/s` raw 4-stream WAN), `1 s` ramp `5.2–10.5x`, RTT `-59%` |
+| `bwg-lax -> contabo-fr -> rfc-hk` (2-hop) | `P=1` / `P=4` | `45.9` / `181.8 Mbit/s` (`1 s`: `1.0` / `4.2`, `rtt 451 / 761 ms`) | `128.6` / `196.5–218.5 Mbit/s` (`1 s`: `14.7` / `64.0`, `rtt 150 / 172 ms`) | `P=1 2.80x`, `1 s` ramp `14.7–15.2x`, RTT `-67..-77%` |
+| `rfc-hk -> contabo-fr -> bwg-lax` (2-hop) | `P=1` / `P=4` | `85.0` / `110.2 Mbit/s` (`1 s`: `1.0` / `4.2`, `rtt 396 / 1257 ms`) | `173.5` / `184.1–266.2 Mbit/s` (`1 s`: `11.5` / `76.5`, `rtt 255 / 223 ms`) | `P=1 2.04x` (`98%` of single-hop raw WAN `176.9 Mbit/s`), `P=4 1.67–2.42x`, `1 s` ramp `11.5–18.2x` |

@@ -7,13 +7,13 @@
 
 namespace kerlico::ip_stack {
 
-inline constexpr size_t kMaxRcvBuffer = 8 * 1024 * 1024;
-inline constexpr size_t kMaxSndBuffer = 8 * 1024 * 1024;
-inline constexpr uint8_t kDefaultRcvWsShift = 7;  // 65535 << 7 (~8 MiB) RFC 7323 window scale
+inline constexpr size_t kMaxRcvBuffer = 16 * 1024 * 1024;
+inline constexpr size_t kMaxSndBuffer = 16 * 1024 * 1024;
+inline constexpr uint8_t kDefaultRcvWsShift = 8;  // 65535 << 8 (~16 MiB) RFC 7323 window scale
 inline constexpr size_t kReactorReadQuantum = 256 * 1024;
 inline constexpr size_t kMaxOooSegments = 64;
 inline constexpr size_t kMaxOooBytes = 2 * 1024 * 1024;
-inline constexpr size_t kMaxTxSegments = 8192;
+inline constexpr size_t kMaxTxSegments = 16384;
 inline constexpr size_t kMaxWriteBatchSegments = 256;
 inline constexpr int kMaxTcpRetries = 8;
 inline constexpr int kMaxSynReceivedRetries = 3;
@@ -119,9 +119,17 @@ public:
 
     void on_segment(const ParsedTcpSegment& seg,
                     std::vector<std::vector<uint8_t>>& out_pkts,
-                    bool& became_established);
+                    bool& became_established,
+                    std::function<void()>* out_event_cb = nullptr,
+                    std::function<void(bool)>* out_connect_cb = nullptr,
+                    bool* out_connect_ok = nullptr);
     size_t read(uint8_t* buffer, size_t capacity);
     int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms);
+    size_t try_read_nonblock(uint8_t* buffer, size_t capacity, bool& eof_out, bool& err_out);
+    size_t try_write_nonblock(const uint8_t* data, size_t length, bool& err_out);
+    void set_event_callback(std::function<void()> cb);
+    void set_connect_callback(std::function<void(bool)> cb);
+    void set_idle_timeout_sec(uint32_t sec);
     size_t stage_locked(const uint8_t* data, size_t length, Pending& batch,
                         size_t max_packets = 0);
     size_t write(const uint8_t* data, size_t length);
@@ -130,7 +138,10 @@ public:
 
     // Returns true if this connection should be removed from the stack table.
     bool on_tick(std::chrono::steady_clock::time_point now,
-                 std::vector<std::vector<uint8_t>>& out_pkts);
+                 std::vector<std::vector<uint8_t>>& out_pkts,
+                 std::function<void()>* out_event_cb = nullptr,
+                 std::function<void(bool)>* out_connect_cb = nullptr,
+                 bool* out_connect_ok = nullptr);
 
 private:
     TcpConn(std::shared_ptr<StackCore> core, FlowTuple tuple);
@@ -183,6 +194,8 @@ private:
     std::condition_variable connect_cv_;
     std::condition_variable read_cv_;
     std::condition_variable write_cv_;
+    std::function<void()> event_cb_;
+    std::function<void(bool)> connect_cb_;
 
     State state_{State::Closed};
     bool dispatched_{false};
