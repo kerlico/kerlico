@@ -1682,16 +1682,16 @@ static void check_address_l3_simultaneous_close_and_tx_cap_regressions() {
         std::vector<uint8_t> full_seg(1360, 0x5Au);
         uint32_t seq = 1001;
         ack_count = 0;
-        for (int i = 0; i < 7; ++i) {
+        for (int i = 0; i < 3; ++i) {
             auto seg = build_tcp_ip_packet(a, 50000, b, 443, seq, srv_iss + 1, kTcpAck, 65535, {}, full_seg.data(), full_seg.size());
             stack.receive_ip_packet(1, seg.data(), seg.size());
             seq += 1360;
         }
         assert(ack_count == 0);
 
-        // 8th full segment triggers one coalesced ACK covering all 8 segments.
-        auto seg8 = build_tcp_ip_packet(a, 50000, b, 443, seq, srv_iss + 1, kTcpAck, 65535, {}, full_seg.data(), full_seg.size());
-        stack.receive_ip_packet(1, seg8.data(), seg8.size());
+        // 4th full segment triggers one coalesced ACK covering all 4 segments.
+        auto seg4 = build_tcp_ip_packet(a, 50000, b, 443, seq, srv_iss + 1, kTcpAck, 65535, {}, full_seg.data(), full_seg.size());
+        stack.receive_ip_packet(1, seg4.data(), seg4.size());
         seq += 1360;
         assert(ack_count == 1);
         assert(last_ack == seq);

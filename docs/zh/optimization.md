@@ -634,3 +634,20 @@ macOS arm64 路径不含 Linux `io_uring` 的 `PBUF_RING` 或 eBPF `SOCKHASH`。
 | `contabo-fr -> bwg-lax`（`~165 ms`） | `P=1` / `P=4` | — | `~288` / `404 Mbit/s` | `374.5` / `390.7 Mbit/s`（单流 `0` 重传，RTT `165 ms`） |
 | `rfc-hk -> contabo-fr`（`~251 ms`） | `P=1` / `P=4` | `176.9` / `304.1 Mbit/s` | `145.9` / `337.4 Mbit/s`（RTT `254 / 572 ms`） | `211.9` / `319.3 Mbit/s`（RTT `251 / 258 ms`） |
 | `contabo-fr -> rfc-hk`（`~252 ms`） | `P=1` / `P=4` | — | `~142` / `302 Mbit/s` | `151.4` / `197.8 Mbit/s`（单流 `0` 重传，4 流受轻度运营商 UDP 限速） |
+
+### 7.14 独立实现的 Fake-TCP WireGuard 与混合传输核心转换
+
+实现见 `protocols/wireguard/src/faketcp.cpp`、`protocols/wireguard/src/peer_link.cpp`、`sdk/kerlico/bgp/fib.cpp`、`sdk/kerlico/bgp/transit_pep.cpp` 和 `sdk/kerlico/ip_stack/tcp.cpp`。
+
+1. **零拷贝 Linux `SOCK_RAW(IPPROTO_TCP)` Fake-TCP 载体（`transport: "faketcp"`）。** `WgPeerLink` 在完成模拟 `SYN` / `SYN|ACK` / `ACK` 三次握手（`WS = 7`）后，将 WireGuard 类型 1–4 数据报封装为 RFC 9293 TCP 报文（`PSH|ACK`），具备无锁单调 `seq`/`ack` 推进、经典 cBPF `SO_ATTACH_FILTER` 端口隔离、零外层 TCP 重传以及 `PeerLinkTxWave` 原地 `sendmmsg(32)` 批量封装。基于标准用户态 `SOCK_RAW` 可直接运行在 Linux `5.14` 至 `7.1` 内核上而无需 DKMS 或 eBPF，配合 `nftables` `priority raw` 的 `notrack` 与出站内核 `RST` 丢弃规则消除 `nf_conntrack` 开销与乱序误判。
+2. **混合传输边界转换（Fake-TCP/UDP WireGuard ↔ Nitrogen TCP）。** `FibRouter` 在转发路径上对 TCP `SYN` 与 `SYN|ACK` 报文的 MSS 选项执行原地裁剪（按 RFC 1624 增量更新校验和）以匹配出接口 MTU（IPv4 `1408 B` / IPv6 `1388 B` Fake-TCP 与 `4000 B` Nitrogen TCP），彻底消除 PMTUD 黑洞。`TransitTcpPep` 支持 `onlyOnTransportMismatch: true`（比对出入链路 `PeerLink::is_datagram_transport()`），使同类型 WireGuard 跳点保持直接 L3 转发，仅在数据报与流式传输边界处启用 `44 KiB` 突发限幅与 `4` 段 / `2 ms` 延迟 ACK 合并的分段转换。
+
+在 `bwg-lax`（Linux `5.14`）`<-> contabo-fr <-> rfc-hk` 上的跨洋 Fake-TCP 与混合传输隔离实测（8 s TCP、`initcwnd 32`、Linux `bbr + fq`）：
+
+| 路径与模式 | 负载 | WireGuard UDP（`MTU 1420`） | WireGuard Fake-TCP（`MTU 1408`） | 说明 |
+|---|---|---|---|---|
+| `contabo-fr -> rfc-hk`（`~190 ms`） | `P=1` / `P=4` | `151.4` / `197.8 Mbit/s` | `217.6` / `379.7 Mbit/s`（单流 `0` 重传） | 单流 `+44%`、4 流 `+92%`，绕过运营商 UDP 限速 |
+| `rfc-hk -> contabo-fr`（`~190 ms`） | `P=1` / `P=4` | `211.9` / `319.3 Mbit/s` | `234.6` / `346.9 Mbit/s` | 超过 200 万包 `txQdrops = 0` |
+| `bwg-lax <-> contabo-fr`（`~151 ms`，内核 `5.14`） | `P=4`（`LAX->FR` / `FR->LAX`） | `374.4` / `390.7 Mbit/s` | `386.2` / `378.0 Mbit/s`（单流 `FR->LAX 344.6`） | 内核 `5.14` 上跑满线速 |
+| 两跳 `LAX <-> HK`（纯 Fake-TCP，直接 L3） | `P=1` / `P=4`（`LAX->HK` / `HK->LAX`） | `60.8/149.3` 与 `84.3/161.5 Mbit/s` | `85.4/193.6` 与 `111.6/216.5 Mbit/s` | 提升 `+30..40%`，`onlyOnTransportMismatch` 自动旁路 PEP |
+| 两跳混合（`LAX` Fake-TCP `1408` `<-> FR <->` `HK` Nitrogen `4000`） | 直接 L3 + MSS 裁剪 vs 选择性 PEP | — | 直接：`58.3/153.1` 与 `111.4/177.3`（`mss 1356`）<br/>选择性 PEP：`LAX->HK P=4 144.5`（首秒 `79.7`），`HK->LAX P=1/P=4 133.4/149.6`（`mss 3960`，首秒 `35.7`） | 零 PMTUD 卡死；`44 KiB` 突发限幅将 Nitrogen 队列丢包降低 `97.2%`（`4,895 -> 135`），首秒爬坡提速 `2.8–5.9x` |

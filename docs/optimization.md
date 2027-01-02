@@ -635,3 +635,20 @@ Transoceanic WireGuard UDP canary measurements across `bwg-lax <-> contabo-fr <-
 | `contabo-fr -> bwg-lax` (`~165 ms`) | `P=1` / `P=4` | — | `~288` / `404 Mbit/s` | `374.5` / `390.7 Mbit/s` (`0` retrans on `P=1`, `rtt 165 ms`) |
 | `rfc-hk -> contabo-fr` (`~251 ms`) | `P=1` / `P=4` | `176.9` / `304.1 Mbit/s` | `145.9` / `337.4 Mbit/s` (`rtt 254 / 572 ms`) | `211.9` / `319.3 Mbit/s` (`rtt 251 / 258 ms`) |
 | `contabo-fr -> rfc-hk` (`~252 ms`) | `P=1` / `P=4` | — | `~142` / `302 Mbit/s` | `151.4` / `197.8 Mbit/s` (`0` retrans on `P=1`, mild carrier UDP shaping on `P=4`) |
+
+### 7.14 Clean-room Fake-TCP WireGuard and mixed-transport core conversion
+
+See `protocols/wireguard/src/faketcp.cpp`, `protocols/wireguard/src/peer_link.cpp`, `sdk/kerlico/bgp/fib.cpp`, `sdk/kerlico/bgp/transit_pep.cpp`, and `sdk/kerlico/ip_stack/tcp.cpp`.
+
+1. **Zero-copy Linux `SOCK_RAW(IPPROTO_TCP)` Fake-TCP carrier (`transport: "faketcp"`).** `WgPeerLink` encapsulates WireGuard Type 1–4 datagrams in RFC 9293 TCP segments (`PSH|ACK`) after a synthetic `SYN` / `SYN|ACK` / `ACK` handshake (`WS = 7`) with lock-free monotonic `seq`/`ack` tracking, classic cBPF `SO_ATTACH_FILTER` port isolation, zero outer TCP retransmission, and in-place `PeerLinkTxWave` `sendmmsg(32)` sealing. Running in user space on standard `SOCK_RAW` works across Linux kernels `5.14` through `7.1` without DKMS or eBPF dependencies, and pairs with `nftables` `priority raw` `notrack` + outbound kernel `RST` drop rules.
+2. **Mixed-transport boundary conversion (Fake-TCP/UDP WireGuard ↔ Nitrogen TCP).** `FibRouter` clamps TCP `SYN` and `SYN|ACK` MSS options in place (incremental RFC 1624 checksum update) to the egress link MTU (`1408 B` IPv4 / `1388 B` IPv6 Fake-TCP vs `4000 B` Nitrogen TCP), eliminating PMTUD stalls. `TransitTcpPep` supports `onlyOnTransportMismatch: true` (comparing ingress/egress `PeerLink::is_datagram_transport()`), leaving same-transport WireGuard hops on direct L3 forwarding while splitting flows crossing a datagram ↔ stream boundary with `44 KiB`-capped initial pacing bursts and `4`-segment / `2 ms` delayed ACK coalescing.
+
+Transoceanic Fake-TCP and mixed-transport canary measurements across `bwg-lax` (Linux `5.14`) `<-> contabo-fr <-> rfc-hk` (8 s TCP runs, `initcwnd 32`, Linux `bbr + fq`):
+
+| Path & mode | Workload | WireGuard UDP (`MTU 1420`) | WireGuard Fake-TCP (`MTU 1408`) | Notes |
+|---|---|---|---|---|
+| `contabo-fr -> rfc-hk` (`~190 ms`) | `P=1` / `P=4` | `151.4` / `197.8 Mbit/s` | `217.6` / `379.7 Mbit/s` (`0` retrans on `P=1`) | `+44%` (`P=1`) / `+92%` (`P=4`), bypasses carrier UDP shaping |
+| `rfc-hk -> contabo-fr` (`~190 ms`) | `P=1` / `P=4` | `211.9` / `319.3 Mbit/s` | `234.6` / `346.9 Mbit/s` | `txQdrops = 0` across `>2M` packets |
+| `bwg-lax <-> contabo-fr` (`~151 ms`, kernel `5.14`) | `P=4` (`LAX->FR` / `FR->LAX`) | `374.4` / `390.7 Mbit/s` | `386.2` / `378.0 Mbit/s` (`P=1` `FR->LAX 344.6`) | Full line rate on kernel `5.14` |
+| 2-hop `LAX <-> HK` (pure Fake-TCP, direct L3) | `P=1` / `P=4` (`LAX->HK` / `HK->LAX`) | `60.8/149.3` & `84.3/161.5 Mbit/s` | `85.4/193.6` & `111.6/216.5 Mbit/s` | `+30..40%`, `onlyOnTransportMismatch` bypassed PEP |
+| 2-hop Mixed (`LAX` Fake-TCP `1408` `<-> FR <->` `HK` Nitrogen `4000`) | Direct L3 + MSS clamp vs Selective PEP | — | Direct: `58.3/153.1` & `111.4/177.3` (`mss 1356`)<br/>Selective PEP: `P=4 LAX->HK 144.5` (`1 s 79.7`), `P=1/P=4 HK->LAX 133.4/149.6` (`mss 3960`, `1 s 35.7`) | Zero PMTUD stalls; `44 KiB` burst cap cut Nitrogen queue drops by `97.2%` (`4,895 -> 135`) and raised `1 s` ramp `2.8–5.9x` |
