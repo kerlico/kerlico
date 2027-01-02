@@ -131,7 +131,7 @@ void UserSpaceStack::TcpConn::on_segment(
     const uint32_t prev_peer_wnd = peer_wnd_;
 
     handle_ack_locked(seg, now, just_established, out_pkts);
-    handle_payload_locked(seg, out_pkts);
+    handle_payload_locked(seg, now, out_pkts);
 
     if (out_event_cb && event_cb_) {
         const bool readable_changed = (unread_bytes_locked() > prev_unread) ||
@@ -398,7 +398,7 @@ void UserSpaceStack::TcpConn::handle_ack_locked(
 }
 
 void UserSpaceStack::TcpConn::handle_payload_locked(
-    const ParsedTcpSegment& seg, Replies& out_pkts) {
+    const ParsedTcpSegment& seg, Time now, Replies& out_pkts) {
     bool has_fin = (seg.flags & kTcpFin) != 0;
     if (seg.payload_len == 0 && !has_fin) {
         return;
@@ -442,12 +442,24 @@ void UserSpaceStack::TcpConn::handle_payload_locked(
             deliver_locked(pay, accept_len);
             rcv_nxt_ += static_cast<uint32_t>(accept_len);
         }
+        const bool had_ooo = !ooo_segs_.empty();
         if (has_fin) {
             accept_peer_fin_locked();
         } else {
             drain_ooo_locked();
         }
-        out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+        const bool immediate_ack =
+            !cc_enabled() || has_fin || peer_eof_ || had_ooo || !ooo_segs_.empty() ||
+            accept_len < pay_len || accept_len < effective_mss_locked() ||
+            (++delayed_ack_segs_ >= kDelayedAckMaxSegs);
+        if (immediate_ack) {
+            delayed_ack_pending_ = false;
+            delayed_ack_segs_ = 0;
+            out_pkts.push_back(build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck));
+        } else if (!delayed_ack_pending_) {
+            delayed_ack_pending_ = true;
+            delayed_ack_since_ = now;
+        }
         if (adopted_fd_ >= 0) {
             shutdown_if_drained_locked();
             refresh_locked();
@@ -741,6 +753,8 @@ void UserSpaceStack::TcpConn::retransmit_missing_locked(
 }
 
 std::vector<uint8_t> UserSpaceStack::TcpConn::build_dup_ack_packet_locked() {
+    delayed_ack_pending_ = false;
+    delayed_ack_segs_ = 0;
     if (!use_sack_ || ooo_segs_.empty()) {
         return build_ctrl_packet_locked(snd_nxt_, rcv_nxt_, kTcpAck);
     }

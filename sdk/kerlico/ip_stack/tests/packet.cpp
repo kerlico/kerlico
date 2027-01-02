@@ -1644,6 +1644,79 @@ static void check_address_l3_simultaneous_close_and_tx_cap_regressions() {
         assert(ran.load(std::memory_order_acquire));
         assert(!reaper.spawn([] {}));
     }
+
+    // 8g. Delayed ACK coalescing under WAN congestion control: 8 full segments
+    // coalesce into 1 ACK, partial segments ACK immediately, and tick_at flushes after 2 ms.
+    {
+        const auto a = *IpAddr::parse("192.0.2.50");
+        const auto b = *IpAddr::parse("198.51.100.51");
+        uint32_t srv_iss = 0;
+        size_t ack_count = 0;
+        uint32_t last_ack = 0;
+        std::shared_ptr<TunnelStream> stream;
+        UserSpaceStack stack(
+            1400,
+            [&](uint64_t, std::vector<uint8_t> pkt) {
+                auto ip = parse_ip_packet(pkt.data(), pkt.size());
+                assert(ip.has_value());
+                auto t = parse_tcp_segment(ip->src, ip->dst, ip->l4, ip->l4_len);
+                assert(t.has_value());
+                if ((t->flags & (kTcpSyn | kTcpAck)) == (kTcpSyn | kTcpAck)) {
+                    srv_iss = t->seq;
+                } else if ((t->flags & kTcpAck) && t->payload_len == 0) {
+                    ++ack_count;
+                    last_ack = t->ack;
+                }
+            },
+            [&](uint64_t, auto, std::shared_ptr<TunnelStream> s) { stream = std::move(s); });
+        stack.set_congestion_control(true);
+
+        // MTU 1400 -> IPv4 MSS 1360.
+        const std::vector<uint8_t> syn_opts = {2, 4, 0x05, 0x50};
+        auto syn = build_tcp_ip_packet(a, 50000, b, 443, 1000, 0, kTcpSyn, 65535, syn_opts, nullptr, 0);
+        stack.receive_ip_packet(1, syn.data(), syn.size());
+        auto hs_ack = build_tcp_ip_packet(a, 50000, b, 443, 1001, srv_iss + 1, kTcpAck, 65535, {}, nullptr, 0);
+        stack.receive_ip_packet(1, hs_ack.data(), hs_ack.size());
+        assert(stream != nullptr);
+
+        std::vector<uint8_t> full_seg(1360, 0x5Au);
+        uint32_t seq = 1001;
+        ack_count = 0;
+        for (int i = 0; i < 7; ++i) {
+            auto seg = build_tcp_ip_packet(a, 50000, b, 443, seq, srv_iss + 1, kTcpAck, 65535, {}, full_seg.data(), full_seg.size());
+            stack.receive_ip_packet(1, seg.data(), seg.size());
+            seq += 1360;
+        }
+        assert(ack_count == 0);
+
+        // 8th full segment triggers one coalesced ACK covering all 8 segments.
+        auto seg8 = build_tcp_ip_packet(a, 50000, b, 443, seq, srv_iss + 1, kTcpAck, 65535, {}, full_seg.data(), full_seg.size());
+        stack.receive_ip_packet(1, seg8.data(), seg8.size());
+        seq += 1360;
+        assert(ack_count == 1);
+        assert(last_ack == seq);
+
+        // 2 full segments followed by a 3 ms tick flushes the delayed ACK.
+        for (int i = 0; i < 2; ++i) {
+            auto seg = build_tcp_ip_packet(a, 50000, b, 443, seq, srv_iss + 1, kTcpAck, 65535, {}, full_seg.data(), full_seg.size());
+            stack.receive_ip_packet(1, seg.data(), seg.size());
+            seq += 1360;
+        }
+        assert(ack_count == 1);
+        stack.tick_at(std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
+        assert(ack_count == 2);
+        assert(last_ack == seq);
+
+        // A small (< MSS) segment ACKs immediately.
+        const uint8_t small_byte = 0x77;
+        auto small_seg = build_tcp_ip_packet(a, 50000, b, 443, seq, srv_iss + 1, kTcpPsh | kTcpAck, 65535, {}, &small_byte, 1);
+        stack.receive_ip_packet(1, small_seg.data(), small_seg.size());
+        seq += 1;
+        assert(ack_count == 3);
+        assert(last_ack == seq);
+
+        stack.close_all();
+    }
 }
 
 int main() {

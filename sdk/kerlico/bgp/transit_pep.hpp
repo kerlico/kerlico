@@ -54,6 +54,14 @@ public:
         return enabled_.load(std::memory_order_acquire);
     }
 
+    bool only_on_transport_mismatch() const noexcept {
+        return only_on_transport_mismatch_.load(std::memory_order_acquire);
+    }
+
+    uint64_t active_session_count() const noexcept {
+        return active_sessions_.load(std::memory_order_acquire);
+    }
+
     /// Inspects a validated peer-to-peer transit IPv4/IPv6 packet. Returns `true`
     /// if the packet was consumed by the Split-TCP PEP, or `false` if the router
     /// should forward it via standard L3 IP forwarding.
@@ -61,7 +69,8 @@ public:
                            const ip_stack::IpAddr& src_ip,
                            const ip_stack::IpAddr& dst_ip,
                            uint16_t ingress_mtu,
-                           uint16_t egress_mtu);
+                           uint16_t egress_mtu,
+                           bool transport_mismatch = true);
 
     TransitTcpPepStats stats() const noexcept;
 
@@ -133,6 +142,8 @@ private:
 
     EmitPacketFn emit_fn_;
     std::atomic<bool> enabled_{false};
+    std::atomic<bool> only_on_transport_mismatch_{false};
+    std::atomic<uint64_t> active_sessions_{0};
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
     std::atomic<uint64_t> next_session_id_{1};

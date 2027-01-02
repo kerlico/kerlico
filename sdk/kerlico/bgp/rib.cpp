@@ -543,6 +543,10 @@ void BgpEngine::recompute_routing_locked() {
         NeighborIngressPolicy pol;
         pol.strict_rpf = sp->strict_rpf;
         pol.allow_in_prefixes = sp->allow_in_prefixes;
+        if (sp->link) {
+            pol.is_datagram_transport = sp->link->is_datagram_transport();
+            pol.link_mtu = sp->link->effective_mtu();
+        }
         if (sp->state == BgpFsmState::Established && sp->link &&
             !sp->link_retired->load(std::memory_order_acquire) &&
             is_link_data_usable(sp->latest_metrics)) {

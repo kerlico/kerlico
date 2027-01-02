@@ -648,13 +648,16 @@ struct TunConfig {
 /// Optional transparent transit Split-TCP PEP configuration (`bgp.transitTcpPep`).
 struct TransitTcpPepConfig {
     bool enabled{false};
+    bool only_on_transport_mismatch{false};
     std::vector<PrefixRule> prefixes;
     std::vector<uint16_t> exclude_ports{179};
     uint32_t max_sessions{512};
     uint32_t idle_timeout_sec{300};
 
     bool operator==(const TransitTcpPepConfig& o) const {
-        return enabled == o.enabled && prefixes == o.prefixes &&
+        return enabled == o.enabled &&
+               only_on_transport_mismatch == o.only_on_transport_mismatch &&
+               prefixes == o.prefixes &&
                exclude_ports == o.exclude_ports && max_sessions == o.max_sessions &&
                idle_timeout_sec == o.idle_timeout_sec;
     }

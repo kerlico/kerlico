@@ -230,6 +230,9 @@ public:
     /// Lightweight hot-path liveness/congestion queries avoiding full LinkMetrics snapshot locks.
     virtual bool fast_data_ready() const noexcept { return metrics().data_ready; }
     virtual bool fast_congested() const noexcept { return metrics().congested; }
+    /// True when the link carries packets over an unreliable datagram carrier (e.g. UDP or Fake-TCP
+    /// WireGuard) rather than a reliable stream carrier (e.g. Nitrogen over TCP).
+    virtual bool is_datagram_transport() const noexcept { return false; }
     virtual void set_telemetry_enabled(bool enabled) { (void)enabled; }
     virtual void stop() = 0;
 };
