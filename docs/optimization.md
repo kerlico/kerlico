@@ -619,3 +619,19 @@ Transoceanic canary A/B measurements across `bwg-lax <-> contabo-fr <-> rfc-hk` 
 | `rfc-hk -> contabo-fr` (`~240 ms`) | `P=1` / `P=4` | `138.4` / `297.8 Mbit/s` (`1 s`: `1.0` / `7.3`, `rtt 627 ms`) | `145.9` / `325.2 Mbit/s` (`1 s`: `10.5` / `37.7`, `rtt 254 ms`) | `P=4 +9.2%` (`> 304 Mbit/s` raw 4-stream WAN), `1 s` ramp `5.2–10.5x`, RTT `-59%` |
 | `bwg-lax -> contabo-fr -> rfc-hk` (2-hop) | `P=1` / `P=4` | `45.9` / `181.8 Mbit/s` (`1 s`: `1.0` / `4.2`, `rtt 451 / 761 ms`) | `128.6` / `196.5–218.5 Mbit/s` (`1 s`: `14.7` / `64.0`, `rtt 150 / 172 ms`) | `P=1 2.80x`, `1 s` ramp `14.7–15.2x`, RTT `-67..-77%` |
 | `rfc-hk -> contabo-fr -> bwg-lax` (2-hop) | `P=1` / `P=4` | `85.0` / `110.2 Mbit/s` (`1 s`: `1.0` / `4.2`, `rtt 396 / 1257 ms`) | `173.5` / `184.1–266.2 Mbit/s` (`1 s`: `11.5` / `76.5`, `rtt 255 / 223 ms`) | `P=1 2.04x` (`98%` of single-hop raw WAN `176.9 Mbit/s`), `P=4 1.67–2.42x`, `1 s` ramp `11.5–18.2x` |
+
+### 7.13 WireGuard UDP `PeerLink`, `O(1)` OOO reassembly, and BBR-paced `TransitTcpPep`
+
+See `protocols/wireguard/src/peer_link.cpp`, `protocols/wireguard/src/udp_io.cpp`, `sdk/kerlico/ip_stack/tcp.cpp`, `sdk/kerlico/ip_stack/tcp_receive.cpp`, and `sdk/kerlico/bgp/transit_pep.cpp`.
+
+1. **Standard WireGuard UDP `PeerLink` (`recvmmsg` / `sendmmsg`, `16 MiB` socket buffers).** `WgPeerLink` carries L3 overlay IP packets directly as Type 4 `Noise_IKpsk2` transport datagrams (`16 MiB` UDP socket buffers, `64`-packet `recvmmsg` receive waves, `64 KiB` `TxBatch` `sendmmsg` bursts via `PeerLinkTxWave`, lock-free AEAD sealing) with the in-band BGP byte channel running over an internal link-local TCP session (`169.254.254.{1,2}:179`) that survives routine WireGuard rekeys without flapping BGP.
+2. **`O(1)` amortized OOO tail append (`8 MiB` cap) and BBR-style pacing in `UserSpaceStack`.** On lossy WAN UDP carriers, a single dropped packet creates a multi-MiB out-of-order flight. Replacing full-buffer reallocation in `insert_ooo_locked` with an `O(1)` amortized tail append and raising `kMaxOooBytes` to `8 MiB` (`kMaxOooSegments = 512`) eliminates quadratic RX-thread stalls. Enabling `UserSpaceStack::set_congestion_control(true)` on `TransitTcpPep` adds delivery-rate estimation, RFC 6675 SACK `pipe` tracking, and token-bucket pacing (with `2 ms` active tick intervals).
+
+Transoceanic WireGuard UDP canary measurements across `bwg-lax <-> contabo-fr <-> rfc-hk` (`MTU 1420`, `initcwnd 32`, 8 s TCP runs, Linux `bbr + fq`, `txQdrops = 0` across 1.7M packets):
+
+| Transoceanic path | Workload | Raw WAN | Nitrogen TCP `v2.2.3` (`MTU 4000`, `streams 8`, PEP) | WireGuard UDP `PeerLink` (`MTU 1420`, no PEP) |
+|---|---|---|---|---|
+| `bwg-lax -> contabo-fr` (`~163 ms`) | `P=1` / `P=4` | `325.2` / `413.0 Mbit/s` | `201.6` / `371.8 Mbit/s` (`rtt 707 / 295 ms`) | `268.8` / `374.4 Mbit/s` (`1 s`: `22.0` / `88.1`, `rtt 163 / 205 ms`) |
+| `contabo-fr -> bwg-lax` (`~165 ms`) | `P=1` / `P=4` | — | `~288` / `404 Mbit/s` | `374.5` / `390.7 Mbit/s` (`0` retrans on `P=1`, `rtt 165 ms`) |
+| `rfc-hk -> contabo-fr` (`~251 ms`) | `P=1` / `P=4` | `176.9` / `304.1 Mbit/s` | `145.9` / `337.4 Mbit/s` (`rtt 254 / 572 ms`) | `211.9` / `319.3 Mbit/s` (`rtt 251 / 258 ms`) |
+| `contabo-fr -> rfc-hk` (`~252 ms`) | `P=1` / `P=4` | — | `~142` / `302 Mbit/s` | `151.4` / `197.8 Mbit/s` (`0` retrans on `P=1`, mild carrier UDP shaping on `P=4`) |

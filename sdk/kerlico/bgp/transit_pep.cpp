@@ -94,6 +94,9 @@ TransitTcpPep::TransitTcpPep(TransitTcpPepConfig config, uint16_t initial_mtu, E
             }
         },
         nullptr);
+
+    client_stack_->set_congestion_control(true);
+    server_stack_->set_congestion_control(true);
 }
 
 TransitTcpPep::~TransitTcpPep() {
@@ -587,7 +590,13 @@ void TransitTcpPep::erase_session_by_id(uint64_t session_id) {
 void TransitTcpPep::tick_loop() {
     std::unique_lock<std::mutex> lock(tick_mu_);
     while (!tick_stop_) {
-        tick_cv_.wait_for(lock, std::chrono::milliseconds(10), [this]() { return tick_stop_; });
+        bool has_active = false;
+        {
+            std::lock_guard<std::mutex> mlock(mu_);
+            has_active = !by_id_.empty();
+        }
+        tick_cv_.wait_for(lock, std::chrono::milliseconds(has_active ? 2 : 20),
+                          [this]() { return tick_stop_; });
         if (tick_stop_) break;
         lock.unlock();
 

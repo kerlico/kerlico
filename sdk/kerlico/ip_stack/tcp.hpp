@@ -11,8 +11,8 @@ inline constexpr size_t kMaxRcvBuffer = 16 * 1024 * 1024;
 inline constexpr size_t kMaxSndBuffer = 16 * 1024 * 1024;
 inline constexpr uint8_t kDefaultRcvWsShift = 8;  // 65535 << 8 (~16 MiB) RFC 7323 window scale
 inline constexpr size_t kReactorReadQuantum = 256 * 1024;
-inline constexpr size_t kMaxOooSegments = 64;
-inline constexpr size_t kMaxOooBytes = 2 * 1024 * 1024;
+inline constexpr size_t kMaxOooSegments = 512;
+inline constexpr size_t kMaxOooBytes = 8 * 1024 * 1024;
 inline constexpr size_t kMaxTxSegments = 16384;
 inline constexpr size_t kMaxWriteBatchSegments = 256;
 inline constexpr int kMaxTcpRetries = 8;
@@ -55,6 +55,8 @@ public:
         std::vector<uint8_t> payload;
         size_t offset{0};
         std::chrono::steady_clock::time_point sent_at{};
+        uint64_t delivered_at_send{0};
+        std::chrono::steady_clock::time_point delivered_time_at_send{};
         uint32_t rto_ms{kInitialRtoMs};
         int retries{0};
         bool sacked{false};
@@ -157,12 +159,22 @@ private:
     void handle_payload_locked(const ParsedTcpSegment& seg, Replies& out_pkts);
 
     void update_rtt_locked(double rtt_ms);
+    bool cc_enabled() const noexcept {
+        return core_->congestion_control.load(std::memory_order_relaxed);
+    }
+    void cc_ensure_init_locked(Time now);
+    void cc_refill_pacing_locked(Time now);
+    void cc_on_ack_locked(Time now, size_t acked_bytes,
+                          bool has_sample, uint64_t sample_delivered,
+                          Time sample_time, double rtt_sample_ms);
+    void cc_on_rto_locked(Time now);
     size_t unread_bytes_locked() const;
     size_t available_rcv_window_locked() const;
     uint16_t scaled_rcv_window_locked() const;
     uint16_t advertise_rcv_window_locked();
     bool should_send_window_update_locked(size_t prev_wnd, size_t new_wnd) const;
     size_t send_budget_locked() const;
+    size_t send_remaining_locked() const;
     void clear_ooo_locked();
     void enter_timewait_locked(std::chrono::steady_clock::time_point now);
     void enter_closed_cleanly_locked(std::chrono::steady_clock::time_point now);
@@ -246,6 +258,7 @@ private:
     bool has_last_ooo_{false};
     std::deque<TxSeg> tx_unacked_;
     size_t in_flight_bytes_{0};
+    size_t sacked_bytes_{0};
 
     // FIN closes one direction only. Drain received bytes before forwarding
     // peer EOF, and retain the local FIN for retransmission until acknowledged.
@@ -262,6 +275,28 @@ private:
     std::chrono::steady_clock::time_point challenge_ack_window_start_{};
     uint32_t challenge_ack_count_{0};
     std::chrono::steady_clock::time_point closed_at_{};
+
+    // BBR-style delivery-rate congestion control and token-bucket pacing (active when
+    // `core_->congestion_control` is enabled, e.g. for WAN-facing TransitTcpPep).
+    bool cc_inited_{false};
+    bool cc_startup_{true};
+    bool cc_pacing_throttled_{false};
+    size_t cc_cwnd_{65536};
+    uint64_t cc_delivered_{0};
+    uint64_t cc_next_round_delivered_{0};
+    uint64_t cc_round_{0};
+    std::array<double, 10> cc_btlbw_ring_{};
+    double cc_btlbw_bps_{0.0};
+    double cc_full_bw_{0.0};
+    uint32_t cc_full_bw_cnt_{0};
+    double cc_min_rtt_ms_{0.0};
+    Time cc_min_rtt_stamp_{};
+    Time cc_delivered_time_{};
+    Time cc_cycle_stamp_{};
+    size_t cc_cycle_idx_{0};
+    double cc_pacing_rate_bps_{0.0};
+    double cc_pacing_tokens_{0.0};
+    Time cc_last_refill_{};
 };
 
 }  // namespace kerlico::ip_stack

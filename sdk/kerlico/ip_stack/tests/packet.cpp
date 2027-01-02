@@ -1198,6 +1198,69 @@ static void check_dos_caps_window_update_udp_and_l3_guards() {
         stack.close_all();
     }
 
+    // 7d. O(1) amortized OOO tail append across >2 MiB (8 MiB cap) + BBR pacing smoke check.
+    {
+        uint32_t srv_iss = 0;
+        std::vector<ParsedOutTcp> out_segs;
+        std::shared_ptr<TunnelStream> stream;
+        UserSpaceStack stack(
+            1420,
+            [&](uint64_t, std::vector<uint8_t> pkt) {
+                auto t = parse_out_v4_tcp(pkt);
+                if ((t.flags & 0x12u) == 0x12u) srv_iss = t.seq;
+                out_segs.push_back(t);
+            },
+            [&](uint64_t, auto, std::shared_ptr<TunnelStream> s) { stream = std::move(s); });
+        stack.set_congestion_control(true);
+        assert(stack.congestion_control());
+
+        const std::vector<uint8_t> syn_opts = {2, 4, 0x05, 0x64, 3, 3, 8, 4, 2, 1, 1, 1};
+        auto syn = build_tcp_ip_packet(a, 33333, b, 443, 5000, 0, 0x02, 65535, syn_opts, nullptr, 0);
+        stack.receive_ip_packet(1, syn.data(), syn.size());
+        assert(out_segs.size() == 1);
+        out_segs.clear();
+
+        auto ack = build_tcp_ip_packet(a, 33333, b, 443, 5001, srv_iss + 1, 0x10, 65535, {}, nullptr, 0);
+        stack.receive_ip_packet(1, ack.data(), ack.size());
+        assert(stream != nullptr);
+
+        // Hold back segment 0 (1,300 B) and deliver 2,000 contiguous OOO segments (2.6 MiB)
+        // in order: exercises O(1) tail append and verifies kMaxOooBytes (8 MiB) preserves all bytes.
+        constexpr size_t kSegBytes = 1300;
+        constexpr size_t kOooCount = 2000;
+        std::vector<uint8_t> seg_data(kSegBytes, 0x5A);
+        for (size_t i = 1; i <= kOooCount; ++i) {
+            const uint32_t seq = static_cast<uint32_t>(5001 + i * kSegBytes);
+            auto dp = build_tcp_ip_packet(a, 33333, b, 443, seq, srv_iss + 1,
+                                          0x10, 65535, {}, seg_data.data(), kSegBytes);
+            stack.receive_ip_packet(1, dp.data(), dp.size());
+        }
+        // Now fill the single missing head hole; all 2,001 segments must drain cleanly.
+        auto head = build_tcp_ip_packet(a, 33333, b, 443, 5001, srv_iss + 1,
+                                        0x10, 65535, {}, seg_data.data(), kSegBytes);
+        stack.receive_ip_packet(1, head.data(), head.size());
+
+        std::vector<uint8_t> rbuf(65536);
+        size_t total_read = 0;
+        const size_t expected_total = (kOooCount + 1) * kSegBytes;
+        while (total_read < expected_total) {
+            bool eof = false, err = false;
+            const size_t n = stream->try_read_nonblock(rbuf.data(), rbuf.size(), eof, err);
+            assert(!err && n > 0);
+            total_read += n;
+        }
+        assert(total_read == expected_total);
+
+        // Verify congestion control caps initial burst to ~IW32 (32 * 1380 = 44,160 B)
+        // instead of emitting the full 16 MiB peer_wnd in one call.
+        out_segs.clear();
+        std::vector<uint8_t> big_tx(256 * 1024, 0xA5);
+        bool werr = false;
+        const size_t w0 = stream->try_write_nonblock(big_tx.data(), big_tx.size(), werr);
+        assert(!werr && w0 >= 32 * 1300 && w0 <= 64 * 1024);
+        stack.close_all();
+    }
+
     // 7d. Reject IPv6 Routing Header with Segments Left > 0 and multicast/broadcast/oversized ICMP.
     {
         size_t replies = 0;
