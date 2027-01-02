@@ -80,6 +80,7 @@ struct NeighborIngressPolicy {
     bool strict_rpf{false};
     bool is_datagram_transport{false};
     uint16_t link_mtu{0};
+    std::shared_ptr<PeerLink> peer_link;
     std::vector<PrefixRule> allow_in_prefixes;
     PrefixTrie accepted_v4;
     PrefixTrie accepted_v6;
@@ -104,8 +105,13 @@ public:
 
     const FibRouteEntry* lookup(const ip_stack::IpAddr& dst) const noexcept;
     const NeighborIngressPolicy* neighbor_ingress(const std::string& neighbor_name) const noexcept;
+    const NeighborIngressPolicy* validate_ingress_source_policy(
+        const std::string& ingress_neighbor,
+        const ip_stack::IpAddr& src_ip) const noexcept;
     bool validate_ingress_source(const std::string& ingress_neighbor,
-                                 const ip_stack::IpAddr& src_ip) const noexcept;
+                                 const ip_stack::IpAddr& src_ip) const noexcept {
+        return validate_ingress_source_policy(ingress_neighbor, src_ip) != nullptr;
+    }
 
     const std::optional<ip_stack::IpAddr>& icmp_source_v4() const noexcept {
         return icmp_source_v4_;
@@ -196,16 +202,25 @@ public:
     FibStatsSnapshot stats() const noexcept;
 
 private:
+    struct DeviceBinding {
+        std::shared_ptr<TunDevice> tun;
+        HostGatewaySinkFn host_gateway_sink;
+        std::shared_ptr<TransitTcpPep> transit_pep;
+    };
+
     void forward_internal(const std::string* ingress_neighbor,
                           bool is_transit_from_gateway,
                           std::span<const uint8_t> pkt);
 
     bool emit_egress(const FibSnapshot& snap,
+                     const DeviceBinding& devices,
                      const FibRouteEntry& route,
                      std::span<const uint8_t> orig_validated_pkt,
                      std::span<const uint8_t> working_pkt,
                      const ip_stack::IpAddr& src_ip,
-                     const ip_stack::IpAddr& dst_ip);
+                     const ip_stack::IpAddr& dst_ip,
+                     PeerLink* preselected_peer = nullptr,
+                     uint32_t precomputed_flow_hash = 0);
 
     bool fragment_and_emit_ipv4(const FibRouteEntry& route,
                                 std::span<const uint8_t> pkt,
@@ -230,17 +245,17 @@ private:
     bool consume_icmp_token() noexcept;
 
     std::shared_ptr<const FibSnapshot> load_published_slow(uint64_t& out_gen) const noexcept;
+    std::shared_ptr<const DeviceBinding> load_devices_slow(uint64_t& out_gen) const noexcept;
 
     const uint64_t instance_id_;
     std::atomic<uint64_t> published_gen_{0};
     mutable std::atomic_flag snapshot_latch_ = ATOMIC_FLAG_INIT;
     std::shared_ptr<const FibSnapshot> published_snapshot_;
 
+    std::atomic<uint64_t> device_gen_{1};
     mutable std::atomic_flag device_latch_ = ATOMIC_FLAG_INIT;
-    std::shared_ptr<TunDevice> tun_device_;
-    HostGatewaySinkFn host_gateway_sink_;
+    std::shared_ptr<const DeviceBinding> published_devices_;
     std::atomic<bool> has_transit_pep_{false};
-    std::shared_ptr<TransitTcpPep> transit_pep_;
 
     std::atomic<uint16_t> next_ip_id_{1};
 

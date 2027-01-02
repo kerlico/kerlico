@@ -230,6 +230,8 @@ public:
     /// Lightweight hot-path liveness/congestion queries avoiding full LinkMetrics snapshot locks.
     virtual bool fast_data_ready() const noexcept { return metrics().data_ready; }
     virtual bool fast_congested() const noexcept { return metrics().congested; }
+    /// Lock-free last measured data-plane RTT in microseconds (0 when unknown).
+    virtual uint32_t fast_rtt_us() const noexcept { return 0; }
     /// True when the link carries packets over an unreliable datagram carrier (e.g. UDP or Fake-TCP
     /// WireGuard) rather than a reliable stream carrier (e.g. Nitrogen over TCP).
     virtual bool is_datagram_transport() const noexcept { return false; }

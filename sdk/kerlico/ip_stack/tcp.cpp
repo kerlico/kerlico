@@ -983,9 +983,9 @@ void UserSpaceStack::TcpConn::cc_refill_pacing_locked(Time now) {
     const size_t eff_mss = effective_mss_locked();
     const double min_burst = std::max<double>(static_cast<double>(4u * eff_mss), 16384.0);
     const double max_burst = std::clamp<double>(
-        cc_pacing_rate_bps_ * 0.004,
+        cc_pacing_rate_bps_ * 0.005,
         min_burst,
-        std::min<double>(static_cast<double>(cc_cwnd_), 65536.0));
+        std::min<double>(static_cast<double>(cc_cwnd_), 262144.0));
     cc_pacing_tokens_ = std::min(max_burst, cc_pacing_tokens_ + dt * cc_pacing_rate_bps_);
 }
 

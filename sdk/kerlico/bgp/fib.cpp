@@ -19,8 +19,10 @@ std::atomic<uint64_t> g_next_fib_router_id{1};
 struct TlsFibCacheSlot {
     uint64_t router_id{0};
     uint64_t generation{0};
+    uint64_t device_gen{0};
     uint32_t pin_depth{0};
     std::shared_ptr<const FibSnapshot> snapshot;
+    std::shared_ptr<const void> devices;
 };
 
 thread_local std::array<TlsFibCacheSlot, 16> g_tls_fib_cache{};
@@ -599,26 +601,27 @@ const NeighborIngressPolicy* FibSnapshot::neighbor_ingress(
     return (it != neighbor_ingress_.end()) ? &it->second : nullptr;
 }
 
-bool FibSnapshot::validate_ingress_source(const std::string& ingress_neighbor,
-                                          const ip_stack::IpAddr& src_ip) const noexcept {
+const NeighborIngressPolicy* FibSnapshot::validate_ingress_source_policy(
+    const std::string& ingress_neighbor,
+    const ip_stack::IpAddr& src_ip) const noexcept {
     const auto it = neighbor_ingress_.find(ingress_neighbor);
-    if (it == neighbor_ingress_.end()) return false;
+    if (it == neighbor_ingress_.end()) return nullptr;
     if ((icmp_source_v4_.has_value() && src_ip == *icmp_source_v4_) ||
         (icmp_source_v6_.has_value() && src_ip == *icmp_source_v6_)) {
-        return false;
+        return nullptr;
     }
-    if (!it->second.allows_prefix_and_accepted(src_ip)) return false;
+    if (!it->second.allows_prefix_and_accepted(src_ip)) return nullptr;
 
     const FibRouteEntry* best = lookup(src_ip);
     // Reject remote packets spoofing any address belonging to this router's own LocalTun,
     // even when strict_rpf is disabled and a covering supernet/default route was accepted.
     if (best != nullptr && best->disposition == FibDisposition::LocalTun) {
-        return false;
+        return nullptr;
     }
 
     if (it->second.strict_rpf) {
         if (best == nullptr || best->disposition != FibDisposition::PeerLink) {
-            return false;
+            return nullptr;
         }
         bool matches_leg = (best->neighbor_name == ingress_neighbor);
         if (!matches_leg) {
@@ -630,10 +633,10 @@ bool FibSnapshot::validate_ingress_source(const std::string& ingress_neighbor,
             }
         }
         if (!matches_leg) {
-            return false;
+            return nullptr;
         }
     }
-    return true;
+    return &it->second;
 }
 
 uint16_t ipv4_header_checksum(const uint8_t* hdr, size_t ihl_bytes) noexcept {
@@ -735,6 +738,8 @@ FibRouter::FibRouter(double icmp_rate_per_sec, double icmp_burst)
     initial->set_generation(1);
     published_snapshot_ = initial;
     published_gen_.store(1, std::memory_order_release);
+    published_devices_ = std::make_shared<DeviceBinding>();
+    device_gen_.store(1, std::memory_order_release);
 }
 
 FibRouter::~FibRouter() {
@@ -742,7 +747,9 @@ FibRouter::~FibRouter() {
     if (slot.router_id == instance_id_ && slot.pin_depth == 0) {
         slot.router_id = 0;
         slot.generation = 0;
+        slot.device_gen = 0;
         slot.snapshot.reset();
+        slot.devices.reset();
     }
 }
 
@@ -768,6 +775,13 @@ std::shared_ptr<const FibSnapshot> FibRouter::load_published_slow(
     return published_snapshot_;
 }
 
+std::shared_ptr<const FibRouter::DeviceBinding> FibRouter::load_devices_slow(
+    uint64_t& out_gen) const noexcept {
+    SpinLockGuard guard(device_latch_);
+    out_gen = device_gen_.load(std::memory_order_relaxed);
+    return published_devices_;
+}
+
 std::shared_ptr<const FibSnapshot> FibRouter::current_snapshot() const noexcept {
     const uint64_t gen = published_gen_.load(std::memory_order_acquire);
     auto& slot = g_tls_fib_cache[instance_id_ & 15u];
@@ -777,6 +791,10 @@ std::shared_ptr<const FibSnapshot> FibRouter::current_snapshot() const noexcept 
     uint64_t fresh_gen = 0;
     auto fresh = load_published_slow(fresh_gen);
     if (slot.pin_depth == 0 && fresh) {
+        if (slot.router_id != instance_id_) {
+            slot.device_gen = 0;
+            slot.devices.reset();
+        }
         slot.router_id = instance_id_;
         slot.generation = fresh_gen;
         slot.snapshot = fresh;
@@ -786,18 +804,27 @@ std::shared_ptr<const FibSnapshot> FibRouter::current_snapshot() const noexcept 
 
 void FibRouter::set_tun_device(std::shared_ptr<TunDevice> tun) {
     SpinLockGuard guard(device_latch_);
-    tun_device_ = std::move(tun);
+    auto next = std::make_shared<DeviceBinding>(*published_devices_);
+    next->tun = std::move(tun);
+    published_devices_ = std::move(next);
+    device_gen_.fetch_add(1, std::memory_order_release);
 }
 
 void FibRouter::set_host_gateway_sink(HostGatewaySinkFn sink) {
     SpinLockGuard guard(device_latch_);
-    host_gateway_sink_ = std::move(sink);
+    auto next = std::make_shared<DeviceBinding>(*published_devices_);
+    next->host_gateway_sink = std::move(sink);
+    published_devices_ = std::move(next);
+    device_gen_.fetch_add(1, std::memory_order_release);
 }
 
 void FibRouter::set_transit_pep(std::shared_ptr<TransitTcpPep> pep) {
     SpinLockGuard guard(device_latch_);
-    transit_pep_ = std::move(pep);
-    has_transit_pep_.store(transit_pep_ != nullptr, std::memory_order_release);
+    auto next = std::make_shared<DeviceBinding>(*published_devices_);
+    next->transit_pep = std::move(pep);
+    has_transit_pep_.store(next->transit_pep != nullptr, std::memory_order_release);
+    published_devices_ = std::move(next);
+    device_gen_.fetch_add(1, std::memory_order_release);
 }
 
 bool FibRouter::emit_pep_packet(std::span<const uint8_t> pkt) {
@@ -809,13 +836,53 @@ bool FibRouter::emit_pep_packet(std::span<const uint8_t> pkt) {
         trimmed.size() != pkt.size()) {
         return false;
     }
-    auto snap = current_snapshot();
-    if (!snap) return false;
-    const FibRouteEntry* route = snap->lookup(dst_ip);
+    const uint64_t gen = published_gen_.load(std::memory_order_acquire);
+    const uint64_t dgen = device_gen_.load(std::memory_order_acquire);
+    auto& slot = g_tls_fib_cache[instance_id_ & 15u];
+    std::shared_ptr<const FibSnapshot> snap_owner;
+    std::shared_ptr<const DeviceBinding> dev_owner;
+    const FibSnapshot* snap_ptr = nullptr;
+    const DeviceBinding* dev_ptr = nullptr;
+    bool pinned = false;
+    if (slot.router_id == instance_id_ && slot.generation == gen && slot.device_gen == dgen &&
+        slot.snapshot && slot.devices) [[likely]] {
+        ++slot.pin_depth;
+        pinned = true;
+        snap_ptr = slot.snapshot.get();
+        dev_ptr = static_cast<const DeviceBinding*>(slot.devices.get());
+    } else {
+        uint64_t fg = 0, fdg = 0;
+        snap_owner = load_published_slow(fg);
+        dev_owner = load_devices_slow(fdg);
+        if (!snap_owner || !dev_owner) return false;
+        if (slot.pin_depth == 0) {
+            slot.router_id = instance_id_;
+            slot.generation = fg;
+            slot.device_gen = fdg;
+            slot.snapshot = snap_owner;
+            slot.devices = dev_owner;
+            ++slot.pin_depth;
+            pinned = true;
+            snap_ptr = slot.snapshot.get();
+            dev_ptr = static_cast<const DeviceBinding*>(slot.devices.get());
+        } else {
+            snap_ptr = snap_owner.get();
+            dev_ptr = dev_owner.get();
+        }
+    }
+    struct PinGuard {
+        TlsFibCacheSlot* s;
+        bool p;
+        ~PinGuard() {
+            if (p) --s->pin_depth;
+        }
+    } pin_guard{&slot, pinned};
+
+    const FibRouteEntry* route = snap_ptr->lookup(dst_ip);
     if (route == nullptr || route->disposition == FibDisposition::Drop) {
         return false;
     }
-    return emit_egress(*snap, *route, pkt, pkt, src_ip, dst_ip);
+    return emit_egress(*snap_ptr, *dev_ptr, *route, pkt, pkt, src_ip, dst_ip);
 }
 
 void FibRouter::on_peer_packet(const std::string& ingress_neighbor,
@@ -834,15 +901,16 @@ void FibRouter::on_host_gateway_packet(std::span<const uint8_t> pkt) {
 void FibRouter::forward_internal(const std::string* ingress_neighbor,
                                  bool is_transit_from_gateway,
                                  std::span<const uint8_t> pkt) {
-    // 1. Exact frame boundary & IPv4 header checksum validation.
+    // 1. Single-pass frame boundary, IPv4 header checksum, and address extraction.
     if (pkt.size() < 20) {
         malformed_drops_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     const uint8_t version = pkt[0] >> 4;
-    size_t ipv4_ihl = 0;
+    ip_stack::IpAddr src_ip{};
+    ip_stack::IpAddr dst_ip{};
     if (version == 4) {
-        ipv4_ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
+        const size_t ipv4_ihl = static_cast<size_t>(pkt[0] & 0x0Fu) * 4;
         if (ipv4_ihl < 20 || ipv4_ihl > pkt.size()) {
             malformed_drops_.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -856,6 +924,10 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
             malformed_drops_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        src_ip.family = 4;
+        dst_ip.family = 4;
+        std::memcpy(src_ip.bytes.data(), pkt.data() + 12, 4);
+        std::memcpy(dst_ip.bytes.data(), pkt.data() + 16, 4);
     } else if (version == 6) {
         if (pkt.size() < 40) {
             malformed_drops_.fetch_add(1, std::memory_order_relaxed);
@@ -866,25 +938,23 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
             malformed_drops_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        src_ip.family = 6;
+        dst_ip.family = 6;
+        std::memcpy(src_ip.bytes.data(), pkt.data() + 8, 16);
+        std::memcpy(dst_ip.bytes.data(), pkt.data() + 24, 16);
     } else {
         malformed_drops_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
-    std::span<const uint8_t> trimmed = pkt;
-    ip_stack::IpAddr src_ip{};
-    ip_stack::IpAddr dst_ip{};
-    if (!ip_stack::trim_and_extract_ips(trimmed, src_ip, dst_ip) ||
-        trimmed.size() != pkt.size()) {
-        malformed_drops_.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-
-    // 2. Lock-free thread-local generation-cached FibSnapshot pin (zero locks, zero refcount ops).
+    // 2. Lock-free thread-local generation-cached FibSnapshot & DeviceBinding pin
+    //    (zero locks, zero atomic refcount ops across all link RX threads).
     struct ScopedTlsSnapshot {
         TlsFibCacheSlot* pinned_slot{nullptr};
         std::shared_ptr<const FibSnapshot> fallback_owner;
+        std::shared_ptr<const DeviceBinding> fallback_dev_owner;
         const FibSnapshot* ptr{nullptr};
+        const DeviceBinding* dev_ptr{nullptr};
 
         ~ScopedTlsSnapshot() {
             if (pinned_slot != nullptr) {
@@ -894,35 +964,48 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
     } snap_guard;
 
     const uint64_t gen = published_gen_.load(std::memory_order_acquire);
+    const uint64_t dgen = device_gen_.load(std::memory_order_acquire);
     auto& slot = g_tls_fib_cache[instance_id_ & 15u];
-    if (slot.router_id == instance_id_ && slot.generation == gen && slot.snapshot) [[likely]] {
+    if (slot.router_id == instance_id_ && slot.generation == gen && slot.device_gen == dgen &&
+        slot.snapshot && slot.devices) [[likely]] {
         ++slot.pin_depth;
         snap_guard.pinned_slot = &slot;
         snap_guard.ptr = slot.snapshot.get();
+        snap_guard.dev_ptr = static_cast<const DeviceBinding*>(slot.devices.get());
     } else {
         uint64_t fresh_gen = 0;
+        uint64_t fresh_dgen = 0;
         auto fresh = load_published_slow(fresh_gen);
-        if (!fresh) {
+        auto fresh_dev = load_devices_slow(fresh_dgen);
+        if (!fresh || !fresh_dev) {
             fib_drops_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         if (slot.pin_depth == 0) {
             slot.router_id = instance_id_;
             slot.generation = fresh_gen;
+            slot.device_gen = fresh_dgen;
             slot.snapshot = std::move(fresh);
+            slot.devices = std::move(fresh_dev);
             ++slot.pin_depth;
             snap_guard.pinned_slot = &slot;
             snap_guard.ptr = slot.snapshot.get();
+            snap_guard.dev_ptr = static_cast<const DeviceBinding*>(slot.devices.get());
         } else {
             snap_guard.ptr = fresh.get();
+            snap_guard.dev_ptr = fresh_dev.get();
             snap_guard.fallback_owner = std::move(fresh);
+            snap_guard.fallback_dev_owner = std::move(fresh_dev);
         }
     }
     const FibSnapshot& snap = *snap_guard.ptr;
+    const DeviceBinding& devices = *snap_guard.dev_ptr;
 
-    // 3. Per-neighbor ingress source policy & optional strict RPF check.
+    // 3. Per-neighbor ingress source policy & optional strict RPF check (single lookup).
+    const NeighborIngressPolicy* in_pol = nullptr;
     if (ingress_neighbor != nullptr) {
-        if (!snap.validate_ingress_source(*ingress_neighbor, src_ip)) {
+        in_pol = snap.validate_ingress_source_policy(*ingress_neighbor, src_ip);
+        if (in_pol == nullptr) {
             rpf_drops_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -943,7 +1026,7 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
         return;
     }
 
-    // 5. Transit vs host-bound TTL / Hop Limit handling:
+    // 6. Transit vs host-bound TTL / Hop Limit handling:
     //    - Packets destined for `LocalTun` are delivered without a second router decrement
     //      (rejecting only invalid zero TTL/HopLimit).
     //    - Transit packets (`peer -> peer`, `peer -> HostGateway`, `HostGateway -> peer`)
@@ -960,50 +1043,61 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
     }
 
     if (!is_transit) {
-        (void)emit_egress(snap, *route, pkt, pkt, src_ip, dst_ip);
+        (void)emit_egress(snap, devices, *route, pkt, pkt, src_ip, dst_ip);
         return;
     }
 
     // Optional transparent Split-TCP PEP for peer-to-peer transit TCP flows.
-    if (has_transit_pep_.load(std::memory_order_acquire) &&
+    // Reuses the already-pinned lock-free DeviceBinding and computes egress flow_hash once.
+    PeerLink* preselected_peer = nullptr;
+    uint32_t precomputed_flow_hash = 0;
+    if (has_transit_pep_.load(std::memory_order_relaxed) &&
         ingress_neighbor != nullptr &&
         route->disposition == FibDisposition::PeerLink &&
         route->neighbor_name != *ingress_neighbor) {
-        std::shared_ptr<TransitTcpPep> pep;
-        {
-            SpinLockGuard guard(device_latch_);
-            pep = transit_pep_;
-        }
-        if (pep) {
-            const uint32_t flow_hash = compute_flow_hash(pkt);
+        if (TransitTcpPep* pep = devices.transit_pep.get(); pep != nullptr) {
+            precomputed_flow_hash = compute_flow_hash(pkt);
+            preselected_peer = select_live_ecmp_peer_link(*route, precomputed_flow_hash);
             uint16_t egress_mtu = 1360;
             bool egress_datagram = false;
-            if (auto* pl = select_live_ecmp_peer_link(*route, flow_hash)) {
-                const uint16_t m = pl->effective_mtu();
+            uint32_t egress_rtt_us = 0;
+            if (preselected_peer != nullptr) {
+                const uint16_t m = preselected_peer->effective_mtu();
                 if (m > 0) egress_mtu = m;
-                egress_datagram = pl->is_datagram_transport();
+                egress_datagram = preselected_peer->is_datagram_transport();
+                egress_rtt_us = preselected_peer->fast_rtt_us();
             }
             uint16_t ingress_mtu = egress_mtu;
             bool ingress_datagram = egress_datagram;
-            if (const auto* in_pol = snap.neighbor_ingress(*ingress_neighbor);
-                in_pol != nullptr && in_pol->link_mtu > 0) {
+            uint32_t ingress_rtt_us = 0;
+            if (in_pol != nullptr && in_pol->link_mtu > 0) {
                 ingress_mtu = in_pol->link_mtu;
                 ingress_datagram = in_pol->is_datagram_transport;
+                if (in_pol->peer_link) {
+                    ingress_rtt_us = in_pol->peer_link->fast_rtt_us();
+                }
             } else if (const FibRouteEntry* rev = snap.lookup(src_ip);
                        rev != nullptr && rev->disposition == FibDisposition::PeerLink) {
-                if (auto* rpl = select_live_ecmp_peer_link(*rev, flow_hash)) {
+                if (auto* rpl = select_live_ecmp_peer_link(*rev, precomputed_flow_hash)) {
                     const uint16_t m = rpl->effective_mtu();
                     if (m > 0) ingress_mtu = m;
                     ingress_datagram = rpl->is_datagram_transport();
+                    ingress_rtt_us = rpl->fast_rtt_us();
                 }
             }
             const bool transport_mismatch = (ingress_datagram != egress_datagram);
+            const uint32_t combined_rtt_ms = (ingress_rtt_us + egress_rtt_us) / 1000u;
+            const uint32_t min_rtt_ms = pep->min_combined_rtt_ms();
+            const bool only_mismatch = pep->only_on_transport_mismatch();
+            const bool trigger_match =
+                (!only_mismatch && min_rtt_ms == 0) ||
+                (only_mismatch && transport_mismatch) ||
+                (min_rtt_ms > 0 && combined_rtt_ms >= min_rtt_ms);
             const bool skip_fast =
-                pep->active_session_count() == 0 &&
-                (!pep->enabled() || (pep->only_on_transport_mismatch() && !transport_mismatch));
+                pep->active_session_count() == 0 && (!pep->enabled() || !trigger_match);
             if (!skip_fast &&
                 pep->on_transit_packet(pkt, src_ip, dst_ip, ingress_mtu, egress_mtu,
-                                       transport_mismatch)) {
+                                       transport_mismatch, combined_rtt_ms)) {
                 return;
             }
         }
@@ -1025,27 +1119,37 @@ void FibRouter::forward_internal(const std::string* ingress_neighbor,
     } else {
         mut_ptr[7] = static_cast<uint8_t>(mut_ptr[7] - 1u);
     }
-    (void)emit_egress(snap, *route, pkt, std::span<const uint8_t>(mut_ptr, pkt.size()),
-                      src_ip, dst_ip);
+    (void)emit_egress(snap, devices, *route, pkt, std::span<const uint8_t>(mut_ptr, pkt.size()),
+                      src_ip, dst_ip, preselected_peer, precomputed_flow_hash);
 }
 
 bool FibRouter::emit_egress(const FibSnapshot& snap,
+                            const DeviceBinding& devices,
                             const FibRouteEntry& route,
                             std::span<const uint8_t> orig_validated_pkt,
                             std::span<const uint8_t> working_pkt,
                             const ip_stack::IpAddr& src_ip,
-                            const ip_stack::IpAddr& dst_ip) {
+                            const ip_stack::IpAddr& dst_ip,
+                            PeerLink* preselected_peer,
+                            uint32_t precomputed_flow_hash) {
     (void)orig_validated_pkt;
     uint16_t egress_mtu = 1360;
     PeerLink* peer_link_raw = nullptr;
     uint32_t peer_flow_hash = 0;
-    std::shared_ptr<TunDevice> tun;
-    HostGatewaySinkFn gw_sink;
+    TunDevice* tun_raw = nullptr;
+    const HostGatewaySinkFn* gw_sink = nullptr;
     std::atomic<uint64_t>* ok_counter = nullptr;
 
     if (route.disposition == FibDisposition::PeerLink) {
-        peer_flow_hash = compute_flow_hash(working_pkt);
-        peer_link_raw = select_live_ecmp_peer_link(route, peer_flow_hash);
+        if (preselected_peer != nullptr) {
+            peer_link_raw = preselected_peer;
+            peer_flow_hash = precomputed_flow_hash;
+        } else {
+            peer_flow_hash = (precomputed_flow_hash != 0)
+                                 ? precomputed_flow_hash
+                                 : compute_flow_hash(working_pkt);
+            peer_link_raw = select_live_ecmp_peer_link(route, peer_flow_hash);
+        }
         if (peer_link_raw == nullptr) {
             link_unavailable_drops_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -1054,28 +1158,22 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
         if (egress_mtu == 0) egress_mtu = 1360;
         ok_counter = &forwarded_to_peer_;
     } else if (route.disposition == FibDisposition::LocalTun) {
-        {
-            SpinLockGuard guard(device_latch_);
-            tun = tun_device_;
-        }
-        if (!tun) {
+        tun_raw = devices.tun.get();
+        if (tun_raw == nullptr) {
             fib_drops_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        egress_mtu = tun->mtu();
+        egress_mtu = tun_raw->mtu();
         if (egress_mtu == 0) egress_mtu = 1360;
         ok_counter = &delivered_to_tun_;
     } else if (route.disposition == FibDisposition::HostGateway) {
-        {
-            SpinLockGuard guard(device_latch_);
-            gw_sink = host_gateway_sink_;
-            tun = tun_device_;
-        }
-        if (gw_sink) {
-            egress_mtu = tun ? tun->mtu() : 1500;
+        tun_raw = devices.tun.get();
+        if (devices.host_gateway_sink) {
+            gw_sink = &devices.host_gateway_sink;
+            egress_mtu = tun_raw ? tun_raw->mtu() : 1500;
             if (egress_mtu == 0) egress_mtu = 1500;
-        } else if (tun) {
-            egress_mtu = tun->mtu();
+        } else if (tun_raw != nullptr) {
+            egress_mtu = tun_raw->mtu();
             if (egress_mtu == 0) egress_mtu = 1360;
         } else {
             fib_drops_.fetch_add(1, std::memory_order_relaxed);
@@ -1109,10 +1207,10 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
         bool sent = false;
         if (peer_link_raw != nullptr) {
             sent = peer_link_raw->send_ip_packet(emit_pkt, peer_flow_hash);
-        } else if (gw_sink) {
-            sent = gw_sink(emit_pkt, route.gateway);
-        } else if (tun) {
-            sent = tun->write_packet(emit_pkt);
+        } else if (gw_sink != nullptr) {
+            sent = (*gw_sink)(emit_pkt, route.gateway);
+        } else if (tun_raw != nullptr) {
+            sent = tun_raw->write_packet(emit_pkt);
         }
         if (sent) {
             ok_counter->fetch_add(1, std::memory_order_relaxed);
@@ -1144,14 +1242,14 @@ bool FibRouter::emit_egress(const FibSnapshot& snap,
             const uint32_t fh = compute_flow_hash(frame);
             return peer_link_raw->send_ip_packet(frame, fh);
         };
-    } else if (gw_sink) {
+    } else if (gw_sink != nullptr) {
         const auto gw = route.gateway;
         send_one = [gw_sink, gw](std::span<const uint8_t> frame) {
-            return gw_sink(frame, gw);
+            return (*gw_sink)(frame, gw);
         };
     } else {
-        send_one = [tun](std::span<const uint8_t> frame) {
-            return tun->write_packet(frame);
+        send_one = [tun_raw](std::span<const uint8_t> frame) {
+            return tun_raw->write_packet(frame);
         };
     }
 
@@ -1324,13 +1422,13 @@ void FibRouter::dispatch_generated_icmp(
         return;
     }
 
-    std::shared_ptr<TunDevice> tun;
-    HostGatewaySinkFn gw_sink;
+    std::shared_ptr<const DeviceBinding> devices;
     {
         SpinLockGuard guard(device_latch_);
-        tun = tun_device_;
-        gw_sink = host_gateway_sink_;
+        devices = published_devices_;
     }
+    const auto& tun = devices->tun;
+    const auto& gw_sink = devices->host_gateway_sink;
     if (back_route->disposition == FibDisposition::HostGateway && gw_sink) {
         const uint16_t out_mtu = tun ? tun->mtu() : 1500;
         auto icmp_pkt = build_fn(out_mtu == 0 ? 1500 : out_mtu);

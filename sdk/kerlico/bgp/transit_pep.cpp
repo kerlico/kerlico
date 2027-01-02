@@ -74,6 +74,7 @@ TransitTcpPep::TransitTcpPep(TransitTcpPepConfig config, uint16_t initial_mtu, E
     : emit_fn_(std::move(emit_fn)),
       enabled_(config.enabled),
       only_on_transport_mismatch_(config.only_on_transport_mismatch),
+      min_combined_rtt_ms_(config.min_combined_rtt_ms),
       config_(std::move(config)) {
     const uint16_t mtu = (initial_mtu >= 1280 && initial_mtu <= 9000) ? initial_mtu : 1360;
     client_stack_ = std::make_unique<ip_stack::UserSpaceStack>(
@@ -159,6 +160,7 @@ void TransitTcpPep::update_config(TransitTcpPepConfig next) {
         enabled_.store(config_.enabled, std::memory_order_release);
         only_on_transport_mismatch_.store(config_.only_on_transport_mismatch,
                                           std::memory_order_release);
+        min_combined_rtt_ms_.store(config_.min_combined_rtt_ms, std::memory_order_release);
     }
 }
 
@@ -188,7 +190,8 @@ bool TransitTcpPep::on_transit_packet(std::span<const uint8_t> pkt,
                                       const ip_stack::IpAddr& dst_ip,
                                       uint16_t ingress_mtu,
                                       uint16_t egress_mtu,
-                                      bool transport_mismatch) {
+                                      bool transport_mismatch,
+                                      uint32_t combined_rtt_ms) {
     if (stopped_.load(std::memory_order_acquire)) return false;
 
     ParsedTransitTcpMeta meta{};
@@ -216,8 +219,13 @@ bool TransitTcpPep::on_transit_packet(std::span<const uint8_t> pkt,
             const bool pure_syn =
                 ((meta.flags & (kTcpSynFlag | kTcpAckFlag | kTcpRstFlag | kTcpFinFlag)) ==
                  kTcpSynFlag);
-            if (!pure_syn ||
-                (config_.only_on_transport_mismatch && !transport_mismatch) ||
+            const bool rtt_match =
+                (config_.min_combined_rtt_ms > 0 && combined_rtt_ms >= config_.min_combined_rtt_ms);
+            const bool trigger_match =
+                (!config_.only_on_transport_mismatch && config_.min_combined_rtt_ms == 0) ||
+                (config_.only_on_transport_mismatch && transport_mismatch) ||
+                rtt_match;
+            if (!pure_syn || !trigger_match ||
                 !matches_policy_locked(src_ip, meta.src_port, dst_ip, meta.dst_port)) {
                 return false;
             }
@@ -604,7 +612,7 @@ void TransitTcpPep::tick_loop() {
             std::lock_guard<std::mutex> mlock(mu_);
             has_active = !by_id_.empty();
         }
-        tick_cv_.wait_for(lock, std::chrono::milliseconds(has_active ? 2 : 20),
+        tick_cv_.wait_for(lock, std::chrono::milliseconds(has_active ? 1 : 20),
                           [this]() { return tick_stop_; });
         if (tick_stop_) break;
         lock.unlock();

@@ -546,6 +546,7 @@ void BgpEngine::recompute_routing_locked() {
         if (sp->link) {
             pol.is_datagram_transport = sp->link->is_datagram_transport();
             pol.link_mtu = sp->link->effective_mtu();
+            pol.peer_link = sp->link;
         }
         if (sp->state == BgpFsmState::Established && sp->link &&
             !sp->link_retired->load(std::memory_order_acquire) &&

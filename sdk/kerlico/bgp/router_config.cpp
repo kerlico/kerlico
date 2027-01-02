@@ -352,8 +352,8 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
             return std::nullopt;
         }
         static const std::set<std::string> kAllowedPepKeys = {
-            "enabled", "onlyOnTransportMismatch", "prefixes", "excludePorts",
-            "maxSessions", "idleTimeoutSec",
+            "enabled", "onlyOnTransportMismatch", "minCombinedRttMs", "prefixes",
+            "excludePorts", "maxSessions", "idleTimeoutSec",
         };
         for (auto it = jp.begin(); it != jp.end(); ++it) {
             if (kAllowedPepKeys.count(it.key()) == 0) {
@@ -376,6 +376,14 @@ std::optional<RouterConfig> RouterConfig::from_json(const nlohmann::json& j, std
             }
             cfg.transit_tcp_pep.only_on_transport_mismatch =
                 jp["onlyOnTransportMismatch"].get<bool>();
+        }
+        if (jp.contains("minCombinedRttMs")) {
+            uint64_t rtt_ms = 0;
+            if (!read_bgp_json_u64(jp["minCombinedRttMs"], 10000ULL, rtt_ms)) {
+                error = "'bgp.transitTcpPep.minCombinedRttMs' must be in 0..10000";
+                return std::nullopt;
+            }
+            cfg.transit_tcp_pep.min_combined_rtt_ms = static_cast<uint32_t>(rtt_ms);
         }
         if (jp.contains("prefixes")) {
             if (!jp["prefixes"].is_array()) {

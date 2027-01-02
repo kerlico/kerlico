@@ -649,6 +649,7 @@ struct TunConfig {
 struct TransitTcpPepConfig {
     bool enabled{false};
     bool only_on_transport_mismatch{false};
+    uint32_t min_combined_rtt_ms{0};  // Optional RTT threshold (ms) to engage PEP on high-RTT same-transport hops
     std::vector<PrefixRule> prefixes;
     std::vector<uint16_t> exclude_ports{179};
     uint32_t max_sessions{512};
@@ -657,6 +658,7 @@ struct TransitTcpPepConfig {
     bool operator==(const TransitTcpPepConfig& o) const {
         return enabled == o.enabled &&
                only_on_transport_mismatch == o.only_on_transport_mismatch &&
+               min_combined_rtt_ms == o.min_combined_rtt_ms &&
                prefixes == o.prefixes &&
                exclude_ports == o.exclude_ports && max_sessions == o.max_sessions &&
                idle_timeout_sec == o.idle_timeout_sec;
